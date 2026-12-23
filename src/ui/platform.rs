@@ -1,4 +1,5 @@
-//! Windows 平台集成：DWM backdrop（亚克力/Mica）、深色标题栏、单实例互斥量与唤醒。
+//! Windows 平台集成：DWM backdrop（亚克力/Mica）、深色标题栏、单实例互斥量与唤醒、
+//! 健壮的主窗口 HWND 查找、销毁/恢复与工作集回收。
 //!
 //! 全部通过直接声明 Win32 导出实现，不新增 windows-sys feature 依赖；
 //! 非 Windows 平台为空实现（纯色背景、无单实例限制）。
@@ -9,14 +10,31 @@ pub const MAIN_WINDOW_TITLE: &str = "Dction";
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub type Hwnd = *mut c_void;
 
+    static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+
     extern "system" {
         pub fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> Hwnd;
+        pub fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        pub fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         pub fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         pub fn GetCurrentProcessId() -> u32;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+        pub fn IsWindow(hwnd: Hwnd) -> i32;
+        pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
         pub fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        pub fn DestroyWindow(hwnd: Hwnd) -> i32;
         pub fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         pub fn IsIconic(hwnd: Hwnd) -> i32;
         pub fn CreateMutexW(
@@ -47,21 +65,54 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 按标题查找本进程主窗口 HWND（校验 PID，避免误认同名窗口）。
+    struct EnumCtx {
+        pid: u32,
+        title: Vec<u16>,
+        found: Hwnd,
+    }
+
+    unsafe extern "system" fn enum_main_hwnd(hwnd: Hwnd, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut EnumCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 && buf[..len as usize] == ctx.title[..ctx.title.len() - 1] {
+            ctx.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    /// 查找本进程主窗口 HWND：优先使用校验过存活与 PID 的缓存句柄，
+    /// 未命中则通过 EnumWindows 遍历本进程窗口并精确比对标题，避免被同名窗口遮蔽。
     pub fn find_main_hwnd() -> Option<Hwnd> {
         unsafe {
-            let title = wide(super::MAIN_WINDOW_TITLE);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if hwnd.is_null() {
-                return None;
+            let cur_pid = GetCurrentProcessId();
+            let cached = MAIN_HWND.load(Ordering::Acquire) as Hwnd;
+            if !cached.is_null() && IsWindow(cached) != 0 {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(cached, &mut pid);
+                if pid == cur_pid {
+                    return Some(cached);
+                }
+                MAIN_HWND.store(0, Ordering::Release);
             }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == GetCurrentProcessId() {
-                Some(hwnd)
-            } else {
-                None
+
+            let mut ctx = EnumCtx {
+                pid: cur_pid,
+                title: wide(super::MAIN_WINDOW_TITLE),
+                found: std::ptr::null_mut(),
+            };
+            EnumWindows(enum_main_hwnd, &mut ctx as *mut EnumCtx as isize);
+            if !ctx.found.is_null() {
+                MAIN_HWND.store(ctx.found as usize, Ordering::Release);
+                return Some(ctx.found);
             }
+            None
         }
     }
 }
@@ -249,8 +300,77 @@ pub fn find_main_hwnd_raw() -> usize {
     }
 }
 
-/// 主窗口 HWND 是否已可找到（用于延迟重试材质挂载）。
-#[allow(dead_code)]
+/// 主窗口是否已创建并可查询。
 pub fn main_window_ready() -> bool {
     find_main_hwnd_raw() != 0
+}
+
+/// 恢复并前置主窗口（托盘隐藏状态下直接通过 Win32 API 生效，不依赖 WM_PAINT）。
+pub fn restore_main_window() -> bool {
+    #[cfg(windows)]
+    {
+        use win::*;
+        let Some(hwnd) = find_main_hwnd() else {
+            return false;
+        };
+        unsafe {
+            const SW_SHOW: i32 = 5;
+            const SW_RESTORE: i32 = 9;
+            ShowWindow(
+                hwnd,
+                if IsIconic(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            SetForegroundWindow(hwnd);
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 销毁主窗口以触发 winit `Destroyed` → eframe `EventResult::Exit` → `on_exit()`。
+/// 无论主窗口当前可见、最小化还是隐藏在托盘均可立即生效。
+pub fn destroy_main_window() -> bool {
+    #[cfg(windows)]
+    {
+        use win::*;
+        let Some(hwnd) = find_main_hwnd() else {
+            return false;
+        };
+        unsafe { DestroyWindow(hwnd) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 主窗口当前是否可见。
+pub fn is_main_window_visible() -> bool {
+    #[cfg(windows)]
+    {
+        use win::*;
+        let Some(hwnd) = find_main_hwnd() else {
+            return false;
+        };
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// 隐藏到托盘后主动提示 Windows 收缩进程工作集（释放非活跃页）。
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = win::SetProcessWorkingSetSize(win::GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }

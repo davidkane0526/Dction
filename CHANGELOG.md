@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.1.1] - 2026-12-23
+
+### Fixed
+- 修复系统托盘右键菜单「退出」无响应问题（隐藏到托盘时 Win32 不向不可见窗口派发 `WM_PAINT`，且 `ViewportCommand::Close` 需第二帧驱动）：改为事件回调 + 主线程 1ms 一次性 Win32 Timer 直接调用 `DestroyWindow` 触发安全退出；同时修复隐藏状态下托盘「暂停/恢复」与「显示主窗口」无法及时生效的问题，并禁用左键误弹菜单（左键/双击直接显示主窗口）。
+- 升级主窗口 HWND 查找策略为缓存 + `EnumWindows` 精确 PID/标题匹配，避免同名窗口遮蔽。
+
+### Performance / Memory
+- **Windows 系统 CJK 字体零拷贝内存映射**：改用只读 `MapViewOfFile` 暴露为 `FontData::from_static`，消除 `std::fs::read` 与 `epaint` 内部 `clone()` 造成的双份 ~24 MB 私有堆内存（预计节省 ~40–48 MB）；移除未使用的 `Ubuntu-Light` 与 `NotoEmoji-Regular` 内嵌回退字体。
+- **托盘隐藏休眠回收**：隐藏到托盘时主动分离 `DKMaterial` 伴生表面、清理页面编辑器临时缓存与搜索缓存、收缩 `logs`/`undo_stack` 并调用 `SetProcessWorkingSetSize` 回收非活跃工作集。
+- **移除后台空转轮询线程**：托盘（原 40ms）与引擎状态唤醒（原 60ms）全部改为事件驱动，空闲零唤醒；收紧引擎工作线程栈（512 KB）与钩子线程栈（256 KB）。
+- **精简依赖与缓冲区**：关闭 `eframe` 未使用的 `accesskit` / `web_screen_reader` 特性；关闭不必要的 OpenGL 深度/模板/多重采样缓冲与窗口持久化；`logs` 改为 `VecDeque`（O(1) 头插，上限 150 条），`undo_stack` 上限收紧至 10 条。
+
 ## [v0.1.0] - 2026-12-23
 
 ### Added

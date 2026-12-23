@@ -183,6 +183,10 @@ fn main() -> eframe::Result<()> {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
         ..Default::default()
     };
 

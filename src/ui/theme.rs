@@ -347,7 +347,84 @@ pub fn apply_style(ctx: &egui::Context, pal: &Palette) {
     ctx.set_style(style);
 }
 
-/// 加载系统 CJK 字体（微软雅黑优先），保证中文显示。
+/// 通过只读文件映射把系统 CJK 字体直接暴露为 `&'static [u8]`（`Cow::Borrowed`），
+/// 避免 `std::fs::read` + `epaint` 内部 `bytes.clone()` 产生的双份 ~24 MB 私有堆拷贝。
+#[cfg(windows)]
+fn map_font_readonly_static(path: &str) -> Option<&'static [u8]> {
+    use std::ffi::c_void;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x04;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const MAX_FONT_BYTES: i64 = 128 * 1024 * 1024;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileSizeEx(h_file: *mut c_void, lp_file_size: *mut i64) -> i32;
+        fn CreateFileMappingW(
+            h_file: *mut c_void,
+            lp_file_mapping_attributes: *const c_void,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            h_file_mapping_object: *mut c_void,
+            dw_desired_access: u32,
+            dw_file_offset_high: u32,
+            dw_file_offset_low: u32,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *const c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hfile = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if hfile.is_null() || hfile == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut size: i64 = 0;
+        if GetFileSizeEx(hfile, &mut size) == 0 || size <= 0 || size > MAX_FONT_BYTES {
+            CloseHandle(hfile);
+            return None;
+        }
+        let hmap = CreateFileMappingW(hfile, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if hmap.is_null() {
+            CloseHandle(hfile);
+            return None;
+        }
+        let ptr = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, size as usize);
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr as *const u8, size as usize))
+    }
+}
+
+/// 加载系统 CJK 字体（微软雅黑优先），保证中文显示并最小化私有内存占用。
 pub fn install_system_fonts(ctx: &egui::Context) {
     let candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
@@ -360,11 +437,23 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     ];
     for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+        #[cfg(windows)]
+        let font_data = map_font_readonly_static(path)
+            .map(egui::FontData::from_static)
+            .or_else(|| std::fs::read(path).ok().map(egui::FontData::from_owned));
+        #[cfg(not(windows))]
+        let font_data = std::fs::read(path).ok().map(egui::FontData::from_owned);
+
+        if let Some(data) = font_data {
             let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("cjk_sys".to_owned(), egui::FontData::from_owned(bytes));
+            // 移除与系统 CJK 字体重复/未使用的内嵌回退字体，节省解析开销与常驻内存
+            for unused in ["Ubuntu-Light", "NotoEmoji-Regular"] {
+                fonts.font_data.remove(unused);
+                for list in fonts.families.values_mut() {
+                    list.retain(|name| name != unused);
+                }
+            }
+            fonts.font_data.insert("cjk_sys".to_owned(), data);
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)

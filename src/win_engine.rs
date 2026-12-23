@@ -123,6 +123,7 @@ pub struct EngineState {
     pub recent_logs: VecDeque<String>,
     pub last_hidden_hwnd: isize,
     pub all_minimized: bool,
+    ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl EngineState {
@@ -141,6 +142,17 @@ impl EngineState {
             recent_logs: VecDeque::new(),
             last_hidden_hwnd: 0,
             all_minimized: false,
+            ui_wake: None,
+        }
+    }
+
+    pub fn set_ui_wake(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.ui_wake = Some(cb);
+    }
+
+    fn notify_ui(&self) {
+        if let Some(cb) = &self.ui_wake {
+            cb();
         }
     }
 
@@ -159,6 +171,7 @@ impl EngineState {
             }
         }
         self.ui_events.push_back(ev);
+        self.notify_ui();
     }
 
     pub fn push_log(&mut self, msg: String) {
@@ -881,7 +894,14 @@ impl Shared {
             .is_ok()
         {
             let weak: Weak<Shared> = Arc::downgrade(self);
-            std::thread::spawn(move || worker_loop(weak));
+            let spawned = std::thread::Builder::new()
+                .name("dction-worker".into())
+                .stack_size(512 * 1024)
+                .spawn(move || worker_loop(weak));
+            if spawned.is_err() {
+                let weak_fb: Weak<Shared> = Arc::downgrade(self);
+                std::thread::spawn(move || worker_loop(weak_fb));
+            }
         }
     }
 
@@ -1361,27 +1381,37 @@ impl KeyManagerEngine {
                 .shutdown_requested
                 .store(false, Ordering::SeqCst);
             let weak: Weak<Shared> = Arc::downgrade(&self.shared);
-            std::thread::spawn(move || {
+            let run_hook = move |w: Weak<Shared>| {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    win_impl::run_hook_loop(weak.clone());
+                    win_impl::run_hook_loop(w.clone());
                 }));
                 if result.is_err() {
-                    if let Some(shared) = weak.upgrade() {
+                    if let Some(shared) = w.upgrade() {
                         shared.hook_running.store(false, Ordering::SeqCst);
                         if let Ok(mut st) = shared.state.lock() {
                             st.hook_active = false;
                             st.hook_error = Some("钩子线程异常退出".into());
                             st.push_log("钩子线程异常退出，已停止".into());
+                            st.notify_ui();
                         }
                     }
                 }
-            });
+            };
+            let weak_fb = weak.clone();
+            let spawned = std::thread::Builder::new()
+                .name("dction-hook".into())
+                .stack_size(256 * 1024)
+                .spawn(move || run_hook(weak));
+            if spawned.is_err() {
+                std::thread::spawn(move || run_hook(weak_fb));
+            }
         }
         #[cfg(not(windows))]
         {
             if let Ok(mut st) = self.state.lock() {
                 st.hook_active = false;
                 st.hook_error = Some("全局钩子仅支持 Windows 平台".into());
+                st.notify_ui();
             }
         }
     }
@@ -1390,6 +1420,23 @@ impl KeyManagerEngine {
     /// （线程启动后检查 shutdown 标志自行退出）。
     pub fn shutdown(&self) {
         self.shared.shutdown();
+    }
+
+    /// 注册 UI 唤醒回调（事件到达时触发，替代轮询线程）。
+    pub fn set_ui_wake(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.set_ui_wake(cb);
+        }
+    }
+
+    /// 供托盘 Timer 直接切换引擎暂停状态（主窗口隐藏时亦可生效），返回新暂停状态。
+    pub fn pause_toggler(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let shared = self.shared.clone();
+        Arc::new(move || {
+            let next = !shared.snapshot().paused;
+            shared.set_paused(next, true);
+            next
+        })
     }
 
     /// 手动立即测试执行任意动作节点（供界面右键“测试执行”或弹出菜单点击调用）。
@@ -2573,6 +2620,7 @@ mod win_impl {
             }
             if let Ok(mut st) = shared.state.lock() {
                 st.hook_active = false;
+                st.notify_ui();
             }
             if let Ok(mut slot) = shared.hook_tid.lock() {
                 if *slot == Some(tid) {
@@ -2591,12 +2639,14 @@ mod win_impl {
                     GetLastError()
                 }));
                 st.push_log("创建全局键盘或鼠标钩子失败".into());
+                st.notify_ui();
             } else {
                 st.hook_active = true;
                 st.hook_error = None;
                 if log_start {
                     st.push_log("全局键盘与鼠标钩子已启动 (WH_KEYBOARD_LL / WH_MOUSE_LL)".into());
                 }
+                st.notify_ui();
             }
         }
     }
@@ -3461,6 +3511,7 @@ mod win_impl {
                             extended,
                         });
                         st.capture_mode = false;
+                        st.notify_ui();
                     }
                     return false;
                 }
@@ -3517,6 +3568,7 @@ mod win_impl {
                 extended,
             });
             st.capture_mode = false;
+            st.notify_ui();
         }
         true
     }
@@ -3592,6 +3644,7 @@ mod win_impl {
             pressed: is_down,
             extended,
         });
+        st.notify_ui();
         suppress
     }
 
@@ -5848,5 +5901,19 @@ mod tests {
             repeat_policy(&ActionKind::TypeText { text: "x".into() }),
             RepeatPolicy::CapPending(1)
         );
+    }
+
+    #[test]
+    fn ui_wake_callback_fires_on_event() {
+        use std::sync::atomic::AtomicUsize;
+        let mut st = EngineState::new(AppConfig::default_with_samples());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        st.set_ui_wake(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        st.push_ui_event(EngineUiEvent::SetPaused(true));
+        st.push_log("hello".into());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 }

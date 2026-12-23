@@ -40,10 +40,14 @@ use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::win_engine::{apply_startup_registry, EngineUiEvent, KeyManagerEngine};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_UI_LOGS: usize = 150;
+const MAX_UNDO_STEPS: usize = 10;
 
 enum UpdateEvent {
     Progress(UpdateProgress),
@@ -277,7 +281,7 @@ pub struct KeyManagerApp {
     search_query: String,
     search_cache: Option<SearchCache>,
     config_version: u64,
-    logs: Vec<String>,
+    logs: VecDeque<String>,
     toasts: Vec<Toast>,
     next_toast_id: u64,
     undo_stack: Vec<(String, AppConfig)>,
@@ -302,6 +306,8 @@ pub struct KeyManagerApp {
 
     tray: Option<TrayHandle>,
     tray_paused_label: Option<bool>,
+    tray_lang: Option<bool>,
+    window_hidden: bool,
     quitting: bool,
     window_pos: Option<[f32; 2]>,
     window_size: Option<[f32; 2]>,
@@ -337,18 +343,19 @@ impl KeyManagerApp {
         let engine = KeyManagerEngine::new(config.clone(), !is_screenshot);
 
         let mut toasts = Vec::new();
-        let mut logs = vec![if zh {
+        let mut logs = VecDeque::new();
+        logs.push_front(if zh {
             "Dction 已就绪。".to_string()
         } else {
             "Dction ready.".to_string()
-        }];
+        });
         if updated {
             let msg = if zh {
                 format!("已成功更新至 Dction v{}。", updater::CURRENT_VERSION)
             } else {
                 format!("Updated to Dction v{}.", updater::CURRENT_VERSION)
             };
-            logs.insert(0, msg.clone());
+            logs.push_front(msg.clone());
             toasts.push(Toast {
                 id: 3,
                 kind: ToastKind::Success,
@@ -358,7 +365,7 @@ impl KeyManagerApp {
             });
         }
         if let Some(notice) = load_notice {
-            logs.insert(0, notice.clone());
+            logs.push_front(notice.clone());
             let (kind, expires) = match load_notice_level {
                 NoticeLevel::Info => (ToastKind::Info, Some(Instant::now() + Duration::from_secs(6))),
                 NoticeLevel::Warning => (
@@ -383,7 +390,7 @@ impl KeyManagerApp {
                 } else {
                     format!("Failed to repair startup entry: {e}")
                 };
-                logs.insert(0, msg.clone());
+                logs.push_front(msg.clone());
                 toasts.push(Toast {
                     id: 2,
                     kind: ToastKind::Error,
@@ -394,38 +401,23 @@ impl KeyManagerApp {
             }
         }
 
-        // 引擎事件唤醒线程：空闲不重绘，事件到达才 request_repaint。
+        // 事件驱动唤醒：引擎状态变化时直接 request_repaint，不再起 60ms 空转轮询线程。
         if !is_screenshot {
-            let ctx = cc.egui_ctx.clone();
-            let state = engine.state.clone();
-            std::thread::spawn(move || {
-                let mut last_hook_active: Option<bool> = None;
-                loop {
-                    let mut wake = false;
-                    if let Ok(st) = state.lock() {
-                        if !st.ui_events.is_empty()
-                            || st.captured_input.is_some()
-                            || !st.recorded_steps.is_empty()
-                        {
-                            wake = true;
-                        }
-                        if last_hook_active != Some(st.hook_active) {
-                            last_hook_active = Some(st.hook_active);
-                            wake = true;
-                        }
-                    }
-                    if wake {
-                        ctx.request_repaint();
-                    }
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-            });
+            let wake_ctx = cc.egui_ctx.clone();
+            engine.set_ui_wake(Arc::new(move || {
+                wake_ctx.request_repaint();
+            }));
         }
 
         let tray = if is_screenshot {
             None
         } else {
-            TrayHandle::new(cc.egui_ctx.clone(), zh, config.paused)
+            TrayHandle::new(
+                cc.egui_ctx.clone(),
+                zh,
+                config.paused,
+                engine.pause_toggler(),
+            )
         };
 
         let page = Page::from_key(&ui_state.page);
@@ -487,6 +479,8 @@ impl KeyManagerApp {
             confirm: None,
             tray,
             tray_paused_label: None,
+            tray_lang: None,
+            window_hidden: false,
             quitting: false,
             window_pos: ui_state.window_pos,
             window_size: ui_state.window_size,
@@ -591,7 +585,7 @@ impl KeyManagerApp {
 
     fn push_undo(&mut self, label: String) {
         self.undo_stack.push((label, self.config.clone()));
-        if self.undo_stack.len() > 20 {
+        while self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
     }
@@ -649,6 +643,13 @@ impl KeyManagerApp {
 
     /// 主题/材质变化时刷新调色板与 DKMaterial/DWM 材质会话。
     fn refresh_palette(&mut self, ctx: &egui::Context) {
+        if self.window_hidden {
+            if crate::ui::platform::is_main_window_visible() {
+                self.window_hidden = false;
+            } else {
+                return;
+            }
+        }
         let dark = self.prefs.theme_mode.resolve_dark();
         let kind = self.prefs.material.kind;
         if self.last_failed_material != Some(kind) {
@@ -922,9 +923,9 @@ impl KeyManagerApp {
                     ctx.request_repaint();
                 }
                 EngineUiEvent::Log(line) => {
-                    self.logs.insert(0, line);
-                    if self.logs.len() > 200 {
-                        self.logs.truncate(200);
+                    self.logs.push_front(line);
+                    while self.logs.len() > MAX_UI_LOGS {
+                        self.logs.pop_back();
                     }
                 }
             }
@@ -944,6 +945,12 @@ impl KeyManagerApp {
         for cmd in commands {
             match cmd {
                 TrayCommand::ShowWindow => {
+                    self.window_hidden = false;
+                    // 托盘 Timer 可能在隐藏期间直接切换了引擎暂停状态
+                    let engine_paused = self.engine.is_paused();
+                    if self.config.paused != engine_paused {
+                        self.config.paused = engine_paused;
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -954,12 +961,14 @@ impl KeyManagerApp {
                 TrayCommand::Quit => self.quit(ctx),
             }
         }
-        if self.tray_paused_label != Some(self.config.paused) {
+        let zh = self.zh();
+        if self.tray_paused_label != Some(self.config.paused) || self.tray_lang != Some(zh) {
             self.tray_paused_label = Some(self.config.paused);
+            self.tray_lang = Some(zh);
             if let Some(tray) = &self.tray {
-                tray.set_paused_label(self.zh(), self.config.paused);
+                tray.set_paused_label(zh, self.config.paused);
                 tray.set_tooltip(if self.config.paused {
-                    if self.zh() {
+                    if zh {
                         "Dction（已暂停）"
                     } else {
                         "Dction (paused)"
@@ -971,12 +980,32 @@ impl KeyManagerApp {
         }
     }
 
+    fn enter_tray_idle(&mut self) {
+        self.window_hidden = true;
+        self.material_session.detach();
+        self.last_synced_size = None;
+        self.palette_key = (self.palette.dark, false, self.prefs.material.opacity);
+        self.search_cache = None;
+        self.options_page = None;
+        self.exception_page = None;
+        self.modifiers_page = None;
+        self.logs.shrink_to_fit();
+        self.undo_stack.shrink_to_fit();
+        self.save_ui_state();
+        let _ = storage::save_config(&self.config);
+        crate::ui::platform::trim_working_set();
+    }
+
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         self.save_ui_state();
         let _ = storage::save_config(&self.config);
+        self.material_session.detach();
         self.engine.shutdown();
+        self.tray = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // egui-winit 0.29 的 ViewportCommand::Close 需下一帧才置 integration.close = true
+        ctx.request_repaint();
     }
 
     fn handle_close_request(&mut self, ctx: &egui::Context) {
@@ -987,18 +1016,22 @@ impl KeyManagerApp {
             if self.prefs.close_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.save_ui_state();
-                let _ = storage::save_config(&self.config);
+                self.enter_tray_idle();
             } else {
                 self.quitting = true;
                 self.save_ui_state();
                 let _ = storage::save_config(&self.config);
+                self.material_session.detach();
                 self.engine.shutdown();
+                self.tray = None;
             }
         }
     }
 
     fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        if self.window_hidden {
+            return;
+        }
         let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
         if let Some(rect) = inner {
             let size = [rect.width(), rect.height()];
@@ -2766,6 +2799,7 @@ impl KeyManagerApp {
             .clicked()
             {
                 self.logs.clear();
+                self.logs.shrink_to_fit();
             }
             if button_enabled(
                 ui,
@@ -2776,7 +2810,12 @@ impl KeyManagerApp {
             )
             .clicked()
             {
-                let all = self.logs.join("\n");
+                let all = self
+                    .logs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 if crate::win_engine::set_clipboard_text(&all) {
                     self.info_toast(if zh {
                         "日志已复制".into()
@@ -3685,6 +3724,9 @@ impl eframe::App for KeyManagerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.quitting {
+            self.config.paused = self.engine.is_paused();
+        }
         self.save_ui_state();
         let _ = storage::save_config(&self.config);
         if let Some(ed) = &mut self.action_editor {
@@ -3698,6 +3740,7 @@ impl eframe::App for KeyManagerApp {
         }
         self.material_session.detach();
         self.engine.shutdown();
+        self.tray = None;
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
