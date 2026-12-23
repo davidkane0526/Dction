@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.1.2] - 2026-12-23
+
+### Added
+- **完整解析原版 `profiles.kps` 配置文件、动作与应用例外规则**：基于真实 `.kps` 样本与反编译结果实现 `Manager` 对象类型索引表、`Settings` 活动配置流 ID、`ClipboardActions` 剪贴板流排除（避免误导入或误报孤立流）、`Limitations` 应用例外规则（含 `OnlyIn` / `ExceptIn`、程序路径 / 文件夹 / 窗口标题三类条目及重名自动去重与完全相同规则复用），以及 Profile 动作树条目解析。
+- **支持导入的原版动作类型与触发条件**：完整迁移 `KeyCombination`（type=3，含鼠标内部扫描码与键盘 extended 位）、`LaunchProgram`（type=6，含 Win32 `SW_*` 显示模式与参数）与已验证签名的 `SystemCommand`（type=9，显示器关闭），以及 53 字节通用触发/条件块（修饰键、长按拍数、二次按键、Caps/Num/Scroll Lock 与全屏条件、应用例外关联）；导入后自动切换到新导入的活动配置文件。
+- **安全与零静默丢失保障**：未在样本中验证载荷格式的动作类型（如 12/14 及未知 `SystemCommand` 载荷）、越界例外索引（安全禁用）、非零未知条件扩展字节、非空修饰键记录与尾随数据均显式写入迁移报告并标记 `Partial`，绝不猜测执行或静默丢弃。
+
+### Fixed
+- 修复 `settings.dat` 布局识别 `detect_settings_layout` 在 `LayoutBoolAt4` 且粘贴延时为 0 时可能误判为 `LayoutBssBoolAt6` 的边界问题。
+- 更新原版迁移对话框提示文案，明确 `profiles.kps` 会迁移配置文件、已支持动作与应用例外规则。
+
 ## [v0.1.1] - 2026-12-23
 
 ### Fixed

@@ -355,6 +355,24 @@ impl WindowShowMode {
             WindowShowMode::ForceMinimize => 11,
         }
     }
+
+    pub fn from_win32_sw(sw: u32) -> Option<Self> {
+        Some(match sw {
+            0 => WindowShowMode::Hidden,
+            1 => WindowShowMode::Normal,
+            2 => WindowShowMode::Minimized,
+            3 => WindowShowMode::Maximized,
+            4 => WindowShowMode::Inactive,
+            5 => WindowShowMode::Show,
+            6 => WindowShowMode::Minimize,
+            7 => WindowShowMode::ShowMinNoActive,
+            8 => WindowShowMode::ShowNoActivate,
+            9 => WindowShowMode::Restore,
+            10 => WindowShowMode::ShowDefault,
+            11 => WindowShowMode::ForceMinimize,
+            _ => return None,
+        })
+    }
 }
 
 /// 截图来源（对应 Dialog 158）

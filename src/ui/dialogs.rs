@@ -1932,9 +1932,9 @@ pub fn show_import_export_dialog(
             ui.add(
                 egui::Label::new(
                     RichText::new(if zh {
-                        "profiles.kps 将作为新配置文件追加（不覆盖现有）；settings.dat 仅更新全局选项、暂停状态与录制热键（不含动作或配置文件）。导入后会生成详细迁移报告。"
+                        "profiles.kps 将作为新配置文件追加（迁移配置文件、已支持动作与应用例外规则，不覆盖现有）；settings.dat 仅更新全局选项、暂停状态与录制热键（不含动作或配置文件）。导入后会生成详细迁移报告。"
                     } else {
-                        "profiles.kps is appended as new profiles (existing ones kept); settings.dat only updates options, pause state and record hotkeys (no actions or profiles). A detailed migration report is shown after import."
+                        "profiles.kps is appended as new profiles (migrating profiles, supported actions, and application exceptions; existing ones kept); settings.dat only updates options, pause state and record hotkeys (no actions or profiles). A detailed migration report is shown after import."
                     })
                     .size(12.0)
                     .color(pal.text_hint),
