@@ -174,8 +174,8 @@ fn main() -> eframe::Result<()> {
         ui_state.page = p;
     }
 
-    let default_size = [1060.0, 740.0];
-    let min_size = [820.0, 580.0];
+    let default_size = [1060.0 * ui::UI_SCALE, 740.0 * ui::UI_SCALE];
+    let min_size = [820.0 * ui::UI_SCALE, 580.0 * ui::UI_SCALE];
     let inner_size = ui_state
         .window_size
         .map(|s| [s[0].max(min_size[0]), s[1].max(min_size[1])])
@@ -242,6 +242,7 @@ fn main() -> eframe::Result<()> {
         MAIN_WINDOW_TITLE,
         options,
         Box::new(move |cc| {
+            cc.egui_ctx.set_zoom_factor(ui::UI_SCALE);
             Ok(Box::new(KeyManagerApp::new(cc, config, ui_state, launch)))
         }),
     )

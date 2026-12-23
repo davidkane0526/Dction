@@ -5,7 +5,7 @@
 use super::controls::*;
 use super::dialogs::{paint_app_mark, tr, ImportExportDialogState};
 use super::icons::{paint_icon, Icon};
-use super::theme::{font, font_semibold, mix, motion, Palette};
+use super::theme::{font, font_semibold, mix, motion};
 use super::{KeyManagerApp, Page, ToastKind};
 use crate::model::UiLanguage;
 use egui::{
@@ -14,7 +14,6 @@ use egui::{
 };
 
 const SIDEBAR_W: f32 = 216.0;
-const SHEET_GAP: f32 = 8.0;
 const CAPTION_W: f32 = 46.0;
 const EDGE: f32 = 5.0;
 
@@ -22,25 +21,27 @@ fn is_maximized(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().maximized.unwrap_or(false))
 }
 
-fn fill_frame(pal: &Palette) -> egui::Frame {
-    egui::Frame::none().fill(pal.canvas)
-}
 
 impl KeyManagerApp {
     pub(super) fn render_shell(&mut self, ctx: &egui::Context) {
-        let pal = self.palette;
+        // 半透明底色整窗只画一次；各面板分别填充会在接缝处露出细线
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.screen_rect(),
+            0.0,
+            self.palette.canvas,
+        );
         if TITLEBAR_H > 0.0 {
             egui::TopBottomPanel::top("titlebar")
                 .exact_height(TITLEBAR_H)
                 .show_separator_line(false)
-                .frame(fill_frame(&pal))
+                .frame(egui::Frame::none())
                 .show(ctx, |ui| self.render_titlebar(ui));
         }
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_W)
             .resizable(false)
             .show_separator_line(false)
-            .frame(fill_frame(&pal).inner_margin(egui::Margin {
+            .frame(egui::Frame::none().inner_margin(egui::Margin {
                 left: 12.0,
                 right: 12.0,
                 top: if TITLEBAR_H > 0.0 { 4.0 } else { 12.0 },
@@ -48,23 +49,16 @@ impl KeyManagerApp {
             }))
             .show(ctx, |ui| self.render_sidebar(ui));
         egui::CentralPanel::default()
-            .frame(fill_frame(&pal))
+            .frame(egui::Frame::none())
             .show(ctx, |ui| {
-                let mut rect = ui.max_rect();
-                rect.max -= Vec2::splat(SHEET_GAP);
-                if TITLEBAR_H == 0.0 {
-                    rect.min.y += SHEET_GAP;
-                }
-                ui.painter().rect(
-                    rect,
-                    CARD_RADIUS,
-                    pal.sheet,
-                    egui::Stroke::new(1.0_f32, pal.border),
-                );
+                // 内容与侧栏、标题栏共用同一层材质，中间不画面板边界
+                let rect = ui.max_rect();
                 let mut inner = rect.shrink2(vec2(24.0, 20.0));
+                inner.min.x = rect.min.x + 16.0;
+                inner.min.y = rect.min.y + if TITLEBAR_H > 0.0 { 8.0 } else { 20.0 };
                 if self.page != Page::Actions && self.page != Page::Logs {
-                    // 滚动页一直铺到面板底边，不在半空截断
-                    inner.max.y = rect.bottom() - 4.0;
+                    // 滚动页一直铺到窗口底边，不在半空截断
+                    inner.max.y = rect.bottom();
                 }
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()

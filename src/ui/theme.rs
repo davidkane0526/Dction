@@ -1,7 +1,7 @@
 //! 设计令牌与 egui 全局样式。
 //!
 //! 中性灰阶 + 单一强调色。窗口底层交给 DKMaterial，界面只在其上叠一层内容面板：
-//! `canvas`（侧栏/标题栏的极淡着色）→ `sheet`（内容面板）→ `card`（分组）→ `elevated`（浮层）。
+//! `canvas`（整窗同一层着色）→ `card`（分组）→ `elevated`（浮层）。
 //! 材质不可用时 `translucent=false`，全部回退为不透明同色，文字对比度不变。
 
 use egui::{Color32, FontFamily, FontId, Rounding, Stroke};
@@ -85,13 +85,17 @@ pub fn system_prefers_dark() -> bool {
 
 /// 半粗字体族名。`install_system_fonts` 保证它始终已注册。
 pub const SEMIBOLD: &str = "semibold";
+/// 小字号强调用的字体族名，同样始终已注册。
+pub const STRONG: &str = "strong";
 
 /// 正文字号阶梯：11 / 12 / 13 / 15 / 22。
 pub fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
+/// 小字号的中文粗体笔画会挤成一团，16 以下只加粗拉丁字母，中文用常规字重。
 pub fn font_semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+    let family = if size < 16.0 { STRONG } else { SEMIBOLD };
+    FontId::new(size, FontFamily::Name(family.into()))
 }
 pub fn font_mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
@@ -172,8 +176,6 @@ pub struct Palette {
     pub translucent: bool,
     /// 窗口底层；材质生效时是一层很淡的着色。
     pub canvas: Color32,
-    /// 承载页面内容的面板。
-    pub sheet: Color32,
     /// 面板上的分组底。
     pub card: Color32,
     /// 对话框、菜单、Toast（始终不透明）。
@@ -214,20 +216,20 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// `opacity_pct` 只影响材质之上的两层（canvas / sheet），浮层与控件始终保持实底可读。
+    /// `opacity_pct` 只影响材质之上的整窗着色（canvas），浮层与控件始终保持实底可读。
     pub fn resolve_with_opacity(dark: bool, translucent: bool, opacity_pct: u8) -> Self {
         let o = opacity_pct.clamp(30, 100) as f32 / 100.0;
-        let (canvas_a, sheet_a) = if translucent {
-            (o * 0.45, 0.50 + o * 0.50)
+        // 30% 到 100% 映射为 0.40 到 1.0，最低档仍保证正文可读
+        let canvas_a = if translucent {
+            0.40 + (o - 0.30) / 0.70 * 0.60
         } else {
-            (1.0, 1.0)
+            1.0
         };
         if dark {
             Self {
                 dark,
                 translucent,
-                canvas: alpha(0x161617, canvas_a),
-                sheet: alpha(0x1D1D1F, sheet_a),
+                canvas: alpha(0x1A1A1C, canvas_a),
                 card: if translucent { alpha(0xFFFFFF, 0.05) } else { rgb(0x272729) },
                 elevated: rgb(0x2A2A2C),
                 raised: rgb(0x3B3B3E),
@@ -260,9 +262,8 @@ impl Palette {
             Self {
                 dark,
                 translucent,
-                canvas: alpha(0xEDEDEF, canvas_a),
-                sheet: alpha(0xF7F7F8, sheet_a),
-                card: rgb(0xFFFFFF),
+                canvas: alpha(0xF3F3F4, canvas_a),
+                card: if translucent { alpha(0xFFFFFF, 0.72) } else { rgb(0xFFFFFF) },
                 elevated: rgb(0xFFFFFF),
                 raised: rgb(0xFFFFFF),
                 field: alpha(0x1A1A1C, 0.05),
@@ -564,11 +565,15 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     };
     let prop = chain(&[&latin, &cjk], &builtin_prop);
     let semi = chain(&[&latin_semi, &cjk_semi, &latin, &cjk], &builtin_prop);
+    let strong = chain(&[&latin_semi, &latin, &cjk], &builtin_prop);
     let mono = chain(&[&mono, &cjk], &builtin_mono);
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts
         .families
         .insert(FontFamily::Name(SEMIBOLD.into()), semi);
+    fonts
+        .families
+        .insert(FontFamily::Name(STRONG.into()), strong);
     fonts.families.insert(FontFamily::Monospace, mono);
     ctx.set_fonts(fonts);
 }
@@ -603,7 +608,7 @@ mod tests {
     fn text_contrast_meets_aa() {
         for dark in [false, true] {
             let p = Palette::resolve_with_opacity(dark, false, 65);
-            for bg in [p.canvas, p.sheet, p.card, p.elevated] {
+            for bg in [p.canvas, p.card, p.elevated] {
                 for surface in [bg, over(p.selected, bg), over(p.field, bg)] {
                     for fg in [p.text, p.text_muted, p.text_hint, p.accent, p.danger, p.success] {
                         assert!(

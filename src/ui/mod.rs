@@ -268,6 +268,9 @@ struct SearchCache {
     matched: HashSet<u64>,
 }
 
+/// 界面整体比例：所有尺寸和字号同乘。
+pub const UI_SCALE: f32 = 0.9;
+
 /// 启动参数中影响界面的部分。
 pub struct LaunchOptions {
     pub load_notice: Option<String>,
@@ -1093,8 +1096,10 @@ impl KeyManagerApp {
             return;
         }
         let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+        // 建窗时整体缩放尚未生效，几何按未缩放的逻辑像素保存，否则每次启动窗口都会变大
+        let zoom = ctx.zoom_factor();
         if let Some(rect) = inner {
-            let size = [rect.width(), rect.height()];
+            let size = [rect.width() * zoom, rect.height() * zoom];
             if self.window_size.map_or(true, |s| {
                 (s[0] - size[0]).abs() > 1.0 || (s[1] - size[1]).abs() > 1.0
             }) {
@@ -1103,7 +1108,7 @@ impl KeyManagerApp {
             }
         }
         if let Some(rect) = outer {
-            let pos = [rect.min.x, rect.min.y];
+            let pos = [rect.min.x * zoom, rect.min.y * zoom];
             if self.window_pos.map_or(true, |p| {
                 (p[0] - pos[0]).abs() > 1.0 || (p[1] - pos[1]).abs() > 1.0
             }) {

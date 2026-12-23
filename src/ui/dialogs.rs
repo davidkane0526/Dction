@@ -1013,7 +1013,7 @@ pub fn render_appearance_section(
                 tr(zh, "表面不透明度", "Surface opacity"),
                 Some(tr(
                     zh,
-                    "数值越低，侧栏和面板透出的材质越多",
+                    "数值越低，窗口透出的材质越多",
                     "Lower values let more of the material through",
                 )),
                 &mut opacity,
@@ -2141,6 +2141,8 @@ pub fn show_popup_menu(
     // 多显示器不同缩放时不再偏移/越界；取不到时回退主窗口缩放。
     let pos = match target_monitor(st.menu.screen_pos) {
         Some((ppp, work_px)) => {
+            // 显示器 DPI 之外还要计入界面整体缩放，否则菜单会偏离光标
+            let ppp = ppp * ctx.zoom_factor();
             let logical = physical_to_logical(st.menu.screen_pos, ppp);
             let work = (
                 work_px.0 as f32 / ppp,
