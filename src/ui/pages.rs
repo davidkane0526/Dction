@@ -34,15 +34,15 @@ fn page_header(
     actions: impl FnOnce(&mut Ui),
 ) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
     let text_w = (w - reserve_right - 16.0).max(80.0);
     let t = fit_text(ui.painter(), title, font_semibold(20.0), pal.text, text_w);
-    let d = fit_text(ui.painter(), desc, font(12.0), pal.text_hint, text_w);
-    let y = rect.center().y - (t.size().y + d.size().y + 2.0) / 2.0;
+    let d = fit_text(ui.painter(), desc, font(13.0), pal.text_hint, text_w);
+    let y = rect.center().y - (t.size().y + d.size().y + 4.0) / 2.0;
     let th = t.size().y;
     ui.painter().galley(pos2(rect.left(), y), t, pal.text);
     ui.painter()
-        .galley(pos2(rect.left(), y + th + 2.0), d, pal.text_hint);
+        .galley(pos2(rect.left(), y + th + 4.0), d, pal.text_hint);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("header_actions")
@@ -1404,9 +1404,9 @@ impl TreeRow<'_> {
         );
         let left = x + 52.0;
         let f = if node.kind.is_folder() {
-            font_semibold(13.0)
+            font_semibold(14.0)
         } else {
-            font(13.0)
+            font(14.0)
         };
         let color = if node.enabled {
             pal.text

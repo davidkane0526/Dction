@@ -6,6 +6,7 @@
 //! 都会清理捕获状态。
 
 use super::controls::*;
+use super::first_frame;
 use super::icons::{paint_icon, Icon};
 use super::material::{MaterialKind, MaterialPrefs, MaterialSession, SurfaceRole};
 use super::theme::{font, font_semibold, Palette, ThemeMode};
@@ -41,6 +42,8 @@ pub struct UiPrefs {
     pub material: crate::ui::material::MaterialPrefs,
     /// 关闭窗口隐藏到托盘（false = 关闭即退出）。
     pub close_to_tray: bool,
+    /// 在通知区域显示托盘图标。
+    pub show_tray_icon: bool,
     /// 启动时自动检查 GitHub Releases 更新。
     pub auto_check_updates: bool,
 }
@@ -51,6 +54,7 @@ impl Default for UiPrefs {
             theme_mode: ThemeMode::System,
             material: crate::ui::material::MaterialPrefs::default(),
             close_to_tray: true,
+            show_tray_icon: true,
             auto_check_updates: true,
         }
     }
@@ -123,7 +127,7 @@ pub fn show_confirm(
     }
     let (result, backdrop) = modal(ctx, pal, id, 432.0, |ui| {
         let close = modal_header(ui, pal, title, None, tr(zh, "关闭", "Close"));
-        label(ui, body, 13.0, pal.text_muted);
+        label(ui, body, 14.0, pal.text_muted);
         let footer = modal_footer(ui, pal, zh, confirm_label, danger);
         if close {
             Some(false)
@@ -274,7 +278,7 @@ pub fn render_exception_editor(
     field_label(ui, pal, tr(zh, "名称", "Name"));
     ui.horizontal(|ui| {
         let auto_label = tr(zh, "按条目自动命名", "Name from entries");
-        let auto_w = text_width(ui, auto_label, font(13.0)) + 28.0;
+        let auto_w = text_width(ui, auto_label, font(14.0)) + 28.0;
         let input_w = (ui.available_width() - auto_w - 16.0).max(160.0);
         let enabled = !st.rule.auto_name;
         text_input_enabled(
@@ -348,7 +352,8 @@ pub fn render_exception_editor(
                     if resp.clicked() {
                         st.selected_entry_idx = Some(idx);
                     }
-                    if removed || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Delete)))
+                    if removed
+                        || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Delete)))
                     {
                         delete_idx = Some(idx);
                     }
@@ -445,11 +450,7 @@ pub fn render_exception_editor(
             ui,
             pal,
             &mut st.window_title_input,
-            tr(
-                zh,
-                "窗口标题，区分大小写",
-                "Window title, case-sensitive",
-            ),
+            tr(zh, "窗口标题，区分大小写", "Window title, case-sensitive"),
             input_w,
         );
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -507,12 +508,7 @@ fn entry_row(
 }
 
 /// 运行窗口行。Some(true)=按程序添加 Some(false)=按标题添加。
-fn running_window_row(
-    ui: &mut Ui,
-    pal: &Palette,
-    zh: bool,
-    w: &RunningWindowInfo,
-) -> Option<bool> {
+fn running_window_row(ui: &mut Ui, pal: &Palette, zh: bool, w: &RunningWindowInfo) -> Option<bool> {
     let mut out = None;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
     let mut side = ui.new_child(
@@ -1122,39 +1118,56 @@ pub fn render_general_and_recording_section(
     zh: bool,
 ) {
     poll_options_capture(ui.ctx(), st);
-    group(ui, pal, tr(zh, "启动与窗口", "Startup and window"), |ui| {
-        switch_row(
-            ui,
-            pal,
-            tr(zh, "随 Windows 启动", "Launch when Windows starts"),
-            None,
-            &mut st.opts.launch_on_startup,
-        );
-        divider(ui, pal);
-        switch_row(
-            ui,
-            pal,
-            tr(zh, "在任务栏显示图标", "Show in the taskbar"),
-            Some(tr(
-                zh,
-                "重启 Dction 后生效；关闭后从托盘图标打开窗口",
-                "Applies after restarting Dction; when off, open it from the tray",
-            )),
-            &mut st.opts.show_in_taskbar,
-        );
-        divider(ui, pal);
-        switch_row(
-            ui,
-            pal,
-            tr(zh, "关闭窗口时隐藏到托盘", "Hide to tray on close"),
-            Some(tr(
-                zh,
-                "映射继续运行；关闭此项后，关窗即退出",
-                "Remapping keeps running; when off, closing quits Dction",
-            )),
-            &mut prefs.close_to_tray,
-        );
-    });
+    group(
+        ui,
+        pal,
+        tr(zh, "启动与窗口", "Startup and window"),
+        |ui| {
+            switch_row(
+                ui,
+                pal,
+                tr(zh, "随 Windows 启动", "Launch when Windows starts"),
+                None,
+                &mut st.opts.launch_on_startup,
+            );
+            divider(ui, pal);
+            switch_row(
+                ui,
+                pal,
+                tr(zh, "在任务栏显示图标", "Show in the taskbar"),
+                Some(tr(
+                    zh,
+                    "重启 Dction 后生效；关闭后从托盘图标或再次运行 Dction 打开窗口",
+                    "Applies after a restart; when off, use the tray icon or run Dction again",
+                )),
+                &mut st.opts.show_in_taskbar,
+            );
+            divider(ui, pal);
+            switch_row(
+                ui,
+                pal,
+                tr(zh, "关闭窗口后继续在后台运行", "Keep running when closed"),
+                Some(tr(
+                    zh,
+                    "映射不会中断；关闭此项后，关窗即退出",
+                    "Remapping stays on; when off, closing the window quits",
+                )),
+                &mut prefs.close_to_tray,
+            );
+            divider(ui, pal);
+            switch_row(
+                ui,
+                pal,
+                tr(zh, "显示托盘图标", "Show the tray icon"),
+                Some(tr(
+                    zh,
+                    "关闭后，再次运行 Dction 即可打开窗口",
+                    "When off, run Dction again to open the window",
+                )),
+                &mut prefs.show_tray_icon,
+            );
+        },
+    );
 
     group(ui, pal, tr(zh, "录制热键", "Recording hotkeys"), |ui| {
         for (is_start, title, desc) in [
@@ -1644,10 +1657,10 @@ pub fn show_import_export_dialog(
             },
         );
         ui.horizontal(|ui| {
-            let browse = Btn::new(tr(zh, "选择文件夹", "Choose folder"), BtnKind::Secondary)
-                .enabled(!busy);
-            let file = Btn::new(tr(zh, "选择文件", "Choose file"), BtnKind::Secondary)
-                .enabled(!busy);
+            let browse =
+                Btn::new(tr(zh, "选择文件夹", "Choose folder"), BtnKind::Secondary).enabled(!busy);
+            let file =
+                Btn::new(tr(zh, "选择文件", "Choose file"), BtnKind::Secondary).enabled(!busy);
             let mut side = browse.measure(ui) + 8.0;
             if is_legacy {
                 side += file.measure(ui) + 8.0;
@@ -1770,20 +1783,14 @@ pub fn show_import_export_dialog(
                         start_io(ctx, st, cfg);
                     }
                 }
-                if button_enabled(
-                    ui,
-                    pal,
-                    tr(zh, "关闭", "Close"),
-                    BtnKind::Secondary,
-                    !busy,
-                )
-                .clicked()
+                if button_enabled(ui, pal, tr(zh, "关闭", "Close"), BtnKind::Secondary, !busy)
+                    .clicked()
                 {
                     close = true;
                 }
                 if busy {
                     ui.add_space(8.0);
-                    label(ui, tr(zh, "处理中…", "Working…"), 13.0, pal.text_muted);
+                    label(ui, tr(zh, "处理中…", "Working…"), 14.0, pal.text_muted);
                     ui.add(egui::Spinner::new().size(16.0).color(pal.accent));
                 }
             },
@@ -1814,12 +1821,7 @@ fn start_io(ctx: &egui::Context, st: &mut ImportExportDialogState, cfg: &AppConf
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let done = if is_export {
-            match storage::export_to_folder(
-                &work_cfg,
-                &path,
-                include_settings,
-                include_clipboard,
-            ) {
+            match storage::export_to_folder(&work_cfg, &path, include_settings, include_clipboard) {
                 Ok(msg) => IoDone {
                     toast_summary: Some(msg.clone()),
                     result: Ok(msg),
@@ -1905,6 +1907,7 @@ pub struct PopupMenuState {
     /// 菜单窗口自己的 DKMaterial 会话，关闭时随状态一起释放。
     material: MaterialSession,
     glass: bool,
+    hwnd: usize,
 }
 
 impl PopupMenuState {
@@ -1924,6 +1927,7 @@ impl PopupMenuState {
             finished: None,
             material: MaterialSession::with_role(SurfaceRole::Menu),
             glass: false,
+            hwnd: 0,
         }
     }
 }
@@ -2013,7 +2017,7 @@ fn clamp_menu_pos(
 /// 目标点所在显示器的 (缩放 ppp, 工作区物理像素 (l, t, r, b))。
 /// Windows: MonitorFromPoint + GetDpiForMonitor + GetMonitorInfoW；
 /// 非 Windows 或任一步失败返回 None，调用方回退主窗口缩放逻辑。
-fn target_monitor(screen_pos: (i32, i32)) -> Option<(f32, (i32, i32, i32, i32))> {
+pub(super) fn target_monitor(screen_pos: (i32, i32)) -> Option<(f32, (i32, i32, i32, i32))> {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -2194,15 +2198,28 @@ pub fn show_popup_menu(
             vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, height)));
             st.material.sync();
         }
-        if st.frames == 2 {
-            // 首帧之后窗口句柄才可用
-            let hwnd = super::platform::find_own_window(MENU_WINDOW_TITLE);
-            if hwnd != 0 {
-                super::platform::round_window_corners(hwnd, true);
-                st.glass = st.material.apply(hwnd, &prefs, pal.dark, false);
+        if st.hwnd == 0 && st.frames <= 3 {
+            st.hwnd = super::platform::find_own_window(MENU_WINDOW_TITLE);
+            if st.hwnd != 0 {
+                super::platform::round_window_corners(st.hwnd, true);
+                if prefs.kind.is_translucent() {
+                    // 菜单和材质一起出现
+                    first_frame::watch(st.hwnd, true);
+                    first_frame::hide_until_ready(st.hwnd);
+                }
             }
         }
-        if st.frames <= 3 || (st.glass && !st.material.is_ready()) {
+        if st.hwnd != 0 && !st.glass {
+            st.glass = st.material.apply(st.hwnd, &prefs, pal.dark, false);
+            if st.glass {
+                first_frame::attached(st.hwnd);
+            } else if !st.material.wants_retry() {
+                first_frame::detached(st.hwnd);
+            }
+        }
+        first_frame::frame(st.hwnd);
+        let waiting = first_frame::is_waiting(st.hwnd);
+        if st.frames <= 3 || waiting || (st.glass && !st.material.is_ready()) {
             vctx.request_repaint();
         }
         let focused = vctx.input(|i| i.viewport().focused);
@@ -2299,7 +2316,7 @@ pub fn show_popup_menu(
             }
         }
 
-        let glass = st.glass && st.material.is_ready();
+        let glass = st.glass && (waiting || st.material.is_ready());
         let fill = if glass {
             pal.elevated.gamma_multiply(0.72)
         } else {
@@ -2345,7 +2362,7 @@ pub fn show_popup_menu(
                                 pos2(r.left() + 12.0, r.center().y),
                                 Align2::LEFT_CENTER,
                                 tr(zh, "这个菜单还没有动作", "This menu has no actions yet"),
-                                font(13.0),
+                                font(14.0),
                                 pal.text_hint,
                             );
                         }
@@ -2401,7 +2418,7 @@ fn menu_row(ui: &mut Ui, pal: &Palette, st: &mut PopupMenuState, node: &ActionNo
         let g = fit_text(
             ui.painter(),
             &clean_menu_name(&node.name),
-            font(13.0),
+            font(14.0),
             fg,
             rect.right() - 36.0 - (x + 28.0),
         );

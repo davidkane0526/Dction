@@ -1,0 +1,271 @@
+//! 窗口出现时等玻璃特效就绪再上屏（与 Din 的 `first_frame` 同一做法）。
+//!
+//! DWM 在材质挂载之后才异步编译玻璃特效，编译完之前玻璃是空的；电脑忙时要等更久。马上显示
+//! 窗口，就会先看到没有材质的样子。这里在窗口即将显示时用 `DWMWA_CLOAK` 隐去它和背后的玻璃：
+//! 窗口照常绘制、获得焦点，只是不上屏；材质就绪并画过一帧后再让两者同时出现。
+//!
+//! 主窗口从启动、托盘或第二实例被唤出都会经过 `WM_SHOWWINDOW`，所以用子类化统一拦截。
+
+#[cfg(windows)]
+mod imp {
+    use std::cell::RefCell;
+    use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
+    };
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW, GWLP_HWNDPARENT,
+        WM_NCDESTROY, WM_SHOWWINDOW,
+    };
+
+    use crate::ui::material::{native_host, native_ready};
+
+    const TIMER_ID: usize = 0x4443_5446; // "DCTF"
+    const SUBCLASS_ID: usize = 0x4443_5446;
+    const POLL_MS: u32 = 10;
+    /// 材质一直不就绪时也要显示窗口。从窗口可见后的第一次轮询算起。
+    const LIMIT: Duration = Duration::from_millis(800);
+    /// 取消隐去后最多等几帧。
+    const MAX_FLUSHES: u32 = 6;
+
+    struct Entry {
+        window: usize,
+        /// 显示前需要先隐去等待材质。
+        armed: bool,
+        waiting: bool,
+        glass: usize,
+        attached: bool,
+        /// 材质挂载之后宿主画过的帧数。
+        frames: u32,
+        until: Option<Instant>,
+    }
+
+    thread_local! {
+        static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn with<R>(window: usize, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
+        ENTRIES.with(|e| {
+            e.borrow_mut()
+                .iter_mut()
+                .find(|e| e.window == window)
+                .map(f)
+        })
+    }
+
+    /// 开始跟踪窗口。`armed` 为真时，它每次显示前都会先隐去等材质。
+    pub fn watch(window: usize, armed: bool) {
+        if window == 0 || with(window, |e| e.armed = armed).is_some() {
+            return;
+        }
+        if unsafe { SetWindowSubclass(window as HWND, Some(subclass), SUBCLASS_ID, 0) } == 0 {
+            return;
+        }
+        ENTRIES.with(|e| {
+            e.borrow_mut().push(Entry {
+                window,
+                armed,
+                waiting: false,
+                glass: 0,
+                attached: false,
+                frames: 0,
+                until: None,
+            })
+        });
+    }
+
+    /// 立即隐去窗口，等材质就绪再出现。
+    pub fn hide_until_ready(window: usize) {
+        if !matches!(with(window, |e| e.waiting), Some(false)) || !cloak(window, true) {
+            return;
+        }
+        let glass = with(window, |e| {
+            e.waiting = true;
+            e.frames = 0;
+            e.until = None;
+            e.glass
+        });
+        if let Some(g) = glass.filter(|&g| g != 0) {
+            cloak(g, true);
+        }
+        if unsafe { SetTimer(window as HWND, TIMER_ID, POLL_MS, Some(poll)) } == 0 {
+            reveal(window);
+        }
+    }
+
+    /// 材质已挂到窗口上。
+    pub fn attached(window: usize) {
+        let glass = native_host(window);
+        let waiting = with(window, |e| {
+            if !e.attached || e.glass != glass {
+                e.frames = 0;
+            }
+            e.attached = true;
+            e.glass = glass;
+            e.waiting
+        });
+        if waiting == Some(true) && glass != 0 {
+            cloak(glass, true);
+        }
+    }
+
+    /// 材质已解除，或确定挂不上：正在等待的窗口直接显示。
+    pub fn detached(window: usize) {
+        let waiting = with(window, |e| {
+            e.attached = false;
+            e.glass = 0;
+            e.waiting
+        });
+        if waiting == Some(true) && unsafe { IsWindowVisible(window as HWND) } != 0 {
+            unsafe { KillTimer(window as HWND, TIMER_ID) };
+            reveal(window);
+        }
+    }
+
+    /// 宿主开始画新的一帧。
+    ///
+    /// 等待期间窗口在连续重绘，优先级最低的 `WM_TIMER` 可能一直轮不到，所以每帧也检查一次。
+    pub fn frame(window: usize) {
+        with(window, |e| e.frames = e.frames.saturating_add(1));
+        check(window);
+    }
+
+    pub fn is_waiting(window: usize) -> bool {
+        with(window, |e| e.waiting).unwrap_or(false)
+    }
+
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        let window = hwnd as usize;
+        if msg == WM_SHOWWINDOW && wp != 0 {
+            if with(window, |e| e.armed) == Some(true) {
+                hide_until_ready(window);
+            }
+        } else if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(subclass), id);
+            ENTRIES.with(|e| e.borrow_mut().retain(|e| e.window != window));
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+
+    unsafe extern "system" fn poll(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+        let window = hwnd as usize;
+        check(window);
+        // 空闲时被外部唤出不会自己重绘，催它画出需要的两帧
+        if with(window, |e| e.waiting && e.frames < 2) == Some(true) {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    /// 材质就绪或等待超时就让窗口出现。
+    fn check(window: usize) {
+        let visible = unsafe { IsWindowVisible(window as HWND) } != 0;
+        let state = with(window, |e| {
+            if !e.waiting {
+                return None;
+            }
+            if !visible {
+                e.until = None;
+                return Some(false);
+            }
+            let now = Instant::now();
+            let late = now >= *e.until.get_or_insert(now + LIMIT);
+            // 第 2 帧开始时，挂上材质后的第 1 帧已经提交
+            Some(late || (e.attached && e.frames >= 2 && native_ready(window)))
+        });
+        match state.flatten() {
+            Some(false) => {}
+            Some(true) => {
+                unsafe { KillTimer(window as HWND, TIMER_ID) };
+                reveal(window);
+            }
+            None => {}
+        }
+    }
+
+    fn reveal(window: usize) {
+        let glass = with(window, |e| {
+            e.waiting = false;
+            e.until = None;
+            e.glass
+        })
+        .unwrap_or(0);
+        unsafe {
+            let glass = if glass != 0 && IsWindow(glass as HWND) != 0 {
+                glass
+            } else {
+                0
+            };
+            // 分别取消隐去可能落在两帧里。让玻璃临时从属于窗口，只改窗口一次，两者同帧出现；
+            // 窗口自己的所有者不能动，否则任务栏按钮会消失。
+            if glass != 0 {
+                SetWindowLongPtrW(glass as HWND, GWLP_HWNDPARENT, window as isize);
+                cloak(glass, false);
+            }
+            DwmFlush();
+            cloak(window, false);
+            if glass != 0 {
+                // 等 DWM 真正取消隐去再解除从属，否则玻璃会一直隐着
+                for _ in 0..MAX_FLUSHES {
+                    DwmFlush();
+                    if !is_cloaked(glass) {
+                        break;
+                    }
+                }
+                SetWindowLongPtrW(glass as HWND, GWLP_HWNDPARENT, null_mut::<u8>() as isize);
+            }
+        }
+    }
+
+    fn is_cloaked(window: usize) -> bool {
+        let mut state = 0u32;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                window as HWND,
+                DWMWA_CLOAKED as u32,
+                (&mut state as *mut u32).cast(),
+                4,
+            )
+        };
+        hr >= 0 && state != 0
+    }
+
+    fn cloak(window: usize, on: bool) -> bool {
+        let value = i32::from(on);
+        unsafe {
+            DwmSetWindowAttribute(
+                window as HWND,
+                DWMWA_CLOAK as u32,
+                (&value as *const i32).cast(),
+                4,
+            ) >= 0
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::*;
+
+#[cfg(not(windows))]
+mod stub {
+    pub fn watch(_window: usize, _armed: bool) {}
+    pub fn hide_until_ready(_window: usize) {}
+    pub fn attached(_window: usize) {}
+    pub fn detached(_window: usize) {}
+    pub fn frame(_window: usize) {}
+    pub fn is_waiting(_window: usize) -> bool {
+        false
+    }
+}
+#[cfg(not(windows))]
+pub use stub::*;

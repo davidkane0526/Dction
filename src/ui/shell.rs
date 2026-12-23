@@ -21,7 +21,6 @@ fn is_maximized(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().maximized.unwrap_or(false))
 }
 
-
 impl KeyManagerApp {
     pub(super) fn render_shell(&mut self, ctx: &egui::Context) {
         // 半透明底色整窗只画一次；各面板分别填充会在接缝处露出细线
@@ -60,11 +59,8 @@ impl KeyManagerApp {
                     // 滚动页一直铺到窗口底边，不在半空截断
                     inner.max.y = rect.bottom();
                 }
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt("sheet")
-                        .max_rect(inner),
-                );
+                let mut child =
+                    ui.new_child(egui::UiBuilder::new().id_salt("sheet").max_rect(inner));
                 self.render_page(&mut child);
             });
     }
@@ -103,7 +99,7 @@ impl KeyManagerApp {
             pos2(bar.left() + 44.0, cy),
             Align2::LEFT_CENTER,
             "Dction",
-            font_semibold(13.0),
+            font_semibold(14.0),
             pal.text,
         );
 
@@ -205,7 +201,7 @@ impl KeyManagerApp {
     fn render_sidebar(&mut self, ui: &mut Ui) {
         let pal = self.palette;
         let zh = self.zh();
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 8.0;
 
         let (folders, actions) = self.config.active_profile().count_stats();
         let clip = self
@@ -216,11 +212,7 @@ impl KeyManagerApp {
             .count();
         for (page, icon, count) in [
             (Page::Actions, Icon::Actions, folders + actions),
-            (
-                Page::Exceptions,
-                Icon::Shield,
-                self.config.exceptions.len(),
-            ),
+            (Page::Exceptions, Icon::Shield, self.config.exceptions.len()),
             (Page::Modifiers, Icon::ModifierKey, 0),
             (Page::Clipboard, Icon::Clipboard, clip),
             (Page::Logs, Icon::Logs, 0),

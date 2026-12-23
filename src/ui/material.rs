@@ -475,8 +475,7 @@ mod native_dll {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     type FnAbiVersion = unsafe extern "system" fn() -> u32;
-    type FnAttachV1 =
-        unsafe extern "system" fn(usize, u32, u32, *const DkmGlassParamsV1) -> i32;
+    type FnAttachV1 = unsafe extern "system" fn(usize, u32, u32, *const DkmGlassParamsV1) -> i32;
     type FnUpdateV1 = unsafe extern "system" fn(usize, *const DkmGlassParamsV1) -> i32;
     type FnSync = unsafe extern "system" fn(usize) -> i32;
     type FnDetach = unsafe extern "system" fn(usize);
@@ -527,8 +526,9 @@ mod native_dll {
                     return None;
                 }
 
-                let abi_fn: Option<FnAbiVersion> = GetProcAddress(module, b"dkm_abi_version\0".as_ptr())
-                    .map(|p| std::mem::transmute(p));
+                let abi_fn: Option<FnAbiVersion> =
+                    GetProcAddress(module, b"dkm_abi_version\0".as_ptr())
+                        .map(|p| std::mem::transmute(p));
                 if let Some(f) = abi_fn {
                     if f() != DKM_ABI_VERSION_1 {
                         FreeLibrary(module);
@@ -583,6 +583,7 @@ pub struct MaterialSession {
     last_result: Option<DkmMaterialResult>,
     /// (偏好, 深色, 直角)
     last_applied: Option<(MaterialPrefs, bool, bool)>,
+    retries: u8,
     #[cfg(all(windows, not(has_dkmaterial_static)))]
     dll: Option<native_dll::DkDll>,
     #[cfg(all(windows, not(has_dkmaterial_static)))]
@@ -594,6 +595,25 @@ impl Default for MaterialSession {
         Self::new()
     }
 }
+
+/// 窗口上的玻璃特效是否已编译好；没有会话或非静态链接构建视为就绪。
+pub fn native_ready(_hwnd: usize) -> bool {
+    #[cfg(all(windows, has_dkmaterial_static))]
+    return unsafe { native_static::dction_material_ready(_hwnd) != 0 };
+    #[cfg(not(all(windows, has_dkmaterial_static)))]
+    true
+}
+
+/// 窗口背后的伴生玻璃窗口，没有时为 0。
+pub fn native_host(_hwnd: usize) -> usize {
+    #[cfg(all(windows, has_dkmaterial_static))]
+    return unsafe { native_static::dction_material_host(_hwnd) };
+    #[cfg(not(all(windows, has_dkmaterial_static)))]
+    0
+}
+
+/// 挂载失败后先重试几次再回退：开机或系统繁忙时 DWM 可能暂时拒绝。
+const MAX_ATTACH_RETRIES: u8 = 8;
 
 impl MaterialSession {
     pub fn new() -> Self {
@@ -608,6 +628,7 @@ impl MaterialSession {
             last_kind: None,
             last_result: None,
             last_applied: None,
+            retries: 0,
             #[cfg(all(windows, not(has_dkmaterial_static)))]
             dll: None,
             #[cfg(all(windows, not(has_dkmaterial_static)))]
@@ -631,6 +652,11 @@ impl MaterialSession {
             return unsafe { native_static::dction_material_ready(self.attached_hwnd) != 0 };
         }
         true
+    }
+
+    /// 上次 `apply` 挂载失败，稍后应再试。
+    pub fn wants_retry(&self) -> bool {
+        self.retries > 0 && self.provider == ActiveProvider::None
     }
 
     /// 对主窗口应用材质偏好。返回当前窗口是否处于半透明材质状态。
@@ -676,12 +702,7 @@ impl MaterialSession {
                 {
                     native_static::dkm_update_v1(hwnd_raw, &params)
                 } else {
-                    native_static::dkm_attach_v1(
-                        hwnd_raw,
-                        self.role as u32,
-                        p.kind as u32,
-                        &params,
-                    )
+                    native_static::dkm_attach_v1(hwnd_raw, self.role as u32, p.kind as u32, &params)
                 }
             };
             if hr == 0 {
@@ -723,11 +744,17 @@ impl MaterialSession {
                     .unwrap_or(MaterialBackend::Solid);
                 let ok = !matches!(actual, MaterialBackend::Solid | MaterialBackend::SolidColor);
                 if ok {
+                    self.retries = 0;
                     self.last_applied = Some((p, dark, square));
                     return true;
                 }
                 self.detach();
             }
+            if self.retries < MAX_ATTACH_RETRIES {
+                self.retries += 1;
+                return false;
+            }
+            self.retries = 0;
         }
 
         #[cfg(all(windows, not(has_dkmaterial_static)))]
@@ -738,9 +765,9 @@ impl MaterialSession {
             }
             if let Some(dll) = &self.dll {
                 let mut params = p.build_params(dark);
-            if square {
-                params.corner_radius_dip = 0.0;
-            }
+                if square {
+                    params.corner_radius_dip = 0.0;
+                }
                 let hr = unsafe {
                     if self.provider == ActiveProvider::DkDll
                         && self.attached_hwnd == hwnd_raw
@@ -748,12 +775,7 @@ impl MaterialSession {
                     {
                         (dll.update)(hwnd_raw, &params)
                     } else {
-                        (dll.attach)(
-                            hwnd_raw,
-                            self.role as u32,
-                            p.kind as u32,
-                            &params,
-                        )
+                        (dll.attach)(hwnd_raw, self.role as u32, p.kind as u32, &params)
                     }
                 };
                 if hr == 0 {
@@ -935,7 +957,10 @@ mod tests {
         for &kind in MaterialKind::ALL {
             assert_eq!(MaterialKind::from_key(kind.as_key()), kind);
         }
-        assert_eq!(MaterialKind::from_key("acrylic"), MaterialKind::DesktopAcrylic);
+        assert_eq!(
+            MaterialKind::from_key("acrylic"),
+            MaterialKind::DesktopAcrylic
+        );
         assert!(!MaterialKind::Solid.is_translucent());
         assert!(MaterialKind::DesktopAcrylic.is_companion());
         assert!(MaterialKind::LiquidGlass.is_companion());

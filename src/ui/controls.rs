@@ -162,13 +162,14 @@ pub fn card_with_margin<R>(
 /// 设置分组：标题在底板之外，行与行之间用发丝线分隔。
 pub fn group<R>(ui: &mut Ui, pal: &Palette, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     if !title.is_empty() {
-        label_strong(ui, title, 13.0, pal.text);
+        label(ui, title, 13.0, pal.text_muted);
+        ui.add_space(4.0);
     }
-    let r = card_with_margin(ui, pal, egui::Margin::symmetric(16.0, 4.0), |ui| {
+    let r = card_with_margin(ui, pal, egui::Margin::symmetric(18.0, 4.0), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui)
     });
-    ui.add_space(16.0);
+    ui.add_space(24.0);
     r
 }
 
@@ -203,19 +204,19 @@ pub fn setting_row(
     let text_w = (w - reserve_right - 16.0).max(96.0);
     let t = ui
         .painter()
-        .layout(title.to_owned(), font(13.0), pal.text, text_w);
+        .layout(title.to_owned(), font(14.0), pal.text, text_w);
     let d = desc.filter(|d| !d.is_empty()).map(|d| {
         ui.painter()
             .layout(d.to_owned(), font(12.0), pal.text_hint, text_w)
     });
-    let text_h = t.size().y + d.as_ref().map_or(0.0, |d| d.size().y + 2.0);
-    let h = (text_h + 20.0).max(48.0);
+    let text_h = t.size().y + d.as_ref().map_or(0.0, |d| d.size().y + 3.0);
+    let h = (text_h + 24.0).max(52.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     if ui.is_rect_visible(rect) {
         let mut y = rect.center().y - text_h / 2.0;
         let th = t.size().y;
         ui.painter().galley(pos2(rect.left(), y), t, pal.text);
-        y += th + 2.0;
+        y += th + 3.0;
         if let Some(d) = d {
             ui.painter().galley(pos2(rect.left(), y), d, pal.text_hint);
         }
@@ -300,7 +301,7 @@ pub fn empty_state(
         label_strong(ui, title, 15.0, pal.text);
         ui.scope(|ui| {
             ui.set_max_width(360.0);
-            label(ui, body, 13.0, pal.text_muted);
+            label(ui, body, 14.0, pal.text_muted);
         });
         if let Some(a) = action {
             ui.add_space(8.0);
@@ -314,7 +315,7 @@ pub fn empty_state(
 
 pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
     let sense = click_sense(ui, true);
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 24.0), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(42.0, 24.0), sense);
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -325,21 +326,21 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
             .ctx()
             .animate_bool_with_time(resp.id.with("on"), *on, motion());
         let h = hover_t(ui, &resp);
-        let track = Rect::from_center_size(rect.center(), vec2(40.0, 20.0));
+        let track = Rect::from_center_size(rect.center(), vec2(42.0, 24.0));
         let off_fill = mix(pal.field, pal.field_hover, h);
         let on_fill = mix(pal.accent_fill, pal.accent_fill_hover, h);
         ui.painter().rect(
             track,
-            10.0,
+            12.0,
             mix(off_fill, on_fill, t),
             Stroke::new(1.0_f32, mix(pal.control_border, on_fill, t)),
         );
-        let r = 5.5 + 0.5 * h + 1.0 * t;
-        let x = egui::lerp(track.left() + 10.0..=track.right() - 10.0, t);
+        let r = 7.0 + 0.5 * h + 1.0 * t;
+        let x = egui::lerp(track.left() + 12.0..=track.right() - 12.0, t);
         let knob = mix(pal.text_muted, Color32::WHITE, t);
         ui.painter()
             .circle_filled(pos2(x, track.center().y), r, knob);
-        focus_ring(ui, pal, &resp, track, 10.0);
+        focus_ring(ui, pal, &resp, track, 12.0);
     }
     resp
 }
@@ -353,7 +354,7 @@ pub fn segmented<T: PartialEq + Copy>(
 ) -> bool {
     let widths: Vec<f32> = options
         .iter()
-        .map(|(_, l)| (text_width(ui, l, font_semibold(12.0)) + 24.0).ceil())
+        .map(|(_, l)| (text_width(ui, l, font_semibold(13.0)) + 24.0).ceil())
         .collect();
     let total = widths.iter().sum::<f32>() + 4.0;
     let (rect, group) = ui.allocate_exact_size(vec2(total, CTRL_HEIGHT), Sense::hover());
@@ -408,9 +409,9 @@ pub fn segmented<T: PartialEq + Copy>(
                 Align2::CENTER_CENTER,
                 options[i].1,
                 if selected {
-                    font_semibold(12.0)
+                    font_semibold(13.0)
                 } else {
-                    font(12.0)
+                    font(13.0)
                 },
                 fg,
             );
@@ -590,7 +591,7 @@ impl<'a> Btn<'a> {
 
     pub fn measure(&self, ui: &Ui) -> f32 {
         self.width.unwrap_or_else(|| {
-            (text_width(ui, self.label, font_semibold(13.0)) + 28.0 + self.extras())
+            (text_width(ui, self.label, font_semibold(14.0)) + 28.0 + self.extras())
                 .max(64.0)
                 .ceil()
         })
@@ -654,9 +655,9 @@ impl<'a> Btn<'a> {
                 }
             }
             let f = if matches!(self.kind, BtnKind::Primary | BtnKind::Danger) {
-                font_semibold(13.0)
+                font_semibold(14.0)
             } else {
-                font(13.0)
+                font(14.0)
             };
             let g = fit_text(painter, self.label, f, fg, width - 16.0 - self.extras());
             elided = g.elided;
@@ -782,7 +783,7 @@ fn paint_field(ui: &Ui, pal: &Palette, rect: Rect, hovered: bool, focused: bool,
 }
 
 fn hint_text(pal: &Palette, hint: &str) -> RichText {
-    RichText::new(hint).font(font(13.0)).color(pal.text_hint)
+    RichText::new(hint).font(font(14.0)).color(pal.text_hint)
 }
 
 pub fn text_input(
@@ -837,7 +838,7 @@ fn field_editor(
             .margin(egui::Margin::ZERO)
             .interactive(interactive)
             .desired_width(inner.width())
-            .font(font(13.0))
+            .font(font(14.0))
             .text_color(if enabled { pal.text } else { pal.disabled }),
     );
     let h = ui.ctx().animate_bool_with_time(
@@ -872,7 +873,7 @@ pub fn text_area(
     rows: usize,
     enabled: bool,
 ) -> Response {
-    text_area_with_font(ui, pal, text, hint, rows, enabled, font(13.0))
+    text_area_with_font(ui, pal, text, hint, rows, enabled, font(14.0))
 }
 
 fn text_area_with_font(
@@ -1019,7 +1020,7 @@ pub fn dropdown<T: PartialEq + Clone>(
     }
     let menu_w = options
         .iter()
-        .map(|(_, l)| text_width(ui, l, font(13.0)) + 56.0)
+        .map(|(_, l)| text_width(ui, l, font(14.0)) + 56.0)
         .fold(width, f32::max)
         .min(420.0);
     popup(ui, pal, resp.id, resp.rect, false, menu_w, |ui| {
@@ -1062,7 +1063,7 @@ pub fn dropdown_field(
     if ui.is_rect_visible(rect) {
         paint_field(ui, pal, rect, resp.hovered() || open, false, id);
         let color = if placeholder { pal.text_hint } else { pal.text };
-        let g = fit_text(ui.painter(), text, font(13.0), color, width - 44.0);
+        let g = fit_text(ui.painter(), text, font(14.0), color, width - 44.0);
         elided = g.elided;
         paint_left(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), g);
         paint_icon(
@@ -1103,7 +1104,7 @@ pub fn option_row(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> Re
         let g = fit_text(
             ui.painter(),
             label,
-            font(13.0),
+            font(14.0),
             pal.text,
             rect.width() - 44.0,
         );
@@ -1135,7 +1136,7 @@ pub fn number_input<T: egui::emath::Numeric>(
     let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
     let before = value.to_f64();
     let digits = format!("{}{}", hi.abs() as i64, suffix);
-    let width = (text_width(ui, &digits, font(13.0)) + 56.0).max(88.0);
+    let width = (text_width(ui, &digits, font(14.0)) + 56.0).max(88.0);
     let (rect, base) = ui.allocate_exact_size(vec2(width, CTRL_HEIGHT), Sense::hover());
     paint_field(
         ui,
@@ -1219,7 +1220,7 @@ pub fn checkbox(ui: &mut Ui, pal: &Palette, checked: &mut bool, text: &str) -> b
     let tw = if text.is_empty() {
         0.0
     } else {
-        text_width(ui, text, font(13.0)) + 10.0
+        text_width(ui, text, font(14.0)) + 10.0
     };
     let sense = click_sense(ui, true);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(18.0 + tw, CTRL_HEIGHT), sense);
@@ -1234,7 +1235,7 @@ pub fn checkbox(ui: &mut Ui, pal: &Palette, checked: &mut bool, text: &str) -> b
         let b = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(18.0));
         paint_check(ui, pal, b, &resp, *checked);
         if !text.is_empty() {
-            let g = fit_text(ui.painter(), text, font(13.0), pal.text, tw);
+            let g = fit_text(ui.painter(), text, font(14.0), pal.text, tw);
             paint_left(ui.painter(), pos2(rect.left() + 28.0, rect.center().y), g);
         }
     }
@@ -1295,7 +1296,7 @@ pub fn radio_row<T: PartialEq + Copy>(
         let dy = if desc.is_some() { 9.0 } else { 0.0 };
         let x = rect.left() + 36.0;
         let w = rect.right() - x - 8.0;
-        let g = fit_text(ui.painter(), text, font(13.0), pal.text, w);
+        let g = fit_text(ui.painter(), text, font(14.0), pal.text, w);
         paint_left(ui.painter(), pos2(x, rect.center().y - dy), g);
         if let Some(d) = desc {
             let g = fit_text(ui.painter(), d, font(12.0), pal.text_hint, w);
@@ -1509,10 +1510,10 @@ pub fn key_field(
         let p = ui.painter().with_clip_rect(rect.shrink(2.0));
         let left = rect.left() + 12.0;
         if let Some(l) = listening {
-            let g = fit_text(&p, l, font(13.0), pal.accent, width - 24.0);
+            let g = fit_text(&p, l, font(14.0), pal.accent, width - 24.0);
             paint_left(&p, pos2(left, rect.center().y), g);
         } else if summary.is_empty() {
-            let g = fit_text(&p, placeholder, font(13.0), pal.text_hint, width - 24.0);
+            let g = fit_text(&p, placeholder, font(14.0), pal.text_hint, width - 24.0);
             paint_left(&p, pos2(left, rect.center().y), g);
         } else {
             paint_keycaps(&p, pal, left, rect.center().y, summary, true);
@@ -1533,7 +1534,7 @@ pub fn nav_item(
     count: Option<&str>,
 ) -> Response {
     let sense = click_sense(ui, true);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), sense);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text)
     });
@@ -1554,9 +1555,9 @@ pub fn nav_item(
             mix(pal.text_muted, pal.accent, t),
         );
         let f = if selected {
-            font_semibold(13.0)
+            font_semibold(14.0)
         } else {
-            font(13.0)
+            font(14.0)
         };
         let g = fit_text(
             ui.painter(),
@@ -1616,9 +1617,9 @@ pub fn list_row(
         let w = rect.right() - x - 8.0;
         let dy = if sub.is_some() { 9.0 } else { 0.0 };
         let f = if selected {
-            font_semibold(13.0)
+            font_semibold(14.0)
         } else {
-            font(13.0)
+            font(14.0)
         };
         let g = fit_text(ui.painter(), title, f, pal.text, w);
         paint_left(ui.painter(), pos2(x, rect.center().y - dy), g);
@@ -1752,7 +1753,7 @@ pub fn menu_item(
                 },
             );
         }
-        let g = fit_text(ui.painter(), text, font(13.0), fg, rect.width() - 48.0);
+        let g = fit_text(ui.painter(), text, font(14.0), fg, rect.width() - 48.0);
         paint_left(ui.painter(), pos2(rect.left() + 36.0, rect.center().y), g);
         if !shortcut.is_empty() {
             ui.painter().text(
@@ -1935,7 +1936,7 @@ pub fn show_toasts(
                 let undo_w = if toast.undo { undo.measure(ui) } else { 0.0 };
                 let galley = ui.painter().layout(
                     toast.text.clone(),
-                    font(13.0),
+                    font(14.0),
                     pal.text,
                     W - 44.0 - 44.0 - undo_w,
                 );

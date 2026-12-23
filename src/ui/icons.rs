@@ -546,6 +546,30 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+/// 不经过 egui 的图标覆盖率（`size`×`size`，0..1），供托盘菜单这类原生窗口使用。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn coverage(icon: Icon, size: usize) -> Vec<f32> {
+    let s = size as f32 / 24.0;
+    let half = (size as f32 * 0.082).clamp(1.2, 2.4) / 2.0;
+    let mut out = vec![0.0f32; size * size];
+    for sub in outline(icon).iter() {
+        let n = sub.points.len();
+        let segments = if sub.closed { n } else { n.max(2) - 1 };
+        for i in 0..segments {
+            let a = sub.points[i].to_vec2() * s;
+            let b = sub.points[(i + 1) % n].to_vec2() * s;
+            let ab = b - a;
+            for (k, v) in out.iter_mut().enumerate() {
+                let p = vec2((k % size) as f32 + 0.5, (k / size) as f32 + 0.5);
+                let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+                let d = (p - a - ab * t).length();
+                *v = v.max((half + 0.5 - d).clamp(0.0, 1.0));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

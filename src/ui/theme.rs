@@ -88,7 +88,7 @@ pub const SEMIBOLD: &str = "semibold";
 /// 小字号强调用的字体族名，同样始终已注册。
 pub const STRONG: &str = "strong";
 
-/// 正文字号阶梯：11 / 12 / 13 / 15 / 22。
+/// 正文字号阶梯：11 / 12 / 14 / 16 / 20。
 pub fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
@@ -230,7 +230,11 @@ impl Palette {
                 dark,
                 translucent,
                 canvas: alpha(0x1A1A1C, canvas_a),
-                card: if translucent { alpha(0xFFFFFF, 0.05) } else { rgb(0x272729) },
+                card: if translucent {
+                    alpha(0xFFFFFF, 0.05)
+                } else {
+                    rgb(0x272729)
+                },
                 elevated: rgb(0x2A2A2C),
                 raised: rgb(0x3B3B3E),
                 field: alpha(0xFFFFFF, 0.07),
@@ -263,7 +267,11 @@ impl Palette {
                 dark,
                 translucent,
                 canvas: alpha(0xF3F3F4, canvas_a),
-                card: if translucent { alpha(0xFFFFFF, 0.72) } else { rgb(0xFFFFFF) },
+                card: if translucent {
+                    alpha(0xFFFFFF, 0.72)
+                } else {
+                    rgb(0xFFFFFF)
+                },
                 elevated: rgb(0xFFFFFF),
                 raised: rgb(0xFFFFFF),
                 field: alpha(0x1A1A1C, 0.05),
@@ -326,11 +334,15 @@ pub fn apply_style(ctx: &egui::Context, pal: &Palette) {
     style.animation_time = motion();
 
     use egui::TextStyle;
-    style.text_styles.insert(TextStyle::Heading, font_semibold(22.0));
-    style.text_styles.insert(TextStyle::Body, font(13.0));
-    style.text_styles.insert(TextStyle::Button, font(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, font_semibold(22.0));
+    style.text_styles.insert(TextStyle::Body, font(14.0));
+    style.text_styles.insert(TextStyle::Button, font(14.0));
     style.text_styles.insert(TextStyle::Small, font(11.0));
-    style.text_styles.insert(TextStyle::Monospace, font_mono(12.0));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, font_mono(12.0));
 
     let mut v = if pal.dark {
         egui::Visuals::dark()
@@ -471,7 +483,14 @@ fn map_font_readonly_static(path: &str) -> Option<&'static [u8]> {
             CloseHandle(hfile);
             return None;
         }
-        let hmap = CreateFileMappingW(hfile, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        let hmap = CreateFileMappingW(
+            hfile,
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        );
         if hmap.is_null() {
             CloseHandle(hfile);
             return None;
@@ -601,7 +620,11 @@ mod tests {
     fn over(top: Color32, under: Color32) -> Color32 {
         let k = 1.0 - top.a() as f32 / 255.0;
         let f = |t: u8, u: u8| (t as f32 + u as f32 * k).round() as u8;
-        Color32::from_rgb(f(top.r(), under.r()), f(top.g(), under.g()), f(top.b(), under.b()))
+        Color32::from_rgb(
+            f(top.r(), under.r()),
+            f(top.g(), under.g()),
+            f(top.b(), under.b()),
+        )
     }
 
     #[test]
@@ -610,7 +633,14 @@ mod tests {
             let p = Palette::resolve_with_opacity(dark, false, 65);
             for bg in [p.canvas, p.card, p.elevated] {
                 for surface in [bg, over(p.selected, bg), over(p.field, bg)] {
-                    for fg in [p.text, p.text_muted, p.text_hint, p.accent, p.danger, p.success] {
+                    for fg in [
+                        p.text,
+                        p.text_muted,
+                        p.text_hint,
+                        p.accent,
+                        p.danger,
+                        p.success,
+                    ] {
                         assert!(
                             contrast(fg, surface) >= 4.5,
                             "dark={dark} fg={fg:?} bg={surface:?} {}",
@@ -623,7 +653,12 @@ mod tests {
                 assert!(contrast(p.accent, over(p.accent_soft, bg)) >= 4.5);
                 assert!(contrast(p.control_border, bg) >= 2.9);
             }
-            for fill in [p.accent_fill, p.accent_fill_hover, p.danger_fill, p.danger_fill_hover] {
+            for fill in [
+                p.accent_fill,
+                p.accent_fill_hover,
+                p.danger_fill,
+                p.danger_fill_hover,
+            ] {
                 assert!(contrast(Color32::WHITE, fill) >= 4.5, "{fill:?}");
             }
         }

@@ -275,8 +275,7 @@ pub fn show_action_editor(
 
         let used = ui.cursor().top() - top;
         let body_h = (total_h - used - notice_h - CTRL_HEIGHT - 16.0).max(120.0);
-        let (body, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), body_h), Sense::hover());
+        let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), body_h), Sense::hover());
         let left = body.with_max_x(body.left() + TYPE_LIST_W);
         let right = body.with_min_x(left.right() + 20.0);
         ui.painter().vline(
@@ -782,7 +781,7 @@ fn render_name_row(ui: &mut Ui, st: &mut ActionEditorState, pal: &Palette, zh: b
     field_label(ui, pal, tr(zh, "名称", "Name"));
     ui.horizontal(|ui| {
         let auto_label = tr(zh, "自动命名", "Auto name");
-        let auto_w = text_width(ui, auto_label, font(13.0)) + 28.0;
+        let auto_w = text_width(ui, auto_label, font(14.0)) + 28.0;
         let width = (ui.available_width() - auto_w - 16.0).max(160.0);
         let enabled = !st.node.auto_name;
         text_input_enabled(
@@ -798,12 +797,7 @@ fn render_name_row(ui: &mut Ui, st: &mut ActionEditorState, pal: &Palette, zh: b
     });
 }
 
-fn modifier_chips(
-    ui: &mut Ui,
-    pal: &Palette,
-    mods: &mut ModifierFlags,
-    user_mod_names: &[String],
-) {
+fn modifier_chips(ui: &mut Ui, pal: &Palette, mods: &mut ModifierFlags, user_mod_names: &[String]) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (text, field) in [
@@ -886,7 +880,7 @@ fn render_trigger_section(
     pal: &Palette,
     zh: bool,
 ) {
-    label_strong(ui, tr(zh, "触发", "Trigger"), 13.0, pal.text);
+    label_strong(ui, tr(zh, "触发", "Trigger"), 14.0, pal.text);
     ui.horizontal(|ui| {
         let pick_w = 104.0;
         let w = (ui.available_width() - pick_w - 32.0 - 16.0).max(160.0);
@@ -921,7 +915,15 @@ fn render_trigger_section(
             st.confirmed_warnings = false;
         }
         let clear = tr(zh, "清除触发键", "Clear trigger");
-        if icon_button(ui, pal, Icon::Close, st.node.trigger.key.is_some(), false, clear).clicked()
+        if icon_button(
+            ui,
+            pal,
+            Icon::Close,
+            st.node.trigger.key.is_some(),
+            false,
+            clear,
+        )
+        .clicked()
         {
             st.node.trigger.key = None;
             st.node.trigger.modifiers = ModifierFlags::default();
@@ -1012,7 +1014,7 @@ fn render_condition_section(
     pal: &Palette,
     zh: bool,
 ) {
-    label_strong(ui, tr(zh, "生效条件", "Conditions"), 13.0, pal.text);
+    label_strong(ui, tr(zh, "生效条件", "Conditions"), 14.0, pal.text);
     let dangling = matches!(st.node.condition.scope, ExceptionScope::Exception(id)
         if !cfg.exceptions.iter().any(|e| e.id == id));
     let mut scopes = vec![(
@@ -1579,7 +1581,11 @@ fn render_action_kind_editor(
             hint(
                 ui,
                 pal,
-                tr(zh, "在菜单中显示为一条分隔线。", "Shown as a line in the menu."),
+                tr(
+                    zh,
+                    "在菜单中显示为一条分隔线。",
+                    "Shown as a line in the menu.",
+                ),
             );
         }
     }
@@ -1786,31 +1792,26 @@ fn render_text_editor(
     text: &mut String,
     allow_key_tokens: bool,
 ) {
-    title_with_action(
-        ui,
-        pal,
-        tr(zh, "文本", "Text"),
-        |ui| {
-            let resp = Btn::new(tr(zh, "插入模板", "Insert template"), BtnKind::Ghost)
-                .chevron()
-                .show(ui, pal);
-            let id = ui.id().with("tpl");
-            if resp.clicked() {
-                toggle_popup(ui.ctx(), id);
-            }
-            popup(ui, pal, id, resp.rect, true, 384.0, |ui| {
-                for (name, tok) in preset_templates(zh) {
-                    if !allow_key_tokens && tok.starts_with("%km_vk_") {
-                        continue;
-                    }
-                    if menu_item(ui, pal, None, name, tok, true, false) {
-                        text.push_str(tok);
-                        close_popup(ui.ctx());
-                    }
+    title_with_action(ui, pal, tr(zh, "文本", "Text"), |ui| {
+        let resp = Btn::new(tr(zh, "插入模板", "Insert template"), BtnKind::Ghost)
+            .chevron()
+            .show(ui, pal);
+        let id = ui.id().with("tpl");
+        if resp.clicked() {
+            toggle_popup(ui.ctx(), id);
+        }
+        popup(ui, pal, id, resp.rect, true, 384.0, |ui| {
+            for (name, tok) in preset_templates(zh) {
+                if !allow_key_tokens && tok.starts_with("%km_vk_") {
+                    continue;
                 }
-            });
-        },
-    );
+                if menu_item(ui, pal, None, name, tok, true, false) {
+                    text.push_str(tok);
+                    close_popup(ui.ctx());
+                }
+            }
+        });
+    });
     text_area(
         ui,
         pal,
@@ -1998,11 +1999,7 @@ fn render_sequence_editor(
     switch_row(
         ui,
         pal,
-        tr(
-            zh,
-            "执行后把光标移回原处",
-            "Return the cursor afterwards",
-        ),
+        tr(zh, "执行后把光标移回原处", "Return the cursor afterwards"),
         None,
         return_cursor,
     );
@@ -2215,15 +2212,15 @@ fn step_row(
                 (Icon::ArrowDown, tr(zh, "按下", "Down").to_owned())
             }
             SequenceStep::KeyEvent { .. } => (Icon::ArrowUp, tr(zh, "松开", "Up").to_owned()),
-            SequenceStep::Delay { ms } => (Icon::Clock, format!("{} {ms} ms", tr(zh, "等待", "Wait"))),
+            SequenceStep::Delay { ms } => {
+                (Icon::Clock, format!("{} {ms} ms", tr(zh, "等待", "Wait")))
+            }
             SequenceStep::CursorMove { mode, anchor, x, y } => {
                 let place = match mode {
                     CursorMoveMode::RelativeShift => tr(zh, "相对位移", "Shift by").to_owned(),
-                    CursorMoveMode::Screen => format!(
-                        "{} {}",
-                        tr(zh, "屏幕", "Screen"),
-                        anchor_name(*anchor, zh)
-                    ),
+                    CursorMoveMode::Screen => {
+                        format!("{} {}", tr(zh, "屏幕", "Screen"), anchor_name(*anchor, zh))
+                    }
                     CursorMoveMode::ActiveWindow => format!(
                         "{} {}",
                         tr(zh, "活动窗口", "Window"),
@@ -2243,7 +2240,7 @@ fn step_row(
             pos2(rect.left() + 64.0, cy),
             Align2::LEFT_CENTER,
             text,
-            font(13.0),
+            font(14.0),
             pal.text,
         );
         if let SequenceStep::KeyEvent { key, extended, .. } = step {
@@ -2345,7 +2342,10 @@ fn render_system_command_editor(
                     tr(zh, "最小化或最大化", "Minimize or maximize"),
                 ),
                 (ActiveWindowOp::Hide, tr(zh, "隐藏", "Hide")),
-                (ActiveWindowOp::HideShow, tr(zh, "隐藏或显示", "Hide or show")),
+                (
+                    ActiveWindowOp::HideShow,
+                    tr(zh, "隐藏或显示", "Hide or show"),
+                ),
                 (ActiveWindowOp::Redraw, tr(zh, "重绘", "Redraw")),
                 (ActiveWindowOp::Move, tr(zh, "移动", "Move")),
                 (ActiveWindowOp::Resize, tr(zh, "调整大小", "Resize")),

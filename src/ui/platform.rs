@@ -393,6 +393,16 @@ pub fn destroy_main_window() -> bool {
     }
 }
 
+/// 退出前先隐藏主窗口：材质解除后窗口还在屏幕上会变成透明的。
+pub fn hide_main_window() {
+    #[cfg(windows)]
+    if let Some(hwnd) = win::find_main_hwnd() {
+        unsafe {
+            win::ShowWindow(hwnd, 0);
+        }
+    }
+}
+
 /// 主窗口当前是否可见。
 pub fn is_main_window_visible() -> bool {
     #[cfg(windows)]

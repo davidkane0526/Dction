@@ -7,6 +7,7 @@
 pub mod action_editor;
 pub mod controls;
 pub mod dialogs;
+pub mod first_frame;
 pub mod icons;
 pub mod material;
 mod pages;
@@ -14,6 +15,8 @@ pub mod platform;
 mod shell;
 pub mod theme;
 pub mod tray;
+#[cfg(windows)]
+mod tray_menu;
 
 use crate::model::{
     ActionKind, ActionNode, AppConfig, ExceptionScope, MenuPosition, Profile, UiLanguage,
@@ -29,7 +32,9 @@ use crate::ui::dialogs::{
     UserModifiersDialogState,
 };
 use crate::ui::material::{MaterialKind, MaterialPrefs, MaterialSession};
-use crate::ui::platform::{find_main_hwnd_raw, main_window_ready, round_window_corners};
+use crate::ui::platform::{
+    find_main_hwnd_raw, hide_main_window, main_window_ready, round_window_corners,
+};
 use crate::ui::theme::{
     apply_style, install_system_fonts, set_motion_enabled, system_animations_enabled, Palette,
     ThemeMode,
@@ -129,6 +134,8 @@ pub struct UiStateFile {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
     #[serde(default)]
     pub page: String,
     #[serde(default)]
@@ -173,6 +180,7 @@ impl Default for UiStateFile {
             material_tone: def_mat.tone,
             auto_check_updates: true,
             close_to_tray: true,
+            show_tray_icon: true,
             page: "actions".into(),
             selected_node_id: None,
             window_pos: None,
@@ -205,6 +213,7 @@ impl UiStateFile {
             }
             .clamped(),
             close_to_tray: self.close_to_tray,
+            show_tray_icon: self.show_tray_icon,
             auto_check_updates: self.auto_check_updates,
         }
     }
@@ -269,7 +278,7 @@ struct SearchCache {
 }
 
 /// 界面整体比例：所有尺寸和字号同乘。
-pub const UI_SCALE: f32 = 0.9;
+pub const UI_SCALE: f32 = 1.0;
 
 /// 启动参数中影响界面的部分。
 pub struct LaunchOptions {
@@ -341,6 +350,10 @@ pub struct KeyManagerApp {
     confirm: Option<ConfirmAction>,
 
     tray: Option<TrayHandle>,
+    /// 托盘图标创建失败过，不再每帧重试。
+    tray_failed: bool,
+    /// 截图或预览模式：不碰托盘。
+    inert: bool,
     tray_paused_label: Option<bool>,
     tray_lang: Option<bool>,
     window_hidden: bool,
@@ -413,7 +426,10 @@ impl KeyManagerApp {
         if let Some(notice) = load_notice {
             logs.push_front(notice.clone());
             let (kind, expires) = match load_notice_level {
-                NoticeLevel::Info => (ToastKind::Info, Some(Instant::now() + Duration::from_secs(6))),
+                NoticeLevel::Info => (
+                    ToastKind::Info,
+                    Some(Instant::now() + Duration::from_secs(6)),
+                ),
                 NoticeLevel::Warning => (
                     ToastKind::Warning,
                     Some(Instant::now() + Duration::from_secs(8)),
@@ -455,7 +471,7 @@ impl KeyManagerApp {
             }));
         }
 
-        let tray = if inert {
+        let tray = if inert || !prefs.show_tray_icon {
             None
         } else {
             TrayHandle::new(
@@ -526,7 +542,9 @@ impl KeyManagerApp {
             popup_menu: None,
             show_about: false,
             confirm: None,
+            tray_failed: !inert && prefs.show_tray_icon && tray.is_none(),
             tray,
+            inert,
             tray_paused_label: None,
             tray_lang: None,
             window_hidden: false,
@@ -671,6 +689,7 @@ impl KeyManagerApp {
             material_tone: self.prefs.material.tone,
             auto_check_updates: self.prefs.auto_check_updates,
             close_to_tray: self.prefs.close_to_tray,
+            show_tray_icon: self.prefs.show_tray_icon,
             page: self.page.as_key().to_string(),
             selected_node_id: self.selected_node_id,
             window_pos: self.window_pos,
@@ -712,6 +731,7 @@ impl KeyManagerApp {
 
         let mut active = false;
         let mut ready = true;
+        let mut waiting = false;
         if cfg!(windows) && self.screenshot_path.is_none() {
             if main_window_ready() {
                 let hwnd = find_main_hwnd_raw();
@@ -720,11 +740,23 @@ impl KeyManagerApp {
                         self.corners_for = Some((hwnd, maximized));
                         round_window_corners(hwnd, !maximized);
                     }
+                    // 窗口每次出现都先等材质就绪，避免先看到没有材质的样子
+                    first_frame::watch(hwnd, want_translucent);
+                    first_frame::frame(hwnd);
                     active =
                         self.material_session
                             .apply(hwnd, &self.prefs.material, dark, maximized);
                     ready = self.material_session.is_ready();
-                    if want_translucent && !active {
+                    let retry = want_translucent && !active && self.material_session.wants_retry();
+                    if active {
+                        first_frame::attached(hwnd);
+                    } else if !retry {
+                        first_frame::detached(hwnd);
+                    }
+                    waiting = first_frame::is_waiting(hwnd);
+                    if retry {
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                    } else if want_translucent && !active {
                         if self.last_failed_material != Some(kind) {
                             self.last_failed_material = Some(kind);
                             let zh = self.zh();
@@ -734,8 +766,8 @@ impl KeyManagerApp {
                                 "Selected material unavailable; using solid background.".into()
                             });
                         }
-                    } else if active && !ready {
-                        ctx.request_repaint_after(Duration::from_millis(32));
+                    } else if active && (!ready || waiting) {
+                        ctx.request_repaint_after(Duration::from_millis(16));
                     }
                     // 窗口尺寸变化时同步 DKMaterial 伴生层
                     let sz = ctx.screen_rect().size();
@@ -756,7 +788,7 @@ impl KeyManagerApp {
             }
         }
 
-        let translucent = want_translucent && active && ready;
+        let translucent = want_translucent && active && (ready || waiting);
         let opacity = self.prefs.material.opacity.clamp(30, 100);
         if self.palette_key != (dark, translucent, opacity) {
             self.palette = Palette::resolve_with_opacity(dark, translucent, opacity);
@@ -991,6 +1023,28 @@ impl KeyManagerApp {
         }
     }
 
+    /// 按偏好创建或移除托盘图标，并把当前外观交给托盘菜单。
+    fn sync_tray(&mut self, ctx: &egui::Context) {
+        if self.inert || self.quitting {
+            return;
+        }
+        if !self.prefs.show_tray_icon {
+            self.tray = None;
+            self.tray_failed = false;
+        } else if self.tray.is_none() && !self.tray_failed {
+            self.tray = TrayHandle::new(
+                ctx.clone(),
+                self.zh(),
+                self.config.paused,
+                self.engine.pause_toggler(),
+            );
+            self.tray_failed = self.tray.is_none();
+            self.tray_paused_label = None;
+        }
+        #[cfg(windows)]
+        tray_menu::set_look(self.prefs.theme_mode, self.prefs.material);
+    }
+
     fn drain_tray(&mut self, ctx: &egui::Context) {
         let mut commands = Vec::new();
         if let Some(tray) = &self.tray {
@@ -1039,6 +1093,7 @@ impl KeyManagerApp {
     fn enter_tray_idle(&mut self) {
         self.window_hidden = true;
         self.material_session.detach();
+        first_frame::detached(find_main_hwnd_raw());
         self.last_synced_size = None;
         self.palette_key = (self.palette.dark, false, self.prefs.material.opacity);
         self.search_cache = None;
@@ -1056,6 +1111,7 @@ impl KeyManagerApp {
         self.quitting = true;
         self.save_ui_state();
         let _ = storage::save_config(&self.config);
+        hide_main_window();
         self.material_session.detach();
         self.engine.shutdown();
         self.tray = None;
@@ -1069,7 +1125,7 @@ impl KeyManagerApp {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.prefs.close_to_tray && self.tray.is_some() {
+            if self.prefs.close_to_tray && (self.tray.is_some() || !self.prefs.show_tray_icon) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.enter_tray_idle();
@@ -1077,6 +1133,7 @@ impl KeyManagerApp {
                 self.quitting = true;
                 self.save_ui_state();
                 let _ = storage::save_config(&self.config);
+                hide_main_window();
                 self.material_session.detach();
                 self.engine.shutdown();
                 self.tray = None;
@@ -1982,6 +2039,7 @@ impl KeyManagerApp {
 
 impl eframe::App for KeyManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_tray(ctx);
         self.drain_tray(ctx);
         self.drain_engine_events(ctx);
         self.poll_updater(ctx);
