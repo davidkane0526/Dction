@@ -12,13 +12,16 @@ mod win_engine;
 
 use std::path::PathBuf;
 use ui::platform::{acquire_single_instance, SingleInstance, MAIN_WINDOW_TITLE};
-use ui::KeyManagerApp;
+use ui::theme::ThemeMode;
+use ui::{KeyManagerApp, LaunchOptions};
 
 struct Cli {
     screenshot: Option<PathBuf>,
     open_dialog: Option<String>,
     page: Option<String>,
     updated: bool,
+    preview: bool,
+    theme: Option<ThemeMode>,
 }
 
 const OPEN_DIALOGS: &[&str] = &[
@@ -42,7 +45,7 @@ const PAGES: &[&str] = &[
 
 fn print_usage() {
     eprintln!(
-        "Dction\n\nUsage: dction [--screenshot <file.png>] [--open-dialog <name>] [--page <name>] [--updated]\n\nOptions:\n  --screenshot <file.png>   Render the main window, save a PNG screenshot and exit\n                            (exit code 1 on failure)\n  --open-dialog <name>      Open a dialog at startup: {}\n  --page <name>             Open a sidebar page at startup: {}\n  --updated                 Show post-update confirmation toast\n  --help                    Show this help",
+        "Dction\n\nUsage: dction [--screenshot <file.png>] [--open-dialog <name>] [--page <name>] [--theme <light|dark>] [--preview] [--updated]\n\nOptions:\n  --screenshot <file.png>   Render the main window, save a PNG screenshot and exit\n                            (exit code 1 on failure)\n  --open-dialog <name>      Open a dialog at startup: {}\n  --page <name>             Open a sidebar page at startup: {}\n  --theme <light|dark>      Override the theme for this run\n  --preview                 Open the window without hooks, tray icon, updates\n                            or the single-instance lock (UI development)\n  --updated                 Show post-update confirmation toast\n  --help                    Show this help",
         OPEN_DIALOGS.join(", "),
         PAGES.join(", ")
     );
@@ -54,6 +57,8 @@ fn parse_cli_args() -> Result<Cli, String> {
     let mut open_dialog = None;
     let mut page = None;
     let mut updated = false;
+    let mut preview = false;
+    let mut theme = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -83,6 +88,15 @@ fn parse_cli_args() -> Result<Cli, String> {
             page = Some(validate_page(value)?);
         } else if let Some(rest) = arg.strip_prefix("--page=") {
             page = Some(validate_page(rest.to_string())?);
+        } else if arg == "--theme" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--theme requires light or dark".to_string())?;
+            theme = Some(validate_theme(&value)?);
+        } else if let Some(rest) = arg.strip_prefix("--theme=") {
+            theme = Some(validate_theme(rest)?);
+        } else if arg == "--preview" {
+            preview = true;
         } else if arg == updater::AFTER_UPDATE_ARG {
             updated = true;
         } else if arg == "--help" || arg == "-h" {
@@ -97,7 +111,17 @@ fn parse_cli_args() -> Result<Cli, String> {
         open_dialog,
         page,
         updated,
+        preview,
+        theme,
     })
+}
+
+fn validate_theme(name: &str) -> Result<ThemeMode, String> {
+    match name {
+        "light" => Ok(ThemeMode::Light),
+        "dark" => Ok(ThemeMode::Dark),
+        _ => Err(format!("unknown theme: {name} (expected light or dark)")),
+    }
 }
 
 fn validate_dialog(name: String) -> Result<String, String> {
@@ -132,13 +156,14 @@ fn main() -> eframe::Result<()> {
         }
     };
     let is_screenshot = cli.screenshot.is_some();
+    let standalone = is_screenshot || cli.preview;
 
-    // 单实例：第二实例唤醒已有窗口后退出（截图模式允许并行，不抢占）。
-    if !is_screenshot && acquire_single_instance() == SingleInstance::AlreadyRunning {
+    // 单实例：第二实例唤醒已有窗口后退出（截图与预览模式允许并行，不抢占）。
+    if !standalone && acquire_single_instance() == SingleInstance::AlreadyRunning {
         return Ok(());
     }
 
-    if !is_screenshot {
+    if !standalone {
         updater::cleanup_stale_update_files();
     }
 
@@ -160,7 +185,13 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(inner_size)
         .with_min_inner_size(min_size)
         // show_in_taskbar 在窗口创建时真生效（运行时切换需重启，选项页已注明）
-        .with_taskbar(config.options.show_in_taskbar || is_screenshot);
+        .with_taskbar(config.options.show_in_taskbar || standalone);
+
+    // Windows 上标题栏由界面自绘，让 DKMaterial 材质铺满整个窗口。
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_decorations(false);
+    }
 
     if !is_screenshot {
         if let Some(pos) = ui_state.window_pos {
@@ -198,25 +229,20 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
-    let screenshot_path = cli.screenshot;
-    let open_dialog = cli.open_dialog;
-    let load_notice = report.notice;
-    let load_notice_level = report.notice_level;
-    let updated = cli.updated;
+    let launch = LaunchOptions {
+        load_notice: report.notice,
+        load_notice_level: report.notice_level,
+        screenshot_path: cli.screenshot,
+        open_dialog: cli.open_dialog,
+        updated: cli.updated,
+        preview: cli.preview,
+        theme: cli.theme,
+    };
     eframe::run_native(
         MAIN_WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            Ok(Box::new(KeyManagerApp::new(
-                cc,
-                config,
-                load_notice,
-                load_notice_level,
-                screenshot_path,
-                open_dialog,
-                ui_state,
-                updated,
-            )))
+            Ok(Box::new(KeyManagerApp::new(cc, config, ui_state, launch)))
         }),
     )
 }

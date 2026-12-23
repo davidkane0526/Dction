@@ -1,13 +1,14 @@
-//! Din 风格对话框与页面编辑器：例外规则、自定义修饰键、选项、配置文件、
+//! 对话框与页面编辑器：例外规则、自定义修饰键、选项、配置文件、
 //! 导入导出（后台线程）、弹出菜单（独立 viewport 真实屏幕位置）、关于与确认框。
 //!
-//! 例外/修饰键/选项同时提供「页面内容」渲染函数，供主窗口侧边栏页面复用；
+//! 例外 / 修饰键 / 选项同时提供「页面内容」渲染函数，供主窗口侧边栏页面复用；
 //! 从动作编辑器打开时走模态版本。所有关闭路径（确定/取消/X/Esc/点遮罩）
 //! 都会清理捕获状态。
 
 use super::controls::*;
 use super::icons::{paint_icon, Icon};
-use super::theme::{Palette, ThemeMode, DANGER, WARNING};
+use super::material::{MaterialKind, MaterialPrefs, MaterialSession, SurfaceRole};
+use super::theme::{font, font_semibold, Palette, ThemeMode};
 use crate::keys::{egui_key_to_vk, vk_name, InputKey};
 use crate::model::{
     ActionNode, AppConfig, AppOptions, ExceptionEntry, ExceptionMode, ExceptionRule, UserModifier,
@@ -18,16 +19,25 @@ use crate::win_engine::{
     apply_startup_registry, enumerate_running_windows, KeyManagerEngine, PendingPopupMenu,
     RunningWindowInfo,
 };
-use egui::{FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
+
+/// 双语取词。
+pub fn tr<'a>(zh: bool, cn: &'a str, en: &'a str) -> &'a str {
+    if zh {
+        cn
+    } else {
+        en
+    }
+}
 
 /// UI 偏好（存 ui_state.json，不进 model）：外观、材质、更新与窗口行为。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiPrefs {
     pub theme_mode: ThemeMode,
-    /// DKMaterial v1.3.1 材质与参数。
+    /// DKMaterial 材质与参数。
     pub material: crate::ui::material::MaterialPrefs,
     /// 关闭窗口隐藏到托盘（false = 关闭即退出）。
     pub close_to_tray: bool,
@@ -46,60 +56,58 @@ impl Default for UiPrefs {
     }
 }
 
-fn esc_pressed(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+/// Esc 是否应关闭当前对话框：下拉/菜单打开时只关闭弹层。
+pub fn esc_pressed(ctx: &egui::Context) -> bool {
+    !popup_active(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
 }
 
-/// 模态底部按钮行：取消（次）+ 确定（主）。返回 Some(true)=确定 Some(false)=取消。
+/// 对话框内可滚动正文的最大高度（扣除边距、标题与底部按钮）。
+fn modal_scroll_height(ctx: &egui::Context) -> f32 {
+    (ctx.screen_rect().height() - 48.0 - 50.0 - 48.0 - 72.0).max(180.0)
+}
+
+/// 高度随内容收缩的滚动区。
+fn modal_scroll<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let max_h = modal_scroll_height(ui.ctx());
+    scroll_area(ui, id, max_h, true, add)
+}
+
+/// 右对齐按钮行：主操作在最右。返回 Some(true)=确定 Some(false)=取消。
 fn modal_footer(
     ui: &mut Ui,
     pal: &Palette,
     zh: bool,
     ok_label: &str,
-    ok_enabled: bool,
     danger: bool,
 ) -> Option<bool> {
     let mut result = None;
-    ui.add_space(14.0);
-    divider(ui, pal);
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.add_space(16.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CTRL_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
             let kind = if danger {
                 BtnKind::Danger
             } else {
                 BtnKind::Primary
             };
-            if button_enabled(ui, pal, ok_label, kind, ok_enabled).clicked() {
+            if button(ui, pal, ok_label, kind).clicked() {
                 result = Some(true);
             }
-            ui.add_space(8.0);
-            if button(
-                ui,
-                pal,
-                if zh { "取消" } else { "Cancel" },
-                BtnKind::Secondary,
-            )
-            .clicked()
-            {
+            if button(ui, pal, tr(zh, "取消", "Cancel"), BtnKind::Secondary).clicked() {
                 result = Some(false);
             }
-        });
-    });
+        },
+    );
     result
 }
 
 fn error_banner(ui: &mut Ui, pal: &Palette, msg: &str) {
     banner(ui, pal, BannerKind::Error, msg);
-    ui.add_space(8.0);
-}
-
-fn warn_banner(ui: &mut Ui, pal: &Palette, msg: &str) {
-    banner(ui, pal, BannerKind::Warn, msg);
-    ui.add_space(8.0);
 }
 
 /// 通用确认框。返回 Some(true)=确认 Some(false)=取消/Esc/遮罩。
+#[allow(clippy::too_many_arguments)]
 pub fn show_confirm(
     ctx: &egui::Context,
     pal: &Palette,
@@ -113,10 +121,10 @@ pub fn show_confirm(
     if esc_pressed(ctx) {
         return Some(false);
     }
-    let (result, backdrop) = modal(ctx, pal, id, 420.0, |ui| {
-        let close = modal_header(ui, pal, title, None);
-        ui.label(RichText::new(body).size(13.5).color(pal.text));
-        let footer = modal_footer(ui, pal, zh, confirm_label, true, danger);
+    let (result, backdrop) = modal(ctx, pal, id, 432.0, |ui| {
+        let close = modal_header(ui, pal, title, None, tr(zh, "关闭", "Close"));
+        label(ui, body, 13.0, pal.text_muted);
+        let footer = modal_footer(ui, pal, zh, confirm_label, danger);
         if close {
             Some(false)
         } else {
@@ -251,202 +259,113 @@ pub fn render_exception_editor(
     zh: bool,
 ) {
     if st.rule.auto_name {
-        st.rule.name = st.rule.compute_auto_name();
+        // 还没有条目时留空，由占位文字说明
+        st.rule.name = if st.rule.entries.is_empty() {
+            String::new()
+        } else {
+            st.rule.compute_auto_name()
+        };
     }
     if let Some(msg) = st.status_msg.clone() {
-        warn_banner(ui, pal, &msg);
+        banner(ui, pal, BannerKind::Warn, &msg);
+        ui.add_space(8.0);
     }
 
-    // 堆叠布局：避免窄宽（如例外规则右侧栏）下输入框与标题文字重叠
+    field_label(ui, pal, tr(zh, "名称", "Name"));
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(if zh { "规则名称" } else { "Rule name" })
-                .size(13.5)
-                .color(pal.text),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(if zh {
-                "自动命名会随条目变化更新"
-            } else {
-                "Auto-name follows the entries"
-            })
-            .size(12.0)
-            .color(pal.text_hint),
-        );
-    });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let auto_label = if zh { "自动命名" } else { "Autoname" };
-        let input_w = (ui.available_width() - 96.0).max(160.0);
-        let mut name = st.rule.name.clone();
-        let resp = text_input_enabled(
+        let auto_label = tr(zh, "按条目自动命名", "Name from entries");
+        let auto_w = text_width(ui, auto_label, font(13.0)) + 28.0;
+        let input_w = (ui.available_width() - auto_w - 16.0).max(160.0);
+        let enabled = !st.rule.auto_name;
+        text_input_enabled(
             ui,
             pal,
-            &mut name,
-            if zh { "规则名称" } else { "Name" },
+            &mut st.rule.name,
+            tr(zh, "添加条目后自动生成", "Generated from entries"),
             input_w,
-            !st.rule.auto_name,
+            enabled,
         );
-        if resp.changed() {
-            st.rule.name = name;
-        }
         ui.add_space(8.0);
-        let mut auto = st.rule.auto_name;
-        if checkbox(ui, pal, &mut auto, auto_label) {
-            st.rule.auto_name = auto;
-        }
+        checkbox(ui, pal, &mut st.rule.auto_name, auto_label);
     });
-    ui.add_space(10.0);
-    divider(ui, pal);
-    ui.add_space(8.0);
+    ui.add_space(12.0);
 
-    let mut mode = st.rule.mode;
-    setting_row(
+    field_label(ui, pal, tr(zh, "动作在哪里生效", "Where actions work"));
+    segmented(
         ui,
         pal,
-        if zh { "生效范围" } else { "Applies" },
-        None,
-        |ui| {
-            segmented(
-                ui,
-                pal,
-                &mut mode,
-                &[
-                    (
-                        ExceptionMode::OnlyIn,
-                        if zh {
-                            "仅在列表中"
-                        } else {
-                            "Only in list"
-                        },
-                    ),
-                    (
-                        ExceptionMode::ExceptIn,
-                        if zh { "列表之外" } else { "Except list" },
-                    ),
-                ],
-            );
-        },
+        &mut st.rule.mode,
+        &[
+            (
+                ExceptionMode::OnlyIn,
+                tr(zh, "仅在列表中", "Only in the list"),
+            ),
+            (
+                ExceptionMode::ExceptIn,
+                tr(zh, "列表之外", "Everywhere else"),
+            ),
+        ],
     );
-    st.rule.mode = mode;
-    ui.add(
-        egui::Label::new(
-            RichText::new(match (st.rule.mode, zh) {
-                (ExceptionMode::OnlyIn, true) => "动作仅在下方列出的程序、文件夹和/或窗口中生效。",
-                (ExceptionMode::ExceptIn, true) => "动作在除下方列表以外的所有位置生效。",
-                (ExceptionMode::OnlyIn, false) => {
-                    "The action works only in the applications, folders and/or windows below."
-                }
-                (ExceptionMode::ExceptIn, false) => {
-                    "The action works everywhere except the applications, folders and/or windows below."
-                }
-            })
-            .size(12.0)
-            .color(pal.text_hint),
-        )
-        .wrap(),
-    );
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
-    // 条目列表
-    let target_w = ui.available_width();
-    egui::Frame::none()
-        .fill(pal.input)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .rounding(10.0)
-        .inner_margin(egui::Margin::same(8.0))
-        .show(ui, |ui| {
-            if target_w.is_finite() {
-                ui.set_min_width((target_w - 18.0).max(0.0));
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("exception_entries")
-                .max_height(170.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    if st.rule.entries.is_empty() {
-                        ui.label(
-                            RichText::new(if zh {
-                                "暂无条目，请使用下方按钮添加应用程序、文件夹或窗口标题。"
-                            } else {
-                                "No entries yet. Add an application, folder or window title below."
-                            })
-                            .size(12.5)
-                            .color(pal.text_hint),
-                        );
+    field_label(
+        ui,
+        pal,
+        tr(
+            zh,
+            "程序、文件夹和窗口标题",
+            "Applications, folders and window titles",
+        ),
+    );
+    let mut delete_idx: Option<usize> = None;
+    card_with_margin(ui, pal, egui::Margin::same(4.0), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if st.rule.entries.is_empty() {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 56.0),
+                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                |ui| {
+                    hint(
+                        ui,
+                        pal,
+                        tr(
+                            zh,
+                            "还没有条目，用下面的按钮添加",
+                            "No entries yet. Add one with the buttons below",
+                        ),
+                    );
+                },
+            );
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("exception_entries")
+            .max_height(200.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (idx, entry) in st.rule.entries.iter().enumerate() {
+                    let selected = st.selected_entry_idx == Some(idx);
+                    let (resp, removed) = entry_row(ui, pal, zh, idx, entry, selected);
+                    if resp.clicked() {
+                        st.selected_entry_idx = Some(idx);
                     }
-                    let mut delete_idx: Option<usize> = None;
-                    for (idx, entry) in st.rule.entries.iter().enumerate() {
-                        let (tag, text) = match entry {
-                            ExceptionEntry::ExePath(p) => ("EXE", p.clone()),
-                            ExceptionEntry::AppFolder(f) => ("DIR", f.clone()),
-                            ExceptionEntry::WindowTitle(t) => ("TITLE", t.clone()),
-                        };
-                        let selected = st.selected_entry_idx == Some(idx);
-                        let width = ui.available_width();
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            if selected {
-                                ui.painter().rect_filled(rect, 7.0, pal.active_bg);
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(rect, 7.0, pal.hover);
-                            }
-                            ui.painter().text(
-                                Pos2::new(rect.left() + 10.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                tag,
-                                FontId::proportional(10.5),
-                                pal.accent,
-                            );
-                            ui.painter().text(
-                                Pos2::new(rect.left() + 52.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &text,
-                                FontId::proportional(12.5),
-                                pal.text,
-                            );
-                        }
-                        if resp.clicked() {
-                            st.selected_entry_idx = Some(idx);
-                        }
-                        // 行尾删除按钮
-                        let del_rect = Rect::from_center_size(
-                            Pos2::new(rect.right() - 16.0, rect.center().y),
-                            Vec2::splat(24.0),
-                        );
-                        let dresp =
-                            ui.interact(del_rect, ui.id().with(("exc_del", idx)), Sense::click());
-                        if ui.is_rect_visible(del_rect) && (resp.hovered() || selected) {
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(del_rect.center(), Vec2::splat(14.0)),
-                                Icon::Close,
-                                pal.text_hint,
-                            );
-                        }
-                        if dresp.clicked() {
-                            delete_idx = Some(idx);
-                        }
+                    if removed || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Delete)))
+                    {
+                        delete_idx = Some(idx);
                     }
-                    if let Some(idx) = delete_idx {
-                        st.rule.entries.remove(idx);
-                        st.selected_entry_idx = None;
-                    }
-                });
-        });
-    ui.add_space(10.0);
+                }
+            });
+    });
+    if let Some(idx) = delete_idx {
+        st.rule.entries.remove(idx);
+        st.selected_entry_idx = None;
+    }
 
     ui.horizontal_wrapped(|ui| {
-        if button(
+        if button_icon(
             ui,
             pal,
-            if zh {
-                "添加应用程序…"
-            } else {
-                "Add application…"
-            },
+            Icon::Launch,
+            tr(zh, "添加程序", "Add application"),
             BtnKind::Secondary,
         )
         .clicked()
@@ -458,14 +377,11 @@ pub fn render_exception_editor(
                 add_entry(st, ExceptionEntry::ExePath(path.display().to_string()), zh);
             }
         }
-        if button(
+        if button_icon(
             ui,
             pal,
-            if zh {
-                "添加程序文件夹…"
-            } else {
-                "Add folder…"
-            },
+            Icon::Folder,
+            tr(zh, "添加文件夹", "Add folder"),
             BtnKind::Secondary,
         )
         .clicked()
@@ -474,14 +390,11 @@ pub fn render_exception_editor(
                 add_entry(st, ExceptionEntry::AppFolder(dir.display().to_string()), zh);
             }
         }
-        if button(
+        if button_icon(
             ui,
             pal,
-            if zh {
-                "从运行窗口选择"
-            } else {
-                "Pick running window"
-            },
+            Icon::Cursor,
+            tr(zh, "从运行窗口选择", "Pick running window"),
             BtnKind::Secondary,
         )
         .clicked()
@@ -489,79 +402,143 @@ pub fn render_exception_editor(
             st.running_windows = enumerate_running_windows();
             st.show_running_picker = !st.show_running_picker;
             if st.running_windows.is_empty() {
-                st.status_msg = Some(if zh {
-                    "未枚举到可见窗口（非 Windows 平台或无可见窗口）。".into()
-                } else {
-                    "No visible windows found.".into()
-                });
+                st.status_msg = Some(
+                    tr(
+                        zh,
+                        "没有找到可见窗口。打开目标程序后再试一次。",
+                        "No visible windows found. Open the target app and try again.",
+                    )
+                    .into(),
+                );
             }
-        }
-    });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let btn_label = if zh { "添加标题" } else { "Add title" };
-        let btn_w = measure_button_width(ui, btn_label);
-        let input_w = (ui.available_width() - btn_w - 8.0).max(160.0);
-        let mut title = st.window_title_input.clone();
-        let resp = text_input(
-            ui,
-            pal,
-            &mut title,
-            if zh {
-                "窗口标题（区分大小写）"
-            } else {
-                "Window title (case-sensitive)"
-            },
-            input_w,
-        );
-        if resp.changed() {
-            st.window_title_input = title;
-        }
-        let can_add = !st.window_title_input.trim().is_empty();
-        if button_width(ui, pal, btn_label, BtnKind::Secondary, can_add, btn_w).clicked() {
-            let t = st.window_title_input.trim().to_string();
-            add_entry(st, ExceptionEntry::WindowTitle(t), zh);
-            st.window_title_input.clear();
         }
     });
 
     if st.show_running_picker && !st.running_windows.is_empty() {
-        ui.add_space(10.0);
-        section_title(
-            ui,
-            pal,
-            if zh {
-                "运行中的可见窗口"
-            } else {
-                "Running visible windows"
-            },
-        );
-        egui::ScrollArea::vertical()
-            .id_salt("running_windows")
-            .max_height(150.0)
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 8.0, |ui| {
+        card_with_margin(ui, pal, egui::Margin::same(4.0), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("running_windows")
+                .max_height(184.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
                     let wins = st.running_windows.clone();
                     for w in wins {
-                        ui.horizontal(|ui| {
-                            if button(ui, pal, "+EXE", BtnKind::Ghost).clicked() {
-                                add_entry(st, ExceptionEntry::ExePath(w.exe_path.clone()), zh);
+                        match running_window_row(ui, pal, zh, &w) {
+                            Some(true) => {
+                                add_entry(st, ExceptionEntry::ExePath(w.exe_path.clone()), zh)
                             }
-                            if button(ui, pal, if zh { "+标题" } else { "+Title" }, BtnKind::Ghost)
-                                .clicked()
-                            {
-                                add_entry(st, ExceptionEntry::WindowTitle(w.title.clone()), zh);
+                            Some(false) => {
+                                add_entry(st, ExceptionEntry::WindowTitle(w.title.clone()), zh)
                             }
-                            ui.label(
-                                RichText::new(format!("{}  ({})", w.title, w.exe_path))
-                                    .size(12.0)
-                                    .color(pal.text_muted),
-                            );
-                        });
+                            None => {}
+                        }
                     }
                 });
-            });
+        });
     }
+
+    ui.horizontal(|ui| {
+        let add = Btn::new(tr(zh, "添加标题", "Add title"), BtnKind::Secondary);
+        let input_w = (ui.available_width() - add.measure(ui) - 8.0).max(160.0);
+        let resp = text_input(
+            ui,
+            pal,
+            &mut st.window_title_input,
+            tr(
+                zh,
+                "窗口标题，区分大小写",
+                "Window title, case-sensitive",
+            ),
+            input_w,
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let clicked = add.show(ui, pal).clicked();
+        let t = st.window_title_input.trim().to_string();
+        if (enter || clicked) && !t.is_empty() {
+            add_entry(st, ExceptionEntry::WindowTitle(t), zh);
+            st.window_title_input.clear();
+        } else if clicked {
+            resp.request_focus();
+        }
+    });
+}
+
+/// 条目行：类型图标 + 路径/标题 + 移除。返回 (行响应, 是否移除)。
+fn entry_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    zh: bool,
+    idx: usize,
+    entry: &ExceptionEntry,
+    selected: bool,
+) -> (egui::Response, bool) {
+    let (icon, text, kind) = match entry {
+        ExceptionEntry::ExePath(p) => (Icon::Launch, p, tr(zh, "程序", "Application")),
+        ExceptionEntry::AppFolder(f) => (Icon::Folder, f, tr(zh, "文件夹", "Folder")),
+        ExceptionEntry::WindowTitle(t) => (Icon::TypeText, t, tr(zh, "窗口标题", "Window title")),
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let body = rect.with_max_x(rect.right() - 36.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("entry", idx))
+            .max_rect(body)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let resp = list_row(&mut child, pal, Some(icon), text, None, selected)
+        .on_hover_text(format!("{kind}\n{text}"));
+    let mut side = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("entry_del", idx))
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let removed = icon_button(
+        &mut side,
+        pal,
+        Icon::Close,
+        true,
+        false,
+        tr(zh, "移除", "Remove"),
+    )
+    .clicked();
+    (resp, removed)
+}
+
+/// 运行窗口行。Some(true)=按程序添加 Some(false)=按标题添加。
+fn running_window_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    zh: bool,
+    w: &RunningWindowInfo,
+) -> Option<bool> {
+    let mut out = None;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let mut side = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(&w.title)
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    side.spacing_mut().item_spacing.x = 0.0;
+    if button(&mut side, pal, tr(zh, "按标题", "By title"), BtnKind::Ghost).clicked() {
+        out = Some(false);
+    }
+    if button(&mut side, pal, tr(zh, "按程序", "By app"), BtnKind::Ghost).clicked() {
+        out = Some(true);
+    }
+    let right = side.min_rect().left() - 8.0;
+    let width = right - rect.left() - 12.0;
+    for (text, size, color, dy) in [
+        (&w.title, 13.0, pal.text, -9.0),
+        (&w.exe_path, 11.0, pal.text_hint, 9.0),
+    ] {
+        let g = fit_text(ui.painter(), text, font(size), color, width);
+        let y = rect.center().y + dy - g.size().y / 2.0;
+        ui.painter().galley(pos2(rect.left() + 12.0, y), g, color);
+    }
+    out
 }
 
 /// 例外规则模态。返回 Some(Some(rule))=保存 Some(None)=取消。
@@ -576,28 +553,17 @@ pub fn show_exception_dialog(
         return Some(None);
     }
     let title = if st.editing_id.is_some() {
-        if zh {
-            "编辑例外规则"
-        } else {
-            "Edit exception"
-        }
-    } else if zh {
-        "新建例外规则"
+        tr(zh, "编辑例外规则", "Edit exception")
     } else {
-        "New exception"
+        tr(zh, "新建例外规则", "New exception")
     };
-    let max_scroll_h = (ctx.screen_rect().height() - 220.0).clamp(200.0, 460.0);
-    let (result, backdrop) = modal(ctx, pal, "exception_dialog", 660.0, |ui| {
-        let close = modal_header(ui, pal, title, None);
-        egui::ScrollArea::vertical()
-            .id_salt("exception_dialog_scroll")
-            .max_height(max_scroll_h)
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 10.0, |ui| {
-                    render_exception_editor(ui, st, pal, zh);
-                });
-            });
-        let footer = modal_footer(ui, pal, zh, if zh { "保存" } else { "Save" }, true, false);
+    let pal = &pal.on_elevated();
+    let (result, backdrop) = modal(ctx, pal, "exception_dialog", 640.0, |ui| {
+        let close = modal_header(ui, pal, title, None, tr(zh, "关闭", "Close"));
+        modal_scroll(ui, "exception_dialog_scroll", |ui| {
+            render_exception_editor(ui, st, pal, zh);
+        });
+        let footer = modal_footer(ui, pal, zh, tr(zh, "保存规则", "Save exception"), false);
         if close {
             return Some(None);
         }
@@ -757,113 +723,134 @@ pub fn render_modifiers_editor(
     }
     if let Some(msg) = st.status_msg.clone() {
         error_banner(ui, pal, &msg);
+        ui.add_space(8.0);
     }
-    ui.label(
-        RichText::new(if zh {
-            "把任意键盘按键或鼠标按键定义为自定义修饰键（如 Caps Lock），再与其他按键组合成热键。点击按键格后按下目标键即可绑定，Esc 取消捕获。"
+    card_with_margin(ui, pal, egui::Margin::symmetric(16.0, 8.0), |ui| {
+        let two = ui.available_width() >= 560.0;
+        let gutter = 32.0;
+        let cols = if two { 2 } else { 1 };
+        let rows = USER_MODIFIER_SLOTS.div_ceil(cols);
+        let col_w = if two {
+            (ui.available_width() - gutter) / 2.0
         } else {
-            "Assign any key or mouse button as a custom modifier (e.g. Caps Lock). Click a key cell, then press the target key. Esc cancels capture."
-        })
-        .size(12.5)
-        .color(pal.text_muted),
-    );
-    ui.add_space(10.0);
-
-    let avail_w = ui.available_width();
-    let gutter = 16.0;
-    let col_w = ((avail_w - gutter) / 2.0).max(200.0);
-    ui.horizontal_top(|ui| {
-        for col_idx in 0..2 {
-            if col_idx == 1 {
-                ui.add_space(gutter);
-            }
-            ui.vertical(|ui| {
-                ui.set_width(col_w);
-                for row in 0..8 {
-                    let idx = col_idx * 8 + row;
-                    ui.horizontal(|ui| {
-                        let (idx_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, CTRL_HEIGHT), Sense::hover());
-                        ui.painter().text(
-                            idx_rect.left_center(),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{:02}", idx + 1),
-                            FontId::proportional(12.0),
-                            pal.text_hint,
-                        );
-                        let key_btn_w = 126.0;
-                        let name_w = (col_w - 22.0 - key_btn_w - 32.0 - 24.0).max(76.0);
-                        let mut name = st.slots[idx].name.clone();
-                        let resp = text_input_enabled(
-                            ui,
-                            pal,
-                            &mut name,
-                            if zh { "名称" } else { "Name" },
-                            name_w,
-                            !st.auto_name,
-                        );
-                        if resp.changed() {
-                            st.slots[idx].name = name;
-                        }
-                        let is_cap = st.capturing_slot == Some(idx);
-                        let btn_text = if is_cap {
-                            if zh { "请按键…" } else { "Press key…" }.to_string()
-                        } else if let Some(k) = st.slots[idx].key {
-                            k.display_name()
-                        } else if zh {
-                            "点击定义".into()
-                        } else {
-                            "Click to define".into()
-                        };
-                        let kind = if is_cap {
-                            BtnKind::Primary
-                        } else {
-                            BtnKind::Secondary
-                        };
-                        if button_width(ui, pal, &btn_text, kind, true, key_btn_w).clicked() {
-                            if is_cap {
-                                stop_modifier_capture(st, engine);
-                            } else {
-                                st.capturing_slot = Some(idx);
-                                if let Ok(mut est) = engine.state.lock() {
-                                    est.captured_input = None;
-                                    est.capture_mode = true;
-                                }
-                            }
-                        }
-                        let has_key = st.slots[idx].key.is_some();
-                        if icon_button(
-                            ui,
-                            pal,
-                            Icon::Close,
-                            has_key,
-                            false,
-                            if zh { "清除" } else { "Clear" },
-                        )
-                        .clicked()
-                        {
-                            st.slots[idx].key = None;
-                            st.slots[idx].extended = false;
-                            if st.auto_name {
-                                st.slots[idx].name.clear();
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
+            ui.available_width()
+        };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for col in 0..cols {
+                if col > 0 {
+                    ui.add_space(gutter);
                 }
-            });
-        }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in 0..rows {
+                        let idx = col * rows + row;
+                        if idx < st.slots.len() {
+                            modifier_slot_row(ui, st, engine, pal, zh, idx, col_w);
+                        }
+                    }
+                });
+            }
+        });
     });
-
-    ui.add_space(8.0);
-    let mut auto = st.auto_name;
-    if checkbox(
+    checkbox(
         ui,
         pal,
-        &mut auto,
-        if zh { "自动命名" } else { "Auto-naming" },
-    ) {
-        st.auto_name = auto;
-    }
+        &mut st.auto_name,
+        tr(zh, "用按键名自动命名", "Name after the key"),
+    );
+}
+
+fn modifier_slot_row(
+    ui: &mut Ui,
+    st: &mut UserModifiersDialogState,
+    engine: &KeyManagerEngine,
+    pal: &Palette,
+    zh: bool,
+    idx: usize,
+    col_w: f32,
+) {
+    ui.allocate_ui_with_layout(
+        vec2(col_w, 44.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(24.0, CTRL_HEIGHT), Sense::hover());
+            ui.painter().text(
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                format!("{:02}", idx + 1),
+                font(12.0),
+                pal.text_hint,
+            );
+            ui.add_space(4.0);
+            let key_w = ((col_w - 24.0 - 32.0 - 20.0) * 0.52).max(112.0);
+            let name_w = (col_w - 24.0 - 32.0 - 20.0 - key_w).max(72.0);
+            let capturing = st.capturing_slot == Some(idx);
+            let summary = st.slots[idx]
+                .key
+                .map(|k| k.display_name())
+                .unwrap_or_default();
+            let listening = capturing.then(|| tr(zh, "按下按键…", "Press a key…"));
+            if key_field(
+                ui,
+                pal,
+                &format!("mod_slot_{idx}"),
+                &summary,
+                tr(zh, "点击绑定", "Click to bind"),
+                listening,
+                vec2(key_w, CTRL_HEIGHT),
+            )
+            .clicked()
+            {
+                if capturing {
+                    stop_modifier_capture(st, engine);
+                } else {
+                    st.capturing_slot = Some(idx);
+                    if let Ok(mut est) = engine.state.lock() {
+                        est.captured_input = None;
+                        est.capture_mode = true;
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            let enabled = !st.auto_name;
+            text_input_enabled(
+                ui,
+                pal,
+                &mut st.slots[idx].name,
+                tr(zh, "名称", "Name"),
+                name_w,
+                enabled,
+            );
+            ui.add_space(4.0);
+            if st.slots[idx].key.is_some()
+                && icon_button(
+                    ui,
+                    pal,
+                    Icon::Close,
+                    true,
+                    false,
+                    tr(zh, "清除绑定", "Clear binding"),
+                )
+                .clicked()
+            {
+                st.slots[idx].key = None;
+                st.slots[idx].extended = false;
+                if st.auto_name {
+                    st.slots[idx].name.clear();
+                }
+            }
+        },
+    );
+}
+
+pub fn modifiers_intro(zh: bool) -> &'static str {
+    tr(
+        zh,
+        "把任意按键或鼠标键变成修饰键，再与其他按键组合成热键。Esc 取消绑定。",
+        "Turn any key or mouse button into a modifier for your hotkeys. Esc cancels binding.",
+    )
 }
 
 /// 自定义修饰键模态。返回 (close, apply)。
@@ -879,67 +866,35 @@ pub fn show_user_modifiers_dialog(
         stop_modifier_capture(st, engine);
         return (true, false);
     }
-    let max_scroll_h = (ctx.screen_rect().height() - 220.0).clamp(200.0, 460.0);
+    let pal = &pal.on_elevated();
     let (result, backdrop) = modal(ctx, pal, "modifiers_dialog", 760.0, |ui| {
         let close = modal_header(
             ui,
             pal,
-            if zh {
-                "用户自定义修饰键"
-            } else {
-                "User-defined modifiers"
-            },
-            Some(if zh { "16 个槽位" } else { "16 slots" }),
+            tr(zh, "自定义修饰键", "Custom modifiers"),
+            Some(modifiers_intro(zh)),
+            tr(zh, "关闭", "Close"),
         );
-        egui::ScrollArea::vertical()
-            .id_salt("modifiers_dialog_scroll")
-            .max_height(max_scroll_h)
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 10.0, |ui| {
-                    render_modifiers_editor(ui, st, engine, pal, zh);
-                });
-            });
-        ui.add_space(12.0);
-        divider(ui, pal);
-        ui.add_space(12.0);
-        let mut out = (false, false);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, pal, if zh { "确定" } else { "OK" }, BtnKind::Primary).clicked() {
-                    match validate_modifiers(&st.slots, zh) {
-                        Ok(()) => out = (true, true),
-                        Err(e) => st.status_msg = Some(e),
-                    }
-                }
-                ui.add_space(8.0);
-                if button(
-                    ui,
-                    pal,
-                    if zh { "应用" } else { "Apply" },
-                    BtnKind::Secondary,
-                )
-                .clicked()
-                {
-                    match validate_modifiers(&st.slots, zh) {
-                        Ok(()) => out = (false, true),
-                        Err(e) => st.status_msg = Some(e),
-                    }
-                }
-                ui.add_space(8.0);
-                if button(ui, pal, if zh { "取消" } else { "Cancel" }, BtnKind::Ghost).clicked() {
-                    out = (true, false);
-                }
-            });
+        modal_scroll(ui, "modifiers_dialog_scroll", |ui| {
+            render_modifiers_editor(ui, st, engine, pal, zh);
         });
+        let footer = modal_footer(ui, pal, zh, tr(zh, "保存", "Save"), false);
         if close {
-            out = (true, false);
+            return (true, false);
         }
-        out
+        match footer {
+            Some(true) => match validate_modifiers(&st.slots, zh) {
+                Ok(()) => (true, true),
+                Err(e) => {
+                    st.status_msg = Some(e);
+                    (false, false)
+                }
+            },
+            Some(false) => (true, false),
+            None => (false, false),
+        }
     });
-    if backdrop {
-        stop_modifier_capture(st, engine);
-        return (true, false);
-    }
+    let result = if backdrop { (true, false) } else { result };
     if result.0 {
         stop_modifier_capture(st, engine);
     }
@@ -1000,525 +955,362 @@ fn poll_options_capture(ctx: &egui::Context, st: &mut OptionsDialogState) {
     }
 }
 
-/// 选项分组 1：外观偏好（即时生效）。
-pub fn render_appearance_section(ui: &mut Ui, prefs: &mut UiPrefs, pal: &Palette, zh: bool) {
-    let fallback_status = if cfg!(windows) {
-        if zh {
-            "DKMaterial v1.3.1"
-        } else {
-            "DKMaterial v1.3.1"
-        }
-    } else if zh {
-        "非 Windows 平台 · 纯色背景"
-    } else {
-        "Non-Windows · Solid"
-    };
-    render_appearance_section_with_status(
-        ui,
-        prefs,
-        pal,
-        zh,
-        fallback_status,
-        cfg!(all(windows, has_dkmaterial_static)),
-    );
-}
-
-fn slider_value_label(ui: &mut Ui, pal: &Palette, text: String) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(42.0, 20.0), Sense::hover());
-    ui.painter().text(
-        rect.right_center(),
-        egui::Align2::RIGHT_CENTER,
-        text,
-        FontId::proportional(12.0),
-        pal.text_muted,
-    );
-}
-
-/// 选项分组 1：外观偏好（带实时 DKMaterial 后端状态）。
-pub fn render_appearance_section_with_status(
+/// 外观分组（即时生效）。`status` 为 DKMaterial 实时后端说明。
+pub fn render_appearance_section(
     ui: &mut Ui,
     prefs: &mut UiPrefs,
     pal: &Palette,
     zh: bool,
-    material_status: &str,
-    supports_glass_style: bool,
+    status: Option<&str>,
 ) {
-    use crate::ui::material::MaterialKind;
-
-    section_title(ui, pal, if zh { "外观" } else { "Appearance" });
-    let mut theme = prefs.theme_mode;
-    setting_row_min_ctrl(
-        ui,
-        pal,
-        if zh { "主题" } else { "Theme" },
-        Some(if zh {
-            "即时生效"
-        } else {
-            "Applies immediately"
-        }),
-        210.0,
-        |ui| {
-            segmented(
-                ui,
-                pal,
-                &mut theme,
-                &[
-                    (ThemeMode::Light, if zh { "浅色" } else { "Light" }),
-                    (ThemeMode::Dark, if zh { "深色" } else { "Dark" }),
-                    (ThemeMode::System, if zh { "跟随系统" } else { "System" }),
-                ],
-            );
-        },
-    );
-    prefs.theme_mode = theme;
-
-    divider(ui, pal);
-    setting_row_min_ctrl(
-        ui,
-        pal,
-        if zh { "窗口材质" } else { "Window material" },
-        Some(if zh {
-            "基于 DKMaterial v1.3.1；不支持时自动回退 DWM 或纯色"
-        } else {
-            "Powered by DKMaterial v1.3.1 with automatic DWM/solid fallback"
-        }),
-        200.0,
-        |ui| {
-            egui::ComboBox::from_id_salt("material_kind_combo")
-                .width(180.0)
-                .selected_text(prefs.material.kind.display_name(zh))
-                .show_ui(ui, |ui| {
-                    for &kind in MaterialKind::ALL {
-                        ui.selectable_value(
-                            &mut prefs.material.kind,
-                            kind,
-                            kind.display_name(zh),
-                        );
-                    }
-                });
-        },
-    );
-
-    // 实时后端状态行
-    setting_row_min_ctrl(
-        ui,
-        pal,
-        if zh { "当前后端" } else { "Active backend" },
-        None,
-        320.0,
-        |ui| {
-            ui.label(
-                RichText::new(material_status)
-                    .size(12.0)
-                    .color(pal.text_muted),
-            );
-        },
-    );
-
-    if prefs.material.kind.is_translucent() {
+    let glass_style = cfg!(all(windows, has_dkmaterial_static));
+    group(ui, pal, tr(zh, "外观", "Appearance"), |ui| {
+        let themes = [
+            (ThemeMode::Light, tr(zh, "浅色", "Light")),
+            (ThemeMode::Dark, tr(zh, "深色", "Dark")),
+            (ThemeMode::System, tr(zh, "跟随系统", "System")),
+        ];
+        setting_row(ui, pal, tr(zh, "主题", "Theme"), None, 232.0, |ui| {
+            segmented(ui, pal, &mut prefs.theme_mode, &themes);
+        });
         divider(ui, pal);
-        let mut opacity = prefs.material.opacity as u32;
-        setting_row_min_ctrl(
+        let kinds: Vec<(MaterialKind, String)> = MaterialKind::ALL
+            .iter()
+            .map(|k| (*k, k.display_name(zh).to_owned()))
+            .collect();
+        let status = status.map(str::to_owned).unwrap_or_else(|| {
+            tr(
+                zh,
+                "由 DKMaterial 绘制，系统不支持时回退为纯色",
+                "Drawn by DKMaterial, falls back to solid when unsupported",
+            )
+            .to_owned()
+        });
+        setting_row(
             ui,
             pal,
-            if zh {
-                "表面不透明度"
-            } else {
-                "Surface opacity"
-            },
-            Some(if zh {
-                "控制画布、侧边栏与卡片的遮罩浓度"
-            } else {
-                "Adjusts canvas, sidebar, and card tint opacity"
-            }),
-            230.0,
+            tr(zh, "窗口材质", "Window material"),
+            Some(&status),
+            200.0,
             |ui| {
-                slider_value_label(ui, pal, format!("{opacity}%"));
-                ui.add_space(6.0);
-                slider_u32(ui, pal, &mut opacity, 30..=100, 150.0);
+                dropdown(
+                    ui,
+                    pal,
+                    "material_kind",
+                    &mut prefs.material.kind,
+                    &kinds,
+                    192.0,
+                );
             },
         );
-        prefs.material.opacity = opacity.clamp(30, 100) as u8;
-
-        if prefs.material.kind.supports_glass_style_and_tone() {
+        let m = &mut prefs.material;
+        if m.kind.is_translucent() {
             divider(ui, pal);
-            let mut style_new = prefs.material.style_new;
+            let mut opacity = m.opacity as f32;
+            slider_row(
+                ui,
+                pal,
+                tr(zh, "表面不透明度", "Surface opacity"),
+                Some(tr(
+                    zh,
+                    "数值越低，侧栏和面板透出的材质越多",
+                    "Lower values let more of the material through",
+                )),
+                &mut opacity,
+                30.0..=100.0,
+                |v| format!("{v:.0}%"),
+            );
+            m.opacity = opacity.round().clamp(30.0, 100.0) as u8;
+        }
+        if m.kind.supports_glass_style_and_tone() {
+            divider(ui, pal);
             switch_row(
                 ui,
                 pal,
-                if zh {
-                    "DKMaterial 1.3 玻璃样式"
+                tr(zh, "折射玻璃着色", "Refractive glass shading"),
+                Some(if glass_style {
+                    tr(
+                        zh,
+                        "关闭后改用模糊强度和防发灰参数",
+                        "Turn off to tune blur and tone instead",
+                    )
                 } else {
-                    "DKMaterial 1.3 glass style"
-                },
-                Some(if supports_glass_style {
-                    if zh {
-                        "启用新一代折射玻璃着色（仅桌面/常驻亚克力生效）"
-                    } else {
-                        "Enables refractive glass shader (Desktop/Persistent Acrylic)"
-                    }
-                } else if zh {
-                    "Windows MSVC 构建（内置静态 DKMaterial v1.3.1）生效"
-                } else {
-                    "Active on Windows MSVC builds with static DKMaterial v1.3.1"
+                    tr(
+                        zh,
+                        "需要内置静态 DKMaterial 的 Windows 构建",
+                        "Requires a Windows build with static DKMaterial",
+                    )
                 }),
-                &mut style_new,
+                &mut m.style_new,
             );
-            prefs.material.style_new = style_new;
-
-            if style_new && supports_glass_style {
-                let mut thickness = prefs.material.thickness;
-                setting_row_min_ctrl(
+            divider(ui, pal);
+            if m.style_new && glass_style {
+                slider_row(
                     ui,
                     pal,
-                    if zh { "玻璃厚度" } else { "Glass thickness" },
+                    tr(zh, "玻璃厚度", "Glass thickness"),
                     None,
-                    230.0,
-                    |ui| {
-                        slider_value_label(ui, pal, format!("{:.0}%", thickness * 100.0));
-                        ui.add_space(6.0);
-                        slider_f32(ui, pal, &mut thickness, 0.0..=1.0, 150.0);
-                    },
+                    &mut m.thickness,
+                    0.0..=1.0,
+                    |v| format!("{:.0}%", v * 100.0),
                 );
-                prefs.material.thickness = thickness;
             } else {
-                let mut blur = prefs.material.blur;
-                setting_row_min_ctrl(
+                slider_row(
                     ui,
                     pal,
-                    if zh { "模糊强度" } else { "Blur radius" },
+                    tr(zh, "模糊强度", "Blur"),
                     None,
-                    230.0,
-                    |ui| {
-                        slider_value_label(ui, pal, format!("{blur:.0}"));
-                        ui.add_space(6.0);
-                        slider_f32(ui, pal, &mut blur, 0.0..=64.0, 150.0);
-                    },
+                    &mut m.blur,
+                    0.0..=64.0,
+                    |v| format!("{v:.0}"),
                 );
-                prefs.material.blur = blur;
-
-                let mut tone = prefs.material.tone;
-                setting_row_min_ctrl(
+                divider(ui, pal);
+                slider_row(
                     ui,
                     pal,
-                    if zh { "防发灰强度" } else { "Tone contrast" },
-                    Some(if zh {
-                        "压制浅色/深色背景下的灰蒙感"
-                    } else {
-                        "Reduces grey washout in light and dark themes"
-                    }),
-                    230.0,
-                    |ui| {
-                        slider_value_label(ui, pal, format!("{:.0}%", tone * 100.0));
-                        ui.add_space(6.0);
-                        slider_f32(ui, pal, &mut tone, 0.0..=1.0, 150.0);
-                    },
+                    tr(zh, "防发灰", "Tone contrast"),
+                    Some(tr(
+                        zh,
+                        "压低浅色和深色背景下的灰蒙感",
+                        "Reduces grey washout on light and dark backdrops",
+                    )),
+                    &mut m.tone,
+                    0.0..=1.0,
+                    |v| format!("{:.0}%", v * 100.0),
                 );
-                prefs.material.tone = tone;
             }
         }
-
-        if prefs.material.kind.supports_glass_edge() {
-            let mut edge = prefs.material.edge;
-            setting_row_min_ctrl(
+        if m.kind.supports_glass_edge() {
+            divider(ui, pal);
+            slider_row(
                 ui,
                 pal,
-                if zh { "立体边缘" } else { "Rim highlight" },
-                Some(if zh {
-                    "调整玻璃内缘高光强度（0% 关闭）"
-                } else {
-                    "Inner rim bevel highlight intensity (0% off)"
-                }),
-                230.0,
-                |ui| {
-                    slider_value_label(ui, pal, format!("{edge:.0}%"));
-                    ui.add_space(6.0);
-                    slider_f32(ui, pal, &mut edge, 0.0..=200.0, 150.0);
-                },
+                tr(zh, "边缘高光", "Edge highlight"),
+                Some(tr(
+                    zh,
+                    "玻璃内缘的高光强度，0% 为关闭",
+                    "Inner rim highlight, 0% turns it off",
+                )),
+                &mut m.edge,
+                0.0..=200.0,
+                |v| format!("{v:.0}%"),
             );
-            prefs.material.edge = edge;
         }
-    }
-
-    divider(ui, pal);
-    let mut close_to_tray = prefs.close_to_tray;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "关闭窗口时隐藏到托盘"
-        } else {
-            "Hide to tray on close"
-        },
-        Some(if zh {
-            "关闭后钩子继续运行；关闭此项则关窗即退出"
-        } else {
-            "Hooks keep running; off means close quits"
-        }),
-        &mut close_to_tray,
-    );
-    prefs.close_to_tray = close_to_tray;
+    });
 }
 
-/// 选项分组 2：常规与录制热键。
+fn slider_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    title: &str,
+    desc: Option<&str>,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    readout: impl Fn(f32) -> String,
+) {
+    setting_row(ui, pal, title, desc, 232.0, |ui| {
+        slider_with_value(ui, pal, value, range, 176.0, readout);
+    });
+}
+
+/// 窗口与启动行为 + 录制热键。
 pub fn render_general_and_recording_section(
     ui: &mut Ui,
     st: &mut OptionsDialogState,
+    prefs: &mut UiPrefs,
     pal: &Palette,
     zh: bool,
 ) {
     poll_options_capture(ui.ctx(), st);
-    section_title(ui, pal, if zh { "常规" } else { "General" });
-    let mut startup = st.opts.launch_on_startup;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "随 Windows 启动"
-        } else {
-            "Launch when Windows starts"
-        },
-        None,
-        &mut startup,
-    );
-    st.opts.launch_on_startup = startup;
-    divider(ui, pal);
-    let mut taskbar = st.opts.show_in_taskbar;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "在任务栏显示图标"
-        } else {
-            "Show icon in the taskbar"
-        },
-        Some(if zh {
-            "重启后生效；关闭后仅通过托盘图标打开窗口"
-        } else {
-            "Takes effect after restart; otherwise use the tray icon"
-        }),
-        &mut taskbar,
-    );
-    st.opts.show_in_taskbar = taskbar;
-
-    ui.add_space(14.0);
-    section_title(
-        ui,
-        pal,
-        if zh {
-            "按键序列录制热键"
-        } else {
-            "Key sequence recording hotkeys"
-        },
-    );
-    for (is_start, label) in [
-        (
-            true,
-            if zh {
-                "开始录制"
-            } else {
-                "Start recording"
-            },
-        ),
-        (false, if zh { "停止录制" } else { "Stop recording" }),
-    ] {
-        let capturing = if is_start {
-            st.capturing_start
-        } else {
-            st.capturing_stop
-        };
-        let vk = if is_start {
-            st.opts.record_start_vk
-        } else {
-            st.opts.record_stop_vk
-        };
-        setting_row_min_ctrl(ui, pal, label, None, 170.0, |ui| {
-            let txt = if capturing {
-                if zh {
-                    "请按键…（Esc 取消）".into()
-                } else {
-                    "Press key… (Esc cancels)".into()
-                }
-            } else {
-                vk_name(vk)
-            };
-            let kind = if capturing {
-                BtnKind::Primary
-            } else {
-                BtnKind::Secondary
-            };
-            if button(ui, pal, &txt, kind).clicked() {
-                if is_start {
-                    st.capturing_start = !st.capturing_start;
-                    st.capturing_stop = false;
-                } else {
-                    st.capturing_stop = !st.capturing_stop;
-                    st.capturing_start = false;
-                }
-            }
-        });
+    group(ui, pal, tr(zh, "启动与窗口", "Startup and window"), |ui| {
+        switch_row(
+            ui,
+            pal,
+            tr(zh, "随 Windows 启动", "Launch when Windows starts"),
+            None,
+            &mut st.opts.launch_on_startup,
+        );
         divider(ui, pal);
-    }
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(if zh {
-            "开始与停止可设为同一按键（如 F12）切换录制。"
-        } else {
-            "Start and stop may share one key (e.g. F12) to toggle recording."
-        })
-        .size(12.0)
-        .color(pal.text_hint),
-    );
+        switch_row(
+            ui,
+            pal,
+            tr(zh, "在任务栏显示图标", "Show in the taskbar"),
+            Some(tr(
+                zh,
+                "重启 Dction 后生效；关闭后从托盘图标打开窗口",
+                "Applies after restarting Dction; when off, open it from the tray",
+            )),
+            &mut st.opts.show_in_taskbar,
+        );
+        divider(ui, pal);
+        switch_row(
+            ui,
+            pal,
+            tr(zh, "关闭窗口时隐藏到托盘", "Hide to tray on close"),
+            Some(tr(
+                zh,
+                "映射继续运行；关闭此项后，关窗即退出",
+                "Remapping keeps running; when off, closing quits Dction",
+            )),
+            &mut prefs.close_to_tray,
+        );
+    });
+
+    group(ui, pal, tr(zh, "录制热键", "Recording hotkeys"), |ui| {
+        for (is_start, title, desc) in [
+            (true, tr(zh, "开始录制", "Start recording"), None),
+            (
+                false,
+                tr(zh, "停止录制", "Stop recording"),
+                Some(tr(
+                    zh,
+                    "可与开始键相同，按一次开始、再按一次停止",
+                    "May match the start key to toggle recording",
+                )),
+            ),
+        ] {
+            if !is_start {
+                divider(ui, pal);
+            }
+            let (capturing, vk) = if is_start {
+                (st.capturing_start, st.opts.record_start_vk)
+            } else {
+                (st.capturing_stop, st.opts.record_stop_vk)
+            };
+            setting_row(ui, pal, title, desc, 176.0, |ui| {
+                let listening = capturing.then(|| tr(zh, "按下按键…", "Press a key…"));
+                if key_field(
+                    ui,
+                    pal,
+                    if is_start { "rec_start" } else { "rec_stop" },
+                    &vk_name(vk),
+                    "",
+                    listening,
+                    vec2(168.0, CTRL_HEIGHT),
+                )
+                .clicked()
+                {
+                    st.capturing_start = is_start && !capturing;
+                    st.capturing_stop = !is_start && !capturing;
+                }
+            });
+        }
+    });
 }
 
-/// 选项分组 3：动作延时与重映射行为。
+/// 动作延时与重映射行为。
 pub fn render_delays_and_remapping_section(
     ui: &mut Ui,
     st: &mut OptionsDialogState,
     pal: &Palette,
     zh: bool,
 ) {
-    section_title(ui, pal, if zh { "动作延时" } else { "Action delays" });
-    delay_row(
-        ui,
-        pal,
-        if zh {
-            "按键序列步间延时"
-        } else {
-            "Key sequence step delay"
-        },
-        &mut st.opts.key_sequence_delay_ms,
-        3000,
-    );
-    divider(ui, pal);
-    delay_row(
-        ui,
-        pal,
-        if zh {
-            "模拟输入字间延时"
-        } else {
-            "Type text character delay"
-        },
-        &mut st.opts.type_text_delay_ms,
-        3000,
-    );
-    divider(ui, pal);
-    delay_row(
-        ui,
-        pal,
-        if zh {
-            "粘贴/获取文本延时"
-        } else {
-            "Paste / obtain text delay"
-        },
-        &mut st.opts.paste_delay_ms,
-        10000,
-    );
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(if zh {
-            "若粘贴时仍输出原剪贴板内容，可把粘贴延时调大到 100~1000 ms。"
-        } else {
-            "If old clipboard contents get pasted, raise the paste delay to 100-1000 ms."
-        })
-        .size(12.0)
-        .color(pal.text_hint),
-    );
-
-    ui.add_space(14.0);
-    section_title(ui, pal, if zh { "重映射" } else { "Remapping" });
-    let mut v = st.opts.restore_modifiers;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "恢复修饰键原始状态"
-        } else {
-            "Restore original modifier state"
-        },
-        Some("Alt / Ctrl / Shift / Win"),
-        &mut v,
-    );
-    st.opts.restore_modifiers = v;
-    divider(ui, pal);
-    let mut v = st.opts.remap_programmatic_keys;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "重映射程序模拟的键盘按键"
-        } else {
-            "Remap programmatic key presses"
-        },
-        None,
-        &mut v,
-    );
-    st.opts.remap_programmatic_keys = v;
-    divider(ui, pal);
-    let mut v = st.opts.remap_programmatic_mouse;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "重映射程序模拟的鼠标按键"
-        } else {
-            "Remap programmatic mouse presses"
-        },
-        Some(if zh {
-            "部分自动文本替换程序启用后可能引发循环"
-        } else {
-            "Some auto-text tools may loop when this is on"
-        }),
-        &mut v,
-    );
-    st.opts.remap_programmatic_mouse = v;
-    divider(ui, pal);
-    let mut v = st.opts.restore_clipboard;
-    switch_row(
-        ui,
-        pal,
-        if zh {
-            "粘贴后恢复原剪贴板"
-        } else {
-            "Restore clipboard after paste"
-        },
-        Some(if zh {
-            "无法保证所有特殊格式都能完美恢复"
-        } else {
-            "Not all custom formats can be restored perfectly"
-        }),
-        &mut v,
-    );
-    st.opts.restore_clipboard = v;
-}
-
-/// 选项内容（模态复用）。外观偏好即时生效；AppOptions 由调用方在
-/// 「保存/确定」时落盘，自启动注册表失败时如实报错且不关闭。
-pub fn render_options_editor(
-    ui: &mut Ui,
-    st: &mut OptionsDialogState,
-    prefs: &mut UiPrefs,
-    pal: &Palette,
-    zh: bool,
-) {
-    if let Some(msg) = st.status_msg.clone() {
-        error_banner(ui, pal, &msg);
-    }
-    render_appearance_section(ui, prefs, pal, zh);
-    ui.add_space(16.0);
-    render_general_and_recording_section(ui, st, pal, zh);
-    ui.add_space(16.0);
-    render_delays_and_remapping_section(ui, st, pal, zh);
-}
-
-fn delay_row(ui: &mut Ui, pal: &Palette, label: &str, value: &mut u32, max: u32) {
-    let mut v = *value;
-    setting_row_min_ctrl(ui, pal, label, None, 250.0, |ui| {
-        slider_u32(ui, pal, &mut v, 0..=max, 150.0);
-        ui.add_space(8.0);
-        number_input(ui, pal, &mut v, 0..=max, " ms");
+    let o = &mut st.opts;
+    group(ui, pal, tr(zh, "动作延时", "Action delays"), |ui| {
+        delay_row(
+            ui,
+            pal,
+            tr(zh, "按键序列每步间隔", "Key sequence step"),
+            None,
+            &mut o.key_sequence_delay_ms,
+            3000,
+        );
+        divider(ui, pal);
+        delay_row(
+            ui,
+            pal,
+            tr(zh, "模拟输入每字间隔", "Typed character"),
+            None,
+            &mut o.type_text_delay_ms,
+            3000,
+        );
+        divider(ui, pal);
+        delay_row(
+            ui,
+            pal,
+            tr(zh, "粘贴与获取文本", "Paste and read text"),
+            Some(tr(
+                zh,
+                "粘贴出旧内容时，调到 100 至 1000 ms",
+                "Raise to 100–1000 ms if old contents get pasted",
+            )),
+            &mut o.paste_delay_ms,
+            10000,
+        );
     });
-    *value = v.min(max);
+    group(ui, pal, tr(zh, "重映射", "Remapping"), |ui| {
+        switch_row(
+            ui,
+            pal,
+            tr(
+                zh,
+                "执行后恢复修饰键状态",
+                "Restore modifiers after an action",
+            ),
+            Some("Alt / Ctrl / Shift / Win"),
+            &mut o.restore_modifiers,
+        );
+        divider(ui, pal);
+        switch_row(
+            ui,
+            pal,
+            tr(
+                zh,
+                "处理其他程序模拟的键盘按键",
+                "Remap keys sent by other programs",
+            ),
+            None,
+            &mut o.remap_programmatic_keys,
+        );
+        divider(ui, pal);
+        switch_row(
+            ui,
+            pal,
+            tr(
+                zh,
+                "处理其他程序模拟的鼠标按键",
+                "Remap mouse buttons sent by other programs",
+            ),
+            Some(tr(
+                zh,
+                "可能与部分自动文本替换工具互相触发",
+                "May loop with some text-expansion tools",
+            )),
+            &mut o.remap_programmatic_mouse,
+        );
+        divider(ui, pal);
+        switch_row(
+            ui,
+            pal,
+            tr(
+                zh,
+                "粘贴后恢复原剪贴板",
+                "Restore the clipboard after pasting",
+            ),
+            Some(tr(
+                zh,
+                "个别特殊格式可能无法完整恢复",
+                "Some custom formats may not be fully restored",
+            )),
+            &mut o.restore_clipboard,
+        );
+    });
+}
+
+fn delay_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    title: &str,
+    desc: Option<&str>,
+    value: &mut u32,
+    max: u32,
+) {
+    setting_row(ui, pal, title, desc, 296.0, |ui| {
+        number_input(ui, pal, value, 0..=max, " ms");
+        ui.add_space(4.0);
+        slider_u32(ui, pal, value, 0..=max, 160.0);
+    });
+    *value = (*value).min(max);
 }
 
 /// 尝试保存选项：先写自启动注册表，失败如实报错并返回 false（不关闭对话框）。
@@ -1540,6 +1332,7 @@ pub fn try_apply_options(st: &mut OptionsDialogState, zh: bool) -> bool {
 }
 
 /// 选项模态。返回 Some(Some(opts))=确定 Some(None)=取消。
+/// 外观偏好即时生效；AppOptions 保存时落盘，自启动写入失败则报错且不关闭。
 pub fn show_options_dialog(
     ctx: &egui::Context,
     st: &mut OptionsDialogState,
@@ -1550,29 +1343,29 @@ pub fn show_options_dialog(
     if esc_pressed(ctx) && !st.capturing_start && !st.capturing_stop {
         return Some(None);
     }
-    let max_scroll_h = (ctx.screen_rect().height() - 220.0).clamp(200.0, 480.0);
-    let (result, backdrop) = modal(ctx, pal, "options_dialog", 700.0, |ui| {
-        let close = modal_header(ui, pal, if zh { "选项" } else { "Options" }, None);
-        egui::ScrollArea::vertical()
-            .id_salt("options_dialog_scroll")
-            .max_height(max_scroll_h)
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 12.0, |ui| {
-                    render_options_editor(ui, st, prefs, pal, zh);
-                });
-            });
-        let footer = modal_footer(ui, pal, zh, if zh { "保存" } else { "Save" }, true, false);
+    let pal = &pal.on_elevated();
+    let (result, backdrop) = modal(ctx, pal, "options_dialog", 720.0, |ui| {
+        let close = modal_header(
+            ui,
+            pal,
+            tr(zh, "选项", "Options"),
+            None,
+            tr(zh, "关闭", "Close"),
+        );
+        if let Some(msg) = st.status_msg.clone() {
+            error_banner(ui, pal, &msg);
+        }
+        modal_scroll(ui, "options_dialog_scroll", |ui| {
+            render_appearance_section(ui, prefs, pal, zh, None);
+            render_general_and_recording_section(ui, st, prefs, pal, zh);
+            render_delays_and_remapping_section(ui, st, pal, zh);
+        });
+        let footer = modal_footer(ui, pal, zh, tr(zh, "保存", "Save"), false);
         if close {
             return Some(None);
         }
         match footer {
-            Some(true) => {
-                if try_apply_options(st, zh) {
-                    Some(Some(st.opts.clone()))
-                } else {
-                    None // 失败不关闭
-                }
-            }
+            Some(true) => try_apply_options(st, zh).then(|| Some(st.opts.clone())),
             Some(false) => Some(None),
             None => None,
         }
@@ -1604,74 +1397,71 @@ pub fn show_profile_dialog(
     if esc_pressed(ctx) {
         return Some(None);
     }
-    let title = if st.is_rename {
-        if zh {
-            "重命名配置文件"
-        } else {
-            "Rename profile"
-        }
-    } else if zh {
-        "新建配置文件"
+    let (title, ok) = if st.is_rename {
+        (
+            tr(zh, "重命名配置", "Rename profile"),
+            tr(zh, "重命名", "Rename"),
+        )
     } else {
-        "New profile"
+        (
+            tr(zh, "新建配置", "New profile"),
+            tr(zh, "创建配置", "Create profile"),
+        )
     };
-    let (result, backdrop) = modal(ctx, pal, "profile_dialog", 420.0, |ui| {
-        let close = modal_header(ui, pal, title, None);
-        if let Some(msg) = st.status_msg.clone() {
-            error_banner(ui, pal, &msg);
-        }
-        ui.label(
-            RichText::new(if zh { "名称" } else { "Name" })
-                .size(12.5)
-                .color(pal.text_muted),
-        );
-        ui.add_space(4.0);
-        let mut name = st.name.clone();
+    let (result, backdrop) = modal(ctx, pal, "profile_dialog", 416.0, |ui| {
+        let close = modal_header(ui, pal, title, None, tr(zh, "关闭", "Close"));
+        field_label(ui, pal, tr(zh, "名称", "Name"));
         let width = ui.available_width();
-        let resp = text_input(ui, pal, &mut name, "", width);
-        if resp.changed() {
-            st.name = name;
-            st.status_msg = None;
-        }
-        if !st.is_rename {
-            ui.add_space(10.0);
-            let mut copy = st.copy_current;
-            if checkbox(
-                ui,
-                pal,
-                &mut copy,
-                if zh {
-                    "复制当前配置文件的动作"
-                } else {
-                    "Copy actions from current profile"
-                },
-            ) {
-                st.copy_current = copy;
-            }
-        }
-        let footer = modal_footer(
+        let resp = text_input(
             ui,
             pal,
-            zh,
-            if zh { "确定" } else { "OK" },
-            !st.name.trim().is_empty(),
-            false,
+            &mut st.name,
+            tr(zh, "例如：办公、游戏", "e.g. Work, Gaming"),
+            width,
         );
+        // 打开时直接可输入
+        let opened = egui::Id::new("profile_dialog_focus");
+        let pass = ui.ctx().cumulative_pass_nr();
+        let last = ui.ctx().data(|d| d.get_temp::<u64>(opened));
+        if last.map_or(true, |p| pass.saturating_sub(p) > 1) {
+            resp.request_focus();
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(opened, pass));
+        if resp.changed() {
+            st.status_msg = None;
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if let Some(msg) = st.status_msg.clone() {
+            label(ui, &msg, 12.0, pal.danger);
+        }
+        if !st.is_rename {
+            checkbox(
+                ui,
+                pal,
+                &mut st.copy_current,
+                tr(zh, "复制当前配置的动作", "Copy actions from this profile"),
+            );
+        }
+        let footer = modal_footer(ui, pal, zh, ok, false);
         if close {
             return Some(None);
         }
-        match footer {
+        match footer.or(enter.then_some(true)) {
             Some(true) => {
                 let name = st.name.trim().to_string();
-                // 重命名时允许与自身同名（existing_names 由调用方剔除当前名）
-                if existing_names
+                if name.is_empty() {
+                    st.status_msg = Some(tr(zh, "请输入名称", "Enter a name").into());
+                    resp.request_focus();
+                    None
+                } else if existing_names
                     .iter()
                     .any(|n| n.trim().eq_ignore_ascii_case(&name))
                 {
+                    // 重命名时允许与自身同名（existing_names 由调用方剔除当前名）
                     st.status_msg = Some(if zh {
-                        format!("已有同名配置文件“{name}”。")
+                        format!("已有名为“{name}”的配置，请换一个名称")
                     } else {
-                        format!("A profile named \"{name}\" already exists.")
+                        format!("A profile named \"{name}\" already exists")
                     });
                     None
                 } else {
@@ -1804,20 +1594,14 @@ pub fn show_import_export_dialog(
         return (true, imported);
     }
     let title = if st.is_export {
-        if zh {
-            "导出配置数据"
-        } else {
-            "Export profile data"
-        }
-    } else if zh {
-        "导入配置数据"
+        tr(zh, "导出配置", "Export configuration")
     } else {
-        "Import profile data"
+        tr(zh, "导入配置", "Import configuration")
     };
     let busy = st.busy();
-    let max_report_h = (ctx.screen_rect().height() - 360.0).clamp(130.0, 260.0);
-    let (close, backdrop) = modal(ctx, pal, "import_export_dialog", 580.0, |ui| {
-        let mut close = modal_header(ui, pal, title, None);
+    let max_report_h = (ctx.screen_rect().height() - 440.0).clamp(96.0, 240.0);
+    let (close, backdrop) = modal(ctx, pal, "import_export_dialog", 560.0, |ui| {
+        let mut close = modal_header(ui, pal, title, None, tr(zh, "关闭", "Close"));
 
         if !st.is_export {
             let mut mode = st.mode;
@@ -1828,15 +1612,11 @@ pub fn show_import_export_dialog(
                 &[
                     (
                         ImportMode::AppBackup,
-                        if zh { "本程序备份" } else { "App backup" },
+                        tr(zh, "Dction 备份", "Dction backup"),
                     ),
                     (
                         ImportMode::LegacyMigration,
-                        if zh {
-                            "原版迁移"
-                        } else {
-                            "Legacy migration"
-                        },
+                        tr(zh, "从 Key Manager 迁移", "Migrate from Key Manager"),
                     ),
                 ],
             );
@@ -1844,117 +1624,44 @@ pub fn show_import_export_dialog(
                 st.mode = mode;
                 st.status = None;
             }
-            ui.add_space(12.0);
+            ui.add_space(8.0);
         }
 
         let is_legacy = !st.is_export && st.mode == ImportMode::LegacyMigration;
-        ui.label(
-            RichText::new(if st.is_export {
-                if zh {
-                    "选择保存备份文件的文件夹："
-                } else {
-                    "Folder to save the backup files:"
-                }
+        field_label(
+            ui,
+            pal,
+            if st.is_export {
+                tr(zh, "保存到文件夹", "Save to folder")
             } else if is_legacy {
-                if zh {
-                    "选择原版文件（profiles.kps / settings.dat）或所在文件夹："
-                } else {
-                    "Select a legacy file (profiles.kps / settings.dat) or folder:"
-                }
-            } else if zh {
-                "选择备份文件所在的文件夹："
-            } else {
-                "Folder containing the backup files:"
-            })
-            .size(13.0)
-            .color(pal.text_muted),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let browse_label = if zh { "浏览…" } else { "Browse…" };
-            let browse_w = measure_button_width(ui, browse_label);
-            let input_w = (ui.available_width() - browse_w - 8.0).max(200.0);
-            let mut path = st.folder_path.clone();
-            let resp = text_input_enabled(ui, pal, &mut path, "", input_w, !busy);
-            if resp.changed() {
-                st.folder_path = path;
-            }
-            if button_width(ui, pal, browse_label, BtnKind::Secondary, !busy, browse_w).clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    st.folder_path = dir.display().to_string();
-                }
-            }
-        });
-
-        if st.is_export {
-            ui.add_space(10.0);
-            let mut inc_settings = st.include_settings;
-            if checkbox(
-                ui,
-                pal,
-                &mut inc_settings,
-                if zh {
-                    "同时导出全局选项设置"
-                } else {
-                    "Export settings"
-                },
-            ) {
-                st.include_settings = inc_settings;
-            }
-            ui.add_space(4.0);
-            let mut inc_clip = st.include_clipboard;
-            if checkbox(
-                ui,
-                pal,
-                &mut inc_clip,
-                if zh {
-                    "同时导出扩展剪贴板内容"
-                } else {
-                    "Export extended clipboard contents"
-                },
-            ) {
-                st.include_clipboard = inc_clip;
-            }
-            if st.include_clipboard {
-                ui.add_space(8.0);
-                warn_banner(
-                    ui,
-                    pal,
-                    if zh {
-                        "扩展剪贴板将以明文写入备份文件，可能包含敏感内容，请妥善保管备份。"
-                    } else {
-                        "Clipboard contents are written in plain text and may be sensitive."
-                    },
-                );
-            }
-        } else if is_legacy {
-            ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if zh {
-                        "profiles.kps 将作为新配置文件追加（迁移配置文件、已支持动作与应用例外规则，不覆盖现有）；settings.dat 仅更新全局选项、暂停状态与录制热键（不含动作或配置文件）。导入后会生成详细迁移报告。"
-                    } else {
-                        "profiles.kps is appended as new profiles (migrating profiles, supported actions, and application exceptions; existing ones kept); settings.dat only updates options, pause state and record hotkeys (no actions or profiles). A detailed migration report is shown after import."
-                    })
-                    .size(12.0)
-                    .color(pal.text_hint),
+                tr(
+                    zh,
+                    "profiles.kps、settings.dat 或它们所在的文件夹",
+                    "profiles.kps, settings.dat, or their folder",
                 )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            if button_enabled(
+            } else {
+                tr(zh, "备份所在文件夹", "Backup folder")
+            },
+        );
+        ui.horizontal(|ui| {
+            let browse = Btn::new(tr(zh, "选择文件夹", "Choose folder"), BtnKind::Secondary)
+                .enabled(!busy);
+            let file = Btn::new(tr(zh, "选择文件", "Choose file"), BtnKind::Secondary)
+                .enabled(!busy);
+            let mut side = browse.measure(ui) + 8.0;
+            if is_legacy {
+                side += file.measure(ui) + 8.0;
+            }
+            let input_w = (ui.available_width() - side).max(160.0);
+            text_input_enabled(
                 ui,
                 pal,
-                if zh {
-                    "选择原版文件（profiles.kps / settings.dat）…"
-                } else {
-                    "Pick legacy file (profiles.kps / settings.dat)…"
-                },
-                BtnKind::Secondary,
+                &mut st.folder_path,
+                tr(zh, "输入路径或点击选择", "Type a path or choose one"),
+                input_w,
                 !busy,
-            )
-            .clicked()
-            {
+            );
+            if is_legacy && file.show(ui, pal).clicked() {
                 if let Some(file) = rfd::FileDialog::new()
                     .add_filter("ATNSOFT Key Manager", &["kps", "dat"])
                     .pick_file()
@@ -1963,109 +1670,110 @@ pub fn show_import_export_dialog(
                     start_io(ctx, st, cfg);
                 }
             }
-        } else {
-            ui.add_space(10.0);
-            let mut inc_settings = st.include_settings;
-            if checkbox(
+            if browse.show(ui, pal).clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    st.folder_path = dir.display().to_string();
+                }
+            }
+        });
+
+        if st.is_export {
+            checkbox(
                 ui,
                 pal,
-                &mut inc_settings,
-                if zh {
-                    "同时导入全局选项设置"
-                } else {
-                    "Import settings"
-                },
-            ) {
-                st.include_settings = inc_settings;
+                &mut st.include_settings,
+                tr(zh, "包含全局选项", "Include options"),
+            );
+            checkbox(
+                ui,
+                pal,
+                &mut st.include_clipboard,
+                tr(
+                    zh,
+                    "包含扩展剪贴板内容",
+                    "Include extended clipboard contents",
+                ),
+            );
+            if st.include_clipboard {
+                banner(
+                    ui,
+                    pal,
+                    BannerKind::Warn,
+                    tr(
+                        zh,
+                        "剪贴板内容会以明文写入备份文件，其中可能有密码等敏感信息。",
+                        "Clipboard contents are saved as plain text and may include passwords.",
+                    ),
+                );
             }
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if zh {
-                        "导入将替换当前全部配置文件；备份中若含扩展剪贴板内容也会一并导入。导入前建议先导出一份当前配置。"
-                    } else {
-                        "Import replaces all current profiles (and clipboard contents if present in the backup). Export first if unsure."
-                    })
-                    .size(12.0)
-                    .color(pal.text_hint),
-                )
-                .wrap(),
+        } else if is_legacy {
+            hint(
+                ui,
+                pal,
+                tr(
+                    zh,
+                    "profiles.kps 会追加为新的配置，不覆盖现有内容；settings.dat 只更新全局选项、暂停状态和录制热键。完成后显示迁移报告。",
+                    "profiles.kps is added as new profiles without overwriting yours; settings.dat only updates options, pause state and recording hotkeys. A report follows.",
+                ),
+            );
+        } else {
+            checkbox(
+                ui,
+                pal,
+                &mut st.include_settings,
+                tr(zh, "包含全局选项", "Include options"),
+            );
+            banner(
+                ui,
+                pal,
+                BannerKind::Warn,
+                tr(
+                    zh,
+                    "导入会替换现有的全部配置；备份含扩展剪贴板时，剪贴板也会被替换。可用 Ctrl+Z 撤销。",
+                    "Importing replaces all current profiles, and the extended clipboard if the backup has one. Ctrl+Z undoes it.",
+                ),
             );
         }
 
         if let Some((kind, msg)) = &st.status {
-            ui.add_space(12.0);
-            let (bg, fg, border) = match kind {
-                StatusKind::Success => (pal.success_soft, pal.success_text, egui::Color32::TRANSPARENT),
-                StatusKind::Warning => (pal.warning_soft, WARNING, egui::Color32::TRANSPARENT),
-                StatusKind::Info => (pal.card, pal.text_muted, pal.border),
-                StatusKind::Error => (pal.danger_soft, DANGER, egui::Color32::TRANSPARENT),
+            let kind = match kind {
+                StatusKind::Success => BannerKind::Success,
+                StatusKind::Warning => BannerKind::Warn,
+                StatusKind::Info => BannerKind::Info,
+                StatusKind::Error => BannerKind::Error,
             };
-            let target_w = ui.available_width();
-            egui::Frame::none()
-                .fill(bg)
-                .stroke(Stroke::new(1.0_f32, border))
-                .rounding(8.0)
-                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-                .show(ui, |ui| {
-                    if target_w.is_finite() {
-                        ui.set_min_width((target_w - 26.0).max(0.0));
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("import_export_report_scroll")
-                        .max_height(max_report_h)
-                        .show(ui, |ui| {
-                            padded_scroll_content(ui, 10.0, |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(msg).size(12.5).color(fg))
-                                        .wrap(),
-                                );
-                            });
-                        });
-                });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("import_export_report")
+                .max_height(max_report_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| banner(ui, pal, kind, msg));
         }
 
-        ui.add_space(14.0);
-        divider(ui, pal);
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if busy {
-                ui.add(egui::Spinner::new().size(16.0).color(pal.accent));
-                ui.label(
-                    RichText::new(if zh { "处理中…" } else { "Working…" })
-                        .size(13.0)
-                        .color(pal.text_muted),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 主按钮在右、次按钮（关闭）在左，与其他模态保持一致
-                let can_start = !busy && !st.folder_path.trim().is_empty();
-                if button_enabled(
-                    ui,
-                    pal,
-                    if st.is_export {
-                        if zh {
-                            "开始导出"
-                        } else {
-                            "Export"
-                        }
-                    } else if zh {
-                        "开始导入"
+        ui.add_space(16.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), CTRL_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let label_ok = if st.is_export {
+                    tr(zh, "导出", "Export")
+                } else {
+                    tr(zh, "导入", "Import")
+                };
+                if button_enabled(ui, pal, label_ok, BtnKind::Primary, !busy).clicked() {
+                    if st.folder_path.trim().is_empty() {
+                        st.status = Some((
+                            StatusKind::Error,
+                            tr(zh, "请先选择文件夹", "Choose a folder first").into(),
+                        ));
                     } else {
-                        "Import"
-                    },
-                    BtnKind::Primary,
-                    can_start,
-                )
-                .clicked()
-                {
-                    start_io(ctx, st, cfg);
+                        start_io(ctx, st, cfg);
+                    }
                 }
-                ui.add_space(8.0);
                 if button_enabled(
                     ui,
                     pal,
-                    if zh { "关闭" } else { "Close" },
+                    tr(zh, "关闭", "Close"),
                     BtnKind::Secondary,
                     !busy,
                 )
@@ -2073,11 +1781,16 @@ pub fn show_import_export_dialog(
                 {
                     close = true;
                 }
-            });
-        });
-        close
+                if busy {
+                    ui.add_space(8.0);
+                    label(ui, tr(zh, "处理中…", "Working…"), 13.0, pal.text_muted);
+                    ui.add(egui::Spinner::new().size(16.0).color(pal.accent));
+                }
+            },
+        );
+        close && !busy
     });
-    (close || backdrop, imported)
+    (close || (backdrop && !busy), imported)
 }
 
 fn legacy_severity_to_status(sev: crate::legacy_import::LegacyImportSeverity) -> StatusKind {
@@ -2189,6 +1902,9 @@ pub struct PopupMenuState {
     gained_focus: bool,
     last_height: f32,
     finished: Option<Option<ActionNode>>,
+    /// 菜单窗口自己的 DKMaterial 会话，关闭时随状态一起释放。
+    material: MaterialSession,
+    glass: bool,
 }
 
 impl PopupMenuState {
@@ -2206,6 +1922,8 @@ impl PopupMenuState {
             gained_focus: false,
             last_height: 0.0,
             finished: None,
+            material: MaterialSession::with_role(SurfaceRole::Menu),
+            glass: false,
         }
     }
 }
@@ -2379,26 +2097,44 @@ fn target_monitor(screen_pos: (i32, i32)) -> Option<(f32, (i32, i32, i32, i32))>
     }
 }
 
+const MENU_WINDOW_TITLE: &str = "Dction Menu";
+const MENU_WIDTH: f32 = 304.0;
+const MENU_ROW: f32 = 32.0;
+const MENU_SEPARATOR: f32 = 9.0;
+
 /// 在独立 viewport 中渲染弹出菜单。返回 Some(Some(node))=选中执行，
-/// Some(None)=关闭，None=继续显示。
+/// Some(None)=关闭，None=继续显示。`material` 为主窗口的材质偏好。
 pub fn show_popup_menu(
     ctx: &egui::Context,
     st: &mut PopupMenuState,
     pal: &Palette,
+    material: &MaterialPrefs,
     zh: bool,
 ) -> Option<Option<ActionNode>> {
     if let Some(done) = st.finished.take() {
         return Some(done);
     }
-    let rows = flatten_menu(&st.menu.items, &st.expanded);
-    let row_h = 32.0;
+    // 渲染闭包要改 st 的其余字段，这里借用一份独立快照
+    let (items, expanded) = (st.menu.items.clone(), st.expanded.clone());
+    let rows = flatten_menu(&items, &expanded);
     let header_h = if st.menu.title.trim().is_empty() {
-        8.0
+        0.0
     } else {
-        34.0
+        32.0
     };
-    let height = (header_h + rows.len() as f32 * row_h + 12.0).clamp(80.0, 560.0);
-    let width = 308.0;
+    let body_h: f32 = rows
+        .iter()
+        .map(|(n, _, _)| {
+            if n.kind.is_separator() {
+                MENU_SEPARATOR
+            } else {
+                MENU_ROW
+            }
+        })
+        .sum::<f32>()
+        .max(MENU_ROW);
+    let height = (header_h + body_h + 12.0).min(560.0);
+    let width = MENU_WIDTH;
 
     // screen_pos 为真实屏幕物理像素；egui viewport 位置为逻辑点。
     // 按目标点所在显示器的 DPI 换算并钳制进该显示器工作区，
@@ -2432,15 +2168,17 @@ pub fn show_popup_menu(
     };
 
     let builder = egui::ViewportBuilder::default()
-        .with_title("Dction Menu")
+        .with_title(MENU_WINDOW_TITLE)
         .with_inner_size([width, height])
         .with_position(pos)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
         .with_taskbar(false)
-        .with_active(true);
+        .with_active(true)
+        .with_transparent(cfg!(windows));
     let pal = *pal;
+    let prefs = *material;
     let viewport_id = egui::ViewportId::from_hash_of("km_popup_menu");
     ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
         st.frames += 1;
@@ -2452,6 +2190,18 @@ pub fn show_popup_menu(
         if (height - st.last_height).abs() > 1.0 {
             st.last_height = height;
             vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, height)));
+            st.material.sync();
+        }
+        if st.frames == 2 {
+            // 首帧之后窗口句柄才可用
+            let hwnd = super::platform::find_own_window(MENU_WINDOW_TITLE);
+            if hwnd != 0 {
+                super::platform::round_window_corners(hwnd, true);
+                st.glass = st.material.apply(hwnd, &prefs, pal.dark, false);
+            }
+        }
+        if st.frames <= 3 || (st.glass && !st.material.is_ready()) {
+            vctx.request_repaint();
         }
         let focused = vctx.input(|i| i.viewport().focused);
         if focused == Some(true) {
@@ -2547,143 +2297,157 @@ pub fn show_popup_menu(
             }
         }
 
-        let opaque = pal.opaque();
+        let glass = st.glass && st.material.is_ready();
+        let fill = if glass {
+            pal.elevated.gamma_multiply(0.72)
+        } else {
+            pal.elevated
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(opaque.dropdown)
-                    .stroke(Stroke::new(1.0_f32, opaque.border))
-                    .rounding(12.0)
-                    .inner_margin(egui::Margin::same(6.0)),
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::same(5.0)),
             )
             .show(vctx, |ui| {
-                if !st.menu.title.trim().is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(clean_menu_name(&st.menu.title))
-                                .size(12.0)
-                                .strong()
-                                .color(opaque.text_muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("Esc").size(11.0).color(opaque.text_hint));
-                        });
-                    });
-                    ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if header_h > 0.0 {
+                    let (r, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
+                    let g = fit_text(
+                        ui.painter(),
+                        &clean_menu_name(&st.menu.title),
+                        font_semibold(12.0),
+                        pal.text_muted,
+                        r.width() - 24.0,
+                    );
+                    let y = r.center().y - g.size().y / 2.0;
+                    ui.painter()
+                        .galley(pos2(r.left() + 12.0, y), g, pal.text_muted);
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("popup_menu_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (node, depth, _) in &rows {
-                            if node.kind.is_separator() {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 13.0),
-                                    Sense::hover(),
-                                );
-                                let indent = 14.0 + *depth as f32 * 18.0;
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(rect.left() + indent, rect.center().y),
-                                        Pos2::new(rect.right() - 10.0, rect.center().y),
-                                    ],
-                                    Stroke::new(1.0_f32, opaque.divider),
-                                );
-                                continue;
-                            }
-                            let is_folder = node.kind.is_folder();
-                            let is_expanded = st.expanded.contains(&node.id);
-                            let selected = st.selected == Some(node.id);
-                            let width = ui.available_width();
-                            let sense = if node.enabled {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            };
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(width, row_h), sense);
-                            if ui.is_rect_visible(rect) {
-                                if selected && node.enabled {
-                                    ui.painter().rect_filled(rect, 8.0, opaque.active_bg);
-                                } else if resp.hovered() && node.enabled {
-                                    ui.painter().rect_filled(rect, 8.0, opaque.hover);
-                                }
-                                let indent = rect.left() + 10.0 + *depth as f32 * 18.0;
-                                let fg = if node.enabled {
-                                    opaque.text
-                                } else {
-                                    opaque.icon_disabled
-                                };
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        Pos2::new(indent + 9.0, rect.center().y),
-                                        Vec2::splat(17.0),
-                                    ),
-                                    Icon::for_action(&node.kind),
-                                    if node.enabled {
-                                        opaque.text_muted
-                                    } else {
-                                        opaque.icon_disabled
-                                    },
-                                );
-                                ui.painter().text(
-                                    Pos2::new(indent + 26.0, rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    clean_menu_name(&node.name),
-                                    FontId::proportional(13.0),
-                                    fg,
-                                );
-                                if is_folder {
-                                    paint_icon(
-                                        ui.painter(),
-                                        Rect::from_center_size(
-                                            Pos2::new(rect.right() - 16.0, rect.center().y),
-                                            Vec2::splat(15.0),
-                                        ),
-                                        if is_expanded {
-                                            Icon::ChevronDown
-                                        } else {
-                                            Icon::ChevronRight
-                                        },
-                                        opaque.text_hint,
-                                    );
-                                }
-                            }
-                            if resp.hovered() && node.enabled {
-                                st.selected = Some(node.id);
-                                if is_folder {
-                                    st.expanded.insert(node.id);
-                                }
-                            }
-                            if resp.clicked() && node.enabled {
-                                if is_folder {
-                                    if is_expanded {
-                                        st.expanded.remove(&node.id);
-                                    } else {
-                                        st.expanded.insert(node.id);
-                                    }
-                                } else {
-                                    st.finished = Some(Some((*node).clone()));
-                                }
-                            }
+                            menu_row(ui, &pal, st, node, *depth);
                         }
                         if rows.is_empty() {
-                            ui.label(
-                                RichText::new(if zh {
-                                    "（菜单为空）"
-                                } else {
-                                    "(Empty menu)"
-                                })
-                                .size(12.5)
-                                .color(opaque.text_hint),
+                            let (r, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), MENU_ROW),
+                                Sense::hover(),
+                            );
+                            ui.painter().text(
+                                pos2(r.left() + 12.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                tr(zh, "这个菜单还没有动作", "This menu has no actions yet"),
+                                font(13.0),
+                                pal.text_hint,
                             );
                         }
                     });
             });
     });
     st.finished.take()
+}
+
+fn menu_row(ui: &mut Ui, pal: &Palette, st: &mut PopupMenuState, node: &ActionNode, depth: usize) {
+    let indent = depth as f32 * 16.0;
+    if node.kind.is_separator() {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), MENU_SEPARATOR), Sense::hover());
+        ui.painter().hline(
+            rect.left() + 12.0 + indent..=rect.right() - 12.0,
+            rect.center().y,
+            Stroke::new(1.0_f32, pal.border),
+        );
+        return;
+    }
+    let is_folder = node.kind.is_folder();
+    let is_expanded = st.expanded.contains(&node.id);
+    let sense = if node.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW), sense);
+    let selected = node.enabled && st.selected == Some(node.id);
+    if selected {
+        resp.scroll_to_me(None);
+    }
+    if ui.is_rect_visible(rect) {
+        if selected {
+            ui.painter()
+                .rect_filled(rect, SMALL_RADIUS, pal.accent_fill);
+        }
+        let (fg, icon_fg, hint_fg) = if selected {
+            (Color32::WHITE, Color32::WHITE, Color32::WHITE)
+        } else if node.enabled {
+            (pal.text, pal.text_muted, pal.text_hint)
+        } else {
+            (pal.disabled, pal.disabled, pal.disabled)
+        };
+        let x = rect.left() + 10.0 + indent;
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+            Icon::for_action(&node.kind),
+            icon_fg,
+        );
+        let g = fit_text(
+            ui.painter(),
+            &clean_menu_name(&node.name),
+            font(13.0),
+            fg,
+            rect.right() - 36.0 - (x + 28.0),
+        );
+        let y = rect.center().y - g.size().y / 2.0;
+        ui.painter().galley(pos2(x + 28.0, y), g, fg);
+        if is_folder {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    pos2(rect.right() - 18.0, rect.center().y),
+                    Vec2::splat(14.0),
+                ),
+                if is_expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                hint_fg,
+            );
+        } else if let Some(m) = extract_mnemonic(&node.name) {
+            ui.painter().text(
+                pos2(rect.right() - 12.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                m.to_uppercase().to_string(),
+                font(12.0),
+                hint_fg,
+            );
+        }
+    }
+    if !node.enabled {
+        return;
+    }
+    // 只有指针真的移动时才改选中项，避免与键盘导航互相抢夺
+    if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+        st.selected = Some(node.id);
+        if is_folder {
+            st.expanded.insert(node.id);
+        }
+    }
+    if resp.clicked() {
+        if !is_folder {
+            st.finished = Some(Some(node.clone()));
+        } else if is_expanded {
+            st.expanded.remove(&node.id);
+        } else {
+            st.expanded.insert(node.id);
+        }
+    }
 }
 
 // ================================================================ 关于
@@ -2706,6 +2470,25 @@ pub struct AboutUpdateView<'a> {
     pub progress: Option<f32>,
 }
 
+/// 应用标识：一枚强调色键帽。
+pub fn paint_app_mark(painter: &egui::Painter, pal: &Palette, rect: Rect) {
+    let r = rect.width() * 0.24;
+    let depth = (rect.height() * 0.09).max(1.5);
+    painter.rect_filled(
+        rect,
+        r,
+        super::theme::mix(pal.accent_fill, Color32::BLACK, 0.38),
+    );
+    let face = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - depth));
+    painter.rect_filled(face, r, pal.accent_fill);
+    paint_icon(
+        painter,
+        Rect::from_center_size(face.center(), Vec2::splat(rect.width() * 0.62)),
+        Icon::Keyboard,
+        Color32::WHITE,
+    );
+}
+
 pub fn show_about_dialog(
     ctx: &egui::Context,
     pal: &Palette,
@@ -2717,110 +2500,87 @@ pub fn show_about_dialog(
         out.close = true;
         return out;
     }
-    let (close, backdrop) = modal(ctx, pal, "about_dialog", 440.0, |ui| {
+    let (close, backdrop) = modal(ctx, pal, "about_dialog", 416.0, |ui| {
         let close = modal_header(
             ui,
             pal,
-            if zh { "关于 Dction" } else { "About Dction" },
+            tr(zh, "关于", "About"),
             None,
+            tr(zh, "关闭", "Close"),
         );
-        let mut ok = false;
-        ui.vertical_centered(|ui| {
-            ui.add_space(4.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-            paint_icon(ui.painter(), rect, Icon::Keyboard, pal.accent);
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Dction")
-                    .size(18.0)
-                    .strong()
-                    .color(pal.text),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "v{} · Rust + egui · DKMaterial v1.3.1",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .size(12.0)
-                .color(pal.text_hint),
-            );
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(if zh {
-                    "键盘与鼠标重映射、宏录制、文本模板、弹出菜单、系统控制与扩展剪贴板工具。"
-                } else {
-                    "Keyboard & mouse remapper, macro recorder, text templates, popup menus, system commands & extended clipboard."
-                })
-                .size(13.0)
-                .color(pal.text_muted),
-            );
-            ui.add_space(12.0);
-            divider(ui, pal);
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(update.status)
-                    .size(12.0)
-                    .color(if update.has_update {
-                        pal.accent
-                    } else {
-                        pal.text_muted
-                    }),
-            );
-            if let Some(p) = update.progress {
-                ui.add_space(6.0);
-                ui.add(egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(320.0));
-            }
-            ui.add_space(10.0);
-        });
         ui.horizontal(|ui| {
-            if update.has_update && !update.downloading {
-                if button(
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+            paint_app_mark(ui.painter(), pal, rect);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                label_strong(ui, "Dction", 16.0, pal.text);
+                label(
                     ui,
-                    pal,
-                    if zh { "立即更新" } else { "Update now" },
-                    BtnKind::Primary,
-                )
-                .clicked()
-                {
-                    out.install_update = true;
-                }
-            } else if !update.downloading {
-                let check_label = if update.checking {
-                    if zh { "正在检查…" } else { "Checking…" }
-                } else if zh {
-                    "检查更新"
-                } else {
-                    "Check updates"
-                };
-                if ui
-                    .add_enabled_ui(!update.checking, |ui| {
-                        button(ui, pal, check_label, BtnKind::Secondary)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    out.check_updates = true;
-                }
-            }
-            if update.has_release_url {
-                if button(
-                    ui,
-                    pal,
-                    if zh { "发布页" } else { "Release page" },
-                    BtnKind::Secondary,
-                )
-                .clicked()
-                {
-                    out.open_release = true;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, pal, if zh { "确定" } else { "OK" }, BtnKind::Primary).clicked() {
-                    ok = true;
-                }
+                    &format!(
+                        "{} · DKMaterial {}",
+                        env!("CARGO_PKG_VERSION"),
+                        super::material::DKMATERIAL_VERSION
+                    ),
+                    12.0,
+                    pal.text_hint,
+                );
             });
         });
-        close || ok
+        ui.add_space(4.0);
+        label(
+            ui,
+            tr(
+                zh,
+                "键盘和鼠标重映射、按键宏、文本模板、弹出菜单与扩展剪贴板。",
+                "Key and mouse remapping, macros, text templates, popup menus and an extended clipboard.",
+            ),
+            13.0,
+            pal.text_muted,
+        );
+        ui.add_space(4.0);
+        label(
+            ui,
+            update.status,
+            12.0,
+            if update.has_update {
+                pal.accent
+            } else {
+                pal.text_hint
+            },
+        );
+        if update.downloading {
+            progress_bar(ui, pal, update.progress);
+        }
+        ui.add_space(16.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), CTRL_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if update.has_update && !update.downloading {
+                    let t = tr(zh, "下载并安装", "Download and install");
+                    if button(ui, pal, t, BtnKind::Primary).clicked() {
+                        out.install_update = true;
+                    }
+                } else if !update.downloading {
+                    let t = if update.checking {
+                        tr(zh, "正在检查…", "Checking…")
+                    } else {
+                        tr(zh, "检查更新", "Check for updates")
+                    };
+                    if button_enabled(ui, pal, t, BtnKind::Secondary, !update.checking).clicked() {
+                        out.check_updates = true;
+                    }
+                }
+                if update.has_release_url {
+                    let t = tr(zh, "查看发布说明", "Release notes");
+                    if button(ui, pal, t, BtnKind::Ghost).clicked() {
+                        out.open_release = true;
+                    }
+                }
+            },
+        );
+        close
     });
     out.close = close || backdrop;
     out

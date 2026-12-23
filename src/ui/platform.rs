@@ -87,6 +87,19 @@ mod win {
         1
     }
 
+    /// 本进程内按标题精确查找窗口（不缓存）。
+    pub fn find_own_window(title: &str) -> Option<Hwnd> {
+        unsafe {
+            let mut ctx = EnumCtx {
+                pid: GetCurrentProcessId(),
+                title: wide(title),
+                found: std::ptr::null_mut(),
+            };
+            EnumWindows(enum_main_hwnd, &mut ctx as *mut EnumCtx as isize);
+            (!ctx.found.is_null()).then_some(ctx.found)
+        }
+    }
+
     /// 查找本进程主窗口 HWND：优先使用校验过存活与 PID 的缓存句柄，
     /// 未命中则通过 EnumWindows 遍历本进程窗口并精确比对标题，避免被同名窗口遮蔽。
     pub fn find_main_hwnd() -> Option<Hwnd> {
@@ -102,17 +115,9 @@ mod win {
                 MAIN_HWND.store(0, Ordering::Release);
             }
 
-            let mut ctx = EnumCtx {
-                pid: cur_pid,
-                title: wide(super::MAIN_WINDOW_TITLE),
-                found: std::ptr::null_mut(),
-            };
-            EnumWindows(enum_main_hwnd, &mut ctx as *mut EnumCtx as isize);
-            if !ctx.found.is_null() {
-                MAIN_HWND.store(ctx.found as usize, Ordering::Release);
-                return Some(ctx.found);
-            }
-            None
+            let found = find_own_window(super::MAIN_WINDOW_TITLE)?;
+            MAIN_HWND.store(found as usize, Ordering::Release);
+            Some(found)
         }
     }
 }
@@ -254,6 +259,43 @@ pub fn set_window_dark_mode(hwnd_raw: usize, dark: bool) {
     #[cfg(not(windows))]
     {
         let _ = (hwnd_raw, dark);
+    }
+}
+
+/// 本进程内指定标题窗口的 HWND（没有则为 0）。
+pub fn find_own_window(title: &str) -> usize {
+    #[cfg(windows)]
+    {
+        win::find_own_window(title).map(|h| h as usize).unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        0
+    }
+}
+
+/// 无边框窗口的系统圆角与投影（Windows 11；旧系统上调用失败即保持直角）。
+pub fn round_window_corners(hwnd_raw: usize, round: bool) {
+    #[cfg(windows)]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            let pref: i32 = if round { 2 } else { 1 }; // DWMWCP_ROUND / DONOTROUND
+            let _ = win::DwmSetWindowAttribute(
+                hwnd_raw as win::Hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const i32 as *const std::ffi::c_void,
+                4,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, round);
     }
 }
 

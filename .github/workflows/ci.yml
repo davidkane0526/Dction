@@ -46,7 +46,7 @@ jobs:
         run: cargo test --locked
 
   windows-release:
-    name: Windows Release (MSVC + DKMaterial v1.3.1)
+    name: Windows Release (MSVC + DKMaterial v1.3.3)
     needs: linux-test
     if: github.event_name != 'pull_request' && !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: windows-latest
@@ -126,7 +126,7 @@ jobs:
       - name: Run Windows unit tests
         run: cargo test --locked
 
-      - name: Build Windows release (static DKMaterial v1.3.1)
+      - name: Build Windows release (static DKMaterial v1.3.3)
         run: cargo build --release --locked
 
       - name: Package executable and SHA-256 checksum
@@ -140,6 +140,43 @@ jobs:
           Write-Host "SHA-256: $hash"
           Get-Item dist\dction.exe, dist\dction.exe.sha256 | Select-Object Name, Length
 
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Host }
+          & $iscc /Qp "/DAppVersion=${{ steps.ver.outputs.version }}" "/DSourceExe=$PWD\dist\dction.exe" "/DOutDir=$PWD\dist" installer\dction.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+          $hash = (Get-FileHash -Path dist\Dction-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  Dction-Setup.exe" | Set-Content -Path dist\Dction-Setup.exe.sha256 -Encoding ascii
+
+      - name: Test installer (install, reinstall, uninstall)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\Dction'
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Dction.lnk'
+          $want = (Get-FileHash dist\dction.exe).Hash
+          foreach ($round in 1, 2) {
+            $p = Start-Process dist\Dction-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "install $round exited with $($p.ExitCode)" }
+            if ((Get-FileHash "$app\dction.exe").Hash -ne $want) { throw "installed exe differs from the portable exe" }
+            if (-not (Test-Path $lnk)) { throw "start menu shortcut missing" }
+          }
+          if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
+          Set-ItemProperty $run Dction "`"$app\dction.exe`" --tray"
+          'x' | Set-Content "$app\dction.exe.old.exe"
+          $p = Start-Process "$app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall exited with $($p.ExitCode)" }
+          for ($i = 0; $i -lt 20 -and (Test-Path $app); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $app) { throw "uninstall left files: $(Get-ChildItem $app -Name)" }
+          if (Test-Path $lnk) { throw "uninstall left the shortcut" }
+          if ((Get-ItemProperty $run).PSObject.Properties['Dction']) { throw "uninstall left the startup entry" }
+          Write-Host "installer ok"
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -147,6 +184,8 @@ jobs:
           path: |
             dist/dction.exe
             dist/dction.exe.sha256
+            dist/Dction-Setup.exe
+            dist/Dction-Setup.exe.sha256
 
       - name: Commit version bump
         id: bump
@@ -201,6 +240,9 @@ jobs:
           body_path: dist/release_notes.md
           generate_release_notes: true
           make_latest: "true"
+          fail_on_unmatched_files: true
           files: |
             dist/dction.exe
             dist/dction.exe.sha256
+            dist/Dction-Setup.exe
+            dist/Dction-Setup.exe.sha256

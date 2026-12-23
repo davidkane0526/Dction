@@ -780,14 +780,14 @@ impl ActionKind {
         } else {
             match idx {
                 0 => "Popup menu/Folder",
-                1 => "Key or key combination",
+                1 => "Key or shortcut",
                 2 => "Key blocking",
                 3 => "Key sequence",
                 4 => "Type text",
                 5 => "Paste text",
-                6 => "Launch a program or file",
+                6 => "Open app or file",
                 7 => "Open a web page",
-                8 => "Create an email message",
+                8 => "Compose email",
                 9 => "Make a screenshot",
                 10 => "System command",
                 11 => "Dction control",

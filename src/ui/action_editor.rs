@@ -1,6 +1,5 @@
-//! Din 风格动作编辑器：触发器卡片 + 生效条件 + 左侧类型导航 + 右侧参数卡片。
+//! 动作编辑器：左侧动作类型，右侧自上而下为 名称 → 触发 → 参数 → 生效条件。
 //!
-//! 审计修复要点：
 //! - 类型切换保留各类型草稿，误点不丢参数；文件夹改普通动作时子项移到上一级
 //!   （由 mod.rs 落盘时处理），编辑器内明确提示，不静默删子树。
 //! - 全动作校验：触发键必填（菜单内子项/分隔符除外）、空文本/URL/邮件/截图
@@ -10,8 +9,9 @@
 //! - 宏录制选项变更实时同步引擎；停止热键显示真实配置值。
 
 use super::controls::*;
+use super::dialogs::{esc_pressed, tr};
 use super::icons::{paint_icon, Icon};
-use super::theme::{Palette, DANGER, WARNING};
+use super::theme::{font, Palette};
 use crate::keys::{all_selectable_keys, egui_key_to_vk, vk_name, InputKey, ModifierFlags};
 use crate::model::{
     ActionKind, ActionNode, ActiveWindowOp, AppConfig, CornerAnchor, CursorMoveMode,
@@ -21,7 +21,7 @@ use crate::model::{
 };
 use crate::templates::{expand_templates, preset_templates};
 use crate::win_engine::{get_clipboard_text, KeyManagerEngine};
-use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{pos2, vec2, Align2, Rect, Sense, Ui, Vec2};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct ActionEditorState {
 
     // KeySequence 编辑辅助
     pub seq_selected_step: Option<usize>,
+    /// 手动添加的步骤类别：0 按键 / 1 光标 / 2 延时。
+    seq_add_kind: u8,
     pub seq_add_key: InputKey,
     pub seq_add_pressed: bool,
     pub seq_add_released: bool,
@@ -118,6 +120,7 @@ impl ActionEditorState {
             confirm_message: None,
             confirmed_warnings: false,
             seq_selected_step: None,
+            seq_add_kind: 0,
             seq_add_key: InputKey::VirtualKey(0x41),
             seq_add_pressed: true,
             seq_add_released: true,
@@ -173,7 +176,12 @@ impl ActionEditorState {
     }
 }
 
+/// 右侧各段之间的留白。
+const SECTION_GAP: f32 = 20.0;
+const TYPE_LIST_W: f32 = 184.0;
+
 /// 渲染动作编辑器模态。返回 Some(Some(node))=保存 Some(None)=取消。
+/// 点遮罩不关闭（防误丢编辑内容），仅 Esc / X / 取消关闭。
 pub fn show_action_editor(
     ctx: &egui::Context,
     st: &mut ActionEditorState,
@@ -185,7 +193,7 @@ pub fn show_action_editor(
     poll_engine_capture_and_recording(ctx, st, engine);
 
     // Esc：捕获中先取消捕获，否则关闭编辑器
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if esc_pressed(ctx) {
         if st.capture_target.is_some() {
             st.capture_target = None;
             if let Ok(mut est) = engine.state.lock() {
@@ -204,239 +212,166 @@ pub fn show_action_editor(
     }
 
     let title = if st.is_new {
-        if zh {
-            "添加新动作"
-        } else {
-            "Add a new action"
-        }
-    } else if zh {
-        "修改动作"
+        tr(zh, "新建动作", "New action")
     } else {
-        "Modify action"
+        tr(zh, "编辑动作", "Edit action")
     };
     let subtitle = if st.in_menu {
-        if zh {
-            "菜单内子项：触发键可选，点击菜单项触发"
-        } else {
-            "Menu item: trigger is optional, click in menu to run"
-        }
-    } else if zh {
-        "根级动作：必须定义触发键"
+        tr(
+            zh,
+            "菜单内的动作可以不设触发键，从菜单里点击执行",
+            "Actions inside a menu can skip the trigger and run from the menu",
+        )
     } else {
-        "Root action: a trigger key is required"
+        tr(
+            zh,
+            "选择动作类型，再设置触发它的按键",
+            "Pick an action type, then set the keys that trigger it",
+        )
     };
 
-    let screen_h = ctx.screen_rect().height();
-    let (result, _backdrop) = modal(ctx, pal, "action_editor", 920.0, |ui| {
+    let pal = &pal.on_elevated();
+    let total_h = (ctx.screen_rect().height() - 98.0).clamp(280.0, 660.0);
+    let (result, _backdrop) = modal(ctx, pal, "action_editor", 864.0, |ui| {
+        let top = ui.cursor().top();
         let mut result: Option<Option<ActionNode>> = None;
-        let close = modal_header(ui, pal, title, Some(subtitle));
-        if close {
+        if modal_header(ui, pal, title, Some(subtitle), tr(zh, "关闭", "Close")) {
             st.cleanup(engine);
             return Some(None);
         }
 
-        render_trigger_card(ui, st, &user_mod_names, engine, pal, zh);
-        ui.add_space(8.0);
-        render_condition_card(ui, st, cfg, pal, zh);
-        ui.add_space(8.0);
-
-        let show_folder_warn =
-            st.original_was_folder && !st.node.kind.is_folder() && st.original_children > 0;
-        let extra_h = (if show_folder_warn { 50.0 } else { 0.0 })
-            + (if st.error_banner.is_some() { 48.0 } else { 0.0 })
-            + (if st.confirm_message.is_some() {
-                92.0
-            } else {
-                0.0
-            });
-
-        // 文件夹转换提示
-        if show_folder_warn {
-            banner(
-                ui,
-                pal,
-                BannerKind::Warn,
-                &if zh {
+        let folder_warn = (st.original_was_folder
+            && !st.node.kind.is_folder()
+            && st.original_children > 0)
+            .then(|| {
+                if zh {
                     format!(
-                        "该文件夹有 {} 个子项。改成普通动作保存后，子项将移到上一级，不会被删除。",
+                        "这个菜单里有 {} 个动作。改成普通动作后，它们会移到上一级，不会被删除。",
                         st.original_children
                     )
                 } else {
                     format!(
-                        "This folder has {} item(s). Saving as a plain action moves them to the parent level instead of deleting them.",
+                        "This menu holds {} action(s). They move up one level and are not deleted.",
                         st.original_children
                     )
-                },
-            );
-            ui.add_space(8.0);
-        }
+                }
+            });
+        let mut notices: Vec<(BannerKind, String)> = Vec::new();
+        notices.extend(folder_warn.map(|m| (BannerKind::Warn, m)));
+        notices.extend(st.error_banner.clone().map(|m| (BannerKind::Error, m)));
+        notices.extend(st.confirm_message.clone().map(|m| (BannerKind::Warn, m)));
+        let notice_h: f32 = notices
+            .iter()
+            .map(|(_, m)| {
+                let g = ui.painter().layout(
+                    m.clone(),
+                    font(12.0),
+                    pal.text,
+                    ui.available_width() - 48.0,
+                );
+                g.size().y + 16.0 + 8.0
+            })
+            .sum();
 
-        // 主体：左类型导航 + 右参数（外框等高，且在 820x580 下保留完整页眉与页脚）
-        let split_outer_h = (screen_h - 90.0 - 313.0 - extra_h).clamp(150.0, 380.0);
-        let split_inner_h = (split_outer_h - 34.0).max(116.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(196.0);
-                card(ui, pal, |ui| {
-                    section_title(ui, pal, if zh { "动作类型" } else { "Action type" });
-                    egui::ScrollArea::vertical()
-                        .id_salt("action_types_scroll")
-                        .max_height((split_inner_h - 24.0).max(92.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            padded_scroll_content(ui, 6.0, |ui| {
-                                let cur_idx = st.node.kind.type_index();
-                                for idx in 0..13 {
-                                    let selected = cur_idx == idx;
-                                    let width = ui.available_width();
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(width, 34.0),
-                                        Sense::click(),
-                                    );
-                                    if ui.is_rect_visible(rect) {
-                                        if selected {
-                                            ui.painter().rect_filled(rect, 8.0, pal.active_bg);
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_filled(rect, 8.0, pal.hover);
-                                        }
-                                        let kind = ActionKind::default_for_index(idx);
-                                        paint_icon(
-                                            ui.painter(),
-                                            Rect::from_center_size(
-                                                Pos2::new(rect.left() + 17.0, rect.center().y),
-                                                Vec2::splat(18.0),
-                                            ),
-                                            Icon::for_action(&kind),
-                                            if selected { pal.accent } else { pal.text_muted },
-                                        );
-                                        ui.painter().text(
-                                            Pos2::new(rect.left() + 34.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            ActionKind::type_name_by_index(idx, zh),
-                                            FontId::proportional(12.5),
-                                            if selected { pal.text } else { pal.text_muted },
-                                        );
-                                        if st.drafts.contains_key(&idx) {
-                                            ui.painter().circle_filled(
-                                                Pos2::new(rect.right() - 10.0, rect.center().y),
-                                                3.0,
-                                                pal.accent,
-                                            );
-                                        }
-                                    }
-                                    if resp.clicked() {
-                                        st.switch_kind(idx);
-                                    }
-                                }
-                            });
-                        });
-                });
-            });
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
-                let width = ui.available_width();
-                ui.set_width(width);
-                card(ui, pal, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("action_detail_scroll")
-                        .max_height(split_inner_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            padded_scroll_content(ui, 12.0, |ui| {
-                                render_action_kind_editor(
-                                    ui,
-                                    st,
-                                    cfg,
-                                    &user_mod_names,
-                                    engine,
-                                    pal,
-                                    zh,
-                                );
-                            });
-                        });
-                });
-            });
+        let used = ui.cursor().top() - top;
+        let body_h = (total_h - used - notice_h - CTRL_HEIGHT - 16.0).max(120.0);
+        let (body, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), body_h), Sense::hover());
+        let left = body.with_max_x(body.left() + TYPE_LIST_W);
+        let right = body.with_min_x(left.right() + 20.0);
+        ui.painter().vline(
+            left.right() + 8.0,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, pal.divider),
+        );
+        let mut lui = ui.new_child(egui::UiBuilder::new().id_salt("types").max_rect(left));
+        egui::ScrollArea::vertical()
+            .id_salt("action_types_scroll")
+            .auto_shrink([false, false])
+            .show(&mut lui, |ui| render_type_list(ui, st, pal, zh));
+        let mut rui = ui.new_child(egui::UiBuilder::new().id_salt("detail").max_rect(right));
+        scroll(&mut rui, "action_detail_scroll", body_h, |ui| {
+            render_name_row(ui, st, pal, zh);
+            ui.add_space(SECTION_GAP);
+            render_trigger_section(ui, st, &user_mod_names, engine, pal, zh);
+            ui.add_space(SECTION_GAP);
+            render_action_kind_editor(ui, st, cfg, &user_mod_names, engine, pal, zh);
+            ui.add_space(SECTION_GAP);
+            render_condition_section(ui, st, cfg, pal, zh);
         });
 
-        if let Some(err) = st.error_banner.clone() {
-            ui.add_space(8.0);
-            banner(ui, pal, BannerKind::Error, &err);
-        }
-        if let Some(msg) = st.confirm_message.clone() {
-            ui.add_space(8.0);
-            let target_w = ui.available_width();
-            egui::Frame::none()
-                .fill(pal.warning_soft)
-                .rounding(10.0)
-                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-                .show(ui, |ui| {
-                    if target_w.is_finite() {
-                        ui.set_min_width((target_w - 28.0).max(0.0));
-                    }
-                    ui.add(egui::Label::new(RichText::new(msg).size(12.5).color(WARNING)).wrap());
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if button(
-                            ui,
-                            pal,
-                            if zh { "仍要保存" } else { "Save anyway" },
-                            BtnKind::Primary,
-                        )
-                        .clicked()
-                        {
-                            st.confirmed_warnings = true;
-                            st.confirm_message = None;
-                            result = attempt_save(st, cfg, engine, &user_mod_names, zh);
-                        }
-                        if button(
-                            ui,
-                            pal,
-                            if zh { "返回修改" } else { "Go back" },
-                            BtnKind::Secondary,
-                        )
-                        .clicked()
-                        {
-                            st.confirm_message = None;
-                        }
-                    });
-                });
+        for (kind, msg) in &notices {
+            banner(ui, pal, *kind, msg);
         }
 
-        ui.add_space(10.0);
-        divider(ui, pal);
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let mut enabled = st.node.enabled;
-            if checkbox(
-                ui,
-                pal,
-                &mut enabled,
-                if zh { "启用此动作" } else { "Enabled" },
-            ) {
-                st.node.enabled = enabled;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, pal, if zh { "保存" } else { "Save" }, BtnKind::Primary).clicked() {
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), CTRL_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let confirming = st.confirm_message.is_some();
+                let ok = if confirming {
+                    tr(zh, "仍要保存", "Save anyway")
+                } else {
+                    tr(zh, "保存动作", "Save action")
+                };
+                if button(ui, pal, ok, BtnKind::Primary).clicked() {
+                    if confirming {
+                        st.confirmed_warnings = true;
+                        st.confirm_message = None;
+                    }
                     result = attempt_save(st, cfg, engine, &user_mod_names, zh);
                 }
-                ui.add_space(8.0);
-                if button(
-                    ui,
-                    pal,
-                    if zh { "取消" } else { "Cancel" },
-                    BtnKind::Secondary,
-                )
-                .clicked()
+                if confirming {
+                    let back = tr(zh, "返回修改", "Go back");
+                    if button(ui, pal, back, BtnKind::Secondary).clicked() {
+                        st.confirm_message = None;
+                    }
+                } else if button(ui, pal, tr(zh, "取消", "Cancel"), BtnKind::Secondary).clicked()
                 {
                     st.cleanup(engine);
                     result = Some(None);
                 }
-            });
-        });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    checkbox(
+                        ui,
+                        pal,
+                        &mut st.node.enabled,
+                        tr(zh, "启用这个动作", "Enable this action"),
+                    );
+                });
+            },
+        );
         result
     });
-    // 点遮罩不关闭编辑器（防误丢编辑内容），仅 Esc/X/取消关闭。
     result
+}
+
+fn render_type_list(ui: &mut Ui, st: &mut ActionEditorState, pal: &Palette, zh: bool) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let cur = st.node.kind.type_index();
+    for idx in 0..13 {
+        let kind = ActionKind::default_for_index(idx);
+        let resp = list_row(
+            ui,
+            pal,
+            Some(Icon::for_action(&kind)),
+            ActionKind::type_name_by_index(idx, zh),
+            None,
+            cur == idx,
+        );
+        if st.drafts.contains_key(&idx) {
+            // 切走后仍保留着参数的类型
+            ui.painter().circle_filled(
+                pos2(resp.rect.right() - 10.0, resp.rect.center().y),
+                2.5,
+                pal.accent,
+            );
+        }
+        if resp.clicked() {
+            st.switch_kind(idx);
+        }
+    }
 }
 
 fn attempt_save(
@@ -841,37 +776,26 @@ pub fn validate_action(
     Ok(warnings)
 }
 
-// ================================================================ 触发器卡片
+// ================================================================ 名称与触发
 
-fn chip_toggle(ui: &mut Ui, pal: &Palette, label: &str, on: bool) -> bool {
-    let font = FontId::proportional(12.0);
-    let w = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), pal.text)
-        .size()
-        .x
-        + 20.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        if on {
-            ui.painter().rect_filled(rect, 13.0, pal.active_bg);
-            ui.painter()
-                .rect_stroke(rect, 13.0, Stroke::new(1.0_f32, pal.accent));
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 13.0, pal.hover);
-        } else {
-            ui.painter()
-                .rect_stroke(rect, 13.0, Stroke::new(1.0_f32, pal.control_border));
-        }
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            font,
-            if on { pal.accent } else { pal.text_muted },
+fn render_name_row(ui: &mut Ui, st: &mut ActionEditorState, pal: &Palette, zh: bool) {
+    field_label(ui, pal, tr(zh, "名称", "Name"));
+    ui.horizontal(|ui| {
+        let auto_label = tr(zh, "自动命名", "Auto name");
+        let auto_w = text_width(ui, auto_label, font(13.0)) + 28.0;
+        let width = (ui.available_width() - auto_w - 16.0).max(160.0);
+        let enabled = !st.node.auto_name;
+        text_input_enabled(
+            ui,
+            pal,
+            &mut st.node.name,
+            tr(zh, "动作名称", "Action name"),
+            width,
+            enabled,
         );
-    }
-    resp.clicked()
+        ui.add_space(8.0);
+        checkbox(ui, pal, &mut st.node.auto_name, auto_label);
+    });
 }
 
 fn modifier_chips(
@@ -879,64 +803,31 @@ fn modifier_chips(
     pal: &Palette,
     mods: &mut ModifierFlags,
     user_mod_names: &[String],
-    zh: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(if zh { "修饰键" } else { "Modifiers" })
-                .size(12.5)
-                .color(pal.text_muted),
-        );
-        let toggle = |ui: &mut Ui, label: &str, field: &mut bool| {
-            if chip_toggle(ui, pal, label, *field) {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (text, field) in [
+            ("LCtrl", &mut mods.l_ctrl),
+            ("RCtrl", &mut mods.r_ctrl),
+            ("LAlt", &mut mods.l_alt),
+            ("RAlt", &mut mods.r_alt),
+            ("LShift", &mut mods.l_shift),
+            ("RShift", &mut mods.r_shift),
+            ("LWin", &mut mods.l_win),
+            ("RWin", &mut mods.r_win),
+        ] {
+            if chip(ui, pal, text, *field).clicked() {
                 *field = !*field;
             }
-        };
-        toggle(ui, "LCtrl", &mut mods.l_ctrl);
-        toggle(ui, "RCtrl", &mut mods.r_ctrl);
-        toggle(ui, "LAlt", &mut mods.l_alt);
-        toggle(ui, "RAlt", &mut mods.r_alt);
-        toggle(ui, "LShift", &mut mods.l_shift);
-        toggle(ui, "RShift", &mut mods.r_shift);
-        toggle(ui, "LWin", &mut mods.l_win);
-        toggle(ui, "RWin", &mut mods.r_win);
+        }
         for (i, uname) in user_mod_names.iter().enumerate() {
-            let defined = !uname.starts_with("Mod") || (mods.user_mods & (1 << i)) != 0;
-            if defined {
-                let on = (mods.user_mods & (1 << i)) != 0;
-                if chip_toggle(ui, pal, uname, on) {
-                    if on {
-                        mods.user_mods &= !(1 << i);
-                    } else {
-                        mods.user_mods |= 1 << i;
-                    }
-                }
+            let on = (mods.user_mods & (1 << i)) != 0;
+            // 未命名（ModN）且未使用的槽位不占位置
+            if (on || !uname.starts_with("Mod")) && chip(ui, pal, uname, on).clicked() {
+                mods.user_mods ^= 1 << i;
             }
         }
     });
-}
-
-fn capture_button(ui: &mut Ui, pal: &Palette, label: String, capturing: bool, width: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, CTRL_HEIGHT), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let (fill, border, fg) = if capturing {
-            (pal.accent, pal.accent, Color32::WHITE)
-        } else if resp.hovered() {
-            (pal.hover, pal.control_border, pal.text)
-        } else {
-            (pal.input, pal.control_border, pal.text)
-        };
-        ui.painter()
-            .rect(rect, CTRL_RADIUS, fill, Stroke::new(1.0_f32, border));
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &label,
-            FontId::proportional(13.0),
-            fg,
-        );
-    }
-    resp.clicked()
 }
 
 fn start_capture(st: &mut ActionEditorState, engine: &KeyManagerEngine, target: CaptureTarget) {
@@ -955,37 +846,39 @@ fn start_capture(st: &mut ActionEditorState, engine: &KeyManagerEngine, target: 
     }
 }
 
+/// 从完整按键表中选取（物理键盘没有该键时）。
 fn key_pick_dropdown(
     ui: &mut Ui,
     pal: &Palette,
     id_salt: &str,
     current: &mut Option<InputKey>,
-    zh: bool,
+    text: &str,
+    width: f32,
 ) {
-    egui::ComboBox::from_id_salt(id_salt)
-        .width(78.0)
-        .selected_text(
-            RichText::new(if zh { "选键" } else { "Pick" })
-                .size(12.5)
-                .color(pal.text_muted),
-        )
-        .show_ui(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(280.0)
-                .show(ui, |ui| {
-                    for k in all_selectable_keys() {
-                        if ui
-                            .selectable_label(*current == Some(k), k.display_name())
-                            .clicked()
-                        {
-                            *current = Some(k);
-                        }
-                    }
-                });
-        });
+    let resp = dropdown_field(ui, pal, id_salt, text, false, width);
+    popup(ui, pal, resp.id, resp.rect, false, 224.0, |ui| {
+        for k in all_selectable_keys() {
+            if option_row(ui, pal, &k.display_name(), *current == Some(k)).clicked() {
+                *current = Some(k);
+                close_popup(ui.ctx());
+            }
+        }
+    });
 }
 
-fn render_trigger_card(
+fn combo_summary(key: Option<InputKey>, mods: &ModifierFlags, names: &[String]) -> String {
+    let Some(k) = key else {
+        return String::new();
+    };
+    let m = mods.format_with_user_names(names);
+    if m.is_empty() {
+        k.display_name()
+    } else {
+        format!("{m} + {}", k.display_name())
+    }
+}
+
+fn render_trigger_section(
     ui: &mut Ui,
     st: &mut ActionEditorState,
     user_mod_names: &[String],
@@ -993,374 +886,280 @@ fn render_trigger_card(
     pal: &Palette,
     zh: bool,
 ) {
-    card_compact(ui, pal, |ui| {
-        let primary_w = (ui.available_width() * 0.30).clamp(185.0, 248.0);
-        ui.horizontal_top(|ui| {
-            // 主触发键
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(if zh {
-                        "触发按键 / 鼠标按钮 / 组合键"
-                    } else {
-                        "Trigger key, mouse button or combination"
-                    })
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_muted),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let capturing = st.capture_target == Some(CaptureTarget::TriggerPrimary);
-                    let text = if capturing {
-                        if zh {
-                            "请按下按键或鼠标按钮…".into()
-                        } else {
-                            "Press a key or mouse button…".into()
-                        }
-                    } else if st.node.trigger.key.is_some() {
-                        st.node.trigger.display_summary(user_mod_names)
-                    } else if zh {
-                        "点击录入触发键".into()
-                    } else {
-                        "Click to define".into()
-                    };
-                    if capture_button(ui, pal, text, capturing, primary_w) {
-                        start_capture(st, engine, CaptureTarget::TriggerPrimary);
-                    }
-                    let mut key = st.node.trigger.key;
-                    key_pick_dropdown(ui, pal, "trig_pick_combo", &mut key, zh);
-                    if key != st.node.trigger.key {
-                        st.node.trigger.key = key;
-                        st.confirmed_warnings = false;
-                    }
-                    if icon_button(
-                        ui,
-                        pal,
-                        Icon::Close,
-                        st.node.trigger.key.is_some(),
-                        false,
-                        if zh {
-                            "清除触发键"
-                        } else {
-                            "Clear trigger"
-                        },
-                    )
-                    .clicked()
-                    {
-                        st.node.trigger.key = None;
-                        st.node.trigger.modifiers = ModifierFlags::default();
-                        st.node.trigger.second_press = None;
-                        st.node.trigger.long_press = false;
-                    }
-                });
-            });
-            ui.add_space(14.0);
-            // 二次按键
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(if zh { "二次按键" } else { "Second press" })
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_muted),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let capturing = st.capture_target == Some(CaptureTarget::TriggerSecond);
-                    let text = if capturing {
-                        if zh {
-                            "请按键…".into()
-                        } else {
-                            "Press…".into()
-                        }
-                    } else if let Some(k) = st.node.trigger.second_press {
-                        k.display_name()
-                    } else if zh {
-                        "无".into()
-                    } else {
-                        "None".into()
-                    };
-                    if capture_button(ui, pal, text, capturing, 104.0) {
-                        start_capture(st, engine, CaptureTarget::TriggerSecond);
-                    }
-                    if icon_button(
-                        ui,
-                        pal,
-                        Icon::Close,
-                        st.node.trigger.second_press.is_some(),
-                        false,
-                        if zh {
-                            "清除二次按键"
-                        } else {
-                            "Clear second press"
-                        },
-                    )
-                    .clicked()
-                    {
-                        st.node.trigger.second_press = None;
-                    }
-                });
-            });
-            ui.add_space(14.0);
-            // 长按
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(if zh { "长按触发" } else { "Long press" })
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_muted),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let mut lp = st.node.trigger.long_press;
-                    if switch(ui, pal, &mut lp).changed() {
-                        st.node.trigger.long_press = lp;
-                    }
-                    if lp {
-                        let mut tacts = st.node.trigger.long_press_tacts;
-                        number_input(
-                            ui,
-                            pal,
-                            &mut tacts,
-                            1..=50,
-                            if zh { " 拍" } else { " tacts" },
-                        );
-                        st.node.trigger.long_press_tacts = tacts.clamp(1, 50);
-                    }
-                });
-            });
+    label_strong(ui, tr(zh, "触发", "Trigger"), 13.0, pal.text);
+    ui.horizontal(|ui| {
+        let pick_w = 104.0;
+        let w = (ui.available_width() - pick_w - 32.0 - 16.0).max(160.0);
+        let capturing = st.capture_target == Some(CaptureTarget::TriggerPrimary);
+        let t = &st.node.trigger;
+        let summary = combo_summary(t.key, &t.modifiers, user_mod_names);
+        let listening = capturing.then(|| {
+            tr(
+                zh,
+                "按下按键、鼠标键或组合键，Esc 取消",
+                "Press a key, mouse button or combination. Esc cancels",
+            )
         });
-        ui.add_space(8.0);
-        let mut mods = st.node.trigger.modifiers;
-        modifier_chips(ui, pal, &mut mods, user_mod_names, zh);
-        if mods != st.node.trigger.modifiers {
-            st.node.trigger.modifiers = mods;
+        if key_field(
+            ui,
+            pal,
+            "trigger_primary",
+            &summary,
+            tr(zh, "点击录入触发键", "Click to record a trigger"),
+            listening,
+            vec2(w, 40.0),
+        )
+        .clicked()
+        {
+            start_capture(st, engine, CaptureTarget::TriggerPrimary);
+        }
+        let mut key = st.node.trigger.key;
+        let pick = tr(zh, "从列表选", "From list");
+        key_pick_dropdown(ui, pal, "trig_pick", &mut key, pick, pick_w);
+        if key != st.node.trigger.key {
+            st.node.trigger.key = key;
             st.confirmed_warnings = false;
         }
+        let clear = tr(zh, "清除触发键", "Clear trigger");
+        if icon_button(ui, pal, Icon::Close, st.node.trigger.key.is_some(), false, clear).clicked()
+        {
+            st.node.trigger.key = None;
+            st.node.trigger.modifiers = ModifierFlags::default();
+            st.node.trigger.second_press = None;
+            st.node.trigger.long_press = false;
+        }
     });
-}
-
-// ================================================================ 生效条件卡片
-
-fn tristate_chip(ui: &mut Ui, pal: &Palette, label: &str, state: &mut TriState, zh: bool) {
-    let (badge, color) = match (*state, zh) {
-        (TriState::Ignore, true) => ("忽略", pal.text_hint),
-        (TriState::On, true) => ("开", pal.success_text),
-        (TriState::Off, true) => ("关", DANGER),
-        (TriState::Ignore, false) => ("Any", pal.text_hint),
-        (TriState::On, false) => ("On", pal.success_text),
-        (TriState::Off, false) => ("Off", DANGER),
-    };
-    if chip_toggle(
+    let mut mods = st.node.trigger.modifiers;
+    modifier_chips(ui, pal, &mut mods, user_mod_names);
+    if mods != st.node.trigger.modifiers {
+        st.node.trigger.modifiers = mods;
+        st.confirmed_warnings = false;
+    }
+    ui.add_space(4.0);
+    setting_row(
         ui,
         pal,
-        &format!("{label}: {badge}"),
-        *state != TriState::Ignore,
-    ) {
-        *state = match *state {
-            TriState::Ignore => TriState::On,
-            TriState::On => TriState::Off,
-            TriState::Off => TriState::Ignore,
-        };
-    }
-    let _ = color;
+        tr(zh, "随后再按一个键", "Then press another key"),
+        Some(tr(
+            zh,
+            "先按触发键，再按这个键才执行",
+            "Runs only when this key follows the trigger",
+        )),
+        208.0,
+        |ui| {
+            let clear = tr(zh, "清除", "Clear");
+            let has = st.node.trigger.second_press.is_some();
+            if icon_button(ui, pal, Icon::Close, has, false, clear).clicked() {
+                st.node.trigger.second_press = None;
+            }
+            let capturing = st.capture_target == Some(CaptureTarget::TriggerSecond);
+            let summary = st
+                .node
+                .trigger
+                .second_press
+                .map(|k| k.display_name())
+                .unwrap_or_default();
+            if key_field(
+                ui,
+                pal,
+                "trigger_second",
+                &summary,
+                tr(zh, "无", "None"),
+                capturing.then(|| tr(zh, "按下按键…", "Press a key…")),
+                vec2(160.0, CTRL_HEIGHT),
+            )
+            .clicked()
+            {
+                start_capture(st, engine, CaptureTarget::TriggerSecond);
+            }
+        },
+    );
+    divider(ui, pal);
+    setting_row(
+        ui,
+        pal,
+        tr(zh, "长按触发", "Long press"),
+        Some(tr(
+            zh,
+            "按住达到设定拍数后执行，一拍约等于一次键盘重复",
+            "Runs after holding for the set number of key repeats",
+        )),
+        208.0,
+        |ui| {
+            let t = &mut st.node.trigger;
+            switch(ui, pal, &mut t.long_press);
+            if t.long_press {
+                ui.add_space(8.0);
+                number_input(
+                    ui,
+                    pal,
+                    &mut t.long_press_tacts,
+                    1..=50,
+                    tr(zh, " 拍", " ticks"),
+                );
+                t.long_press_tacts = t.long_press_tacts.clamp(1, 50);
+            }
+        },
+    );
 }
 
-fn render_condition_card(
+// ================================================================ 生效条件
+
+fn render_condition_section(
     ui: &mut Ui,
     st: &mut ActionEditorState,
     cfg: &AppConfig,
     pal: &Palette,
     zh: bool,
 ) {
-    card_compact(ui, pal, |ui| {
+    label_strong(ui, tr(zh, "生效条件", "Conditions"), 13.0, pal.text);
+    let dangling = matches!(st.node.condition.scope, ExceptionScope::Exception(id)
+        if !cfg.exceptions.iter().any(|e| e.id == id));
+    let mut scopes = vec![(
+        ExceptionScope::Everywhere,
+        tr(zh, "所有程序", "All applications").to_owned(),
+    )];
+    scopes.extend(
+        cfg.exceptions
+            .iter()
+            .map(|e| (ExceptionScope::Exception(e.id), e.name.clone())),
+    );
+    if dangling {
+        let name = cfg.exception_name(&st.node.condition.scope, zh);
+        scopes.push((st.node.condition.scope.clone(), name));
+    }
+    ui.columns(2, |cols| {
+        let ui = &mut cols[0];
+        field_label(ui, pal, tr(zh, "生效范围", "Applies to"));
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if zh { "生效范围" } else { "Applies" })
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_muted),
-            );
-            let scope_label = cfg.exception_name(&st.node.condition.scope, zh);
-            let dangling = matches!(st.node.condition.scope, ExceptionScope::Exception(id)
-                if !cfg.exceptions.iter().any(|e| e.id == id));
-            egui::ComboBox::from_id_salt("cond_scope_combo")
-                .width(190.0)
-                .selected_text(RichText::new(scope_label).size(12.5).color(if dangling {
-                    DANGER
-                } else {
-                    pal.text
-                }))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut st.node.condition.scope,
-                        ExceptionScope::Everywhere,
-                        if zh { "所有程序" } else { "Everywhere" },
-                    );
-                    for ex in &cfg.exceptions {
-                        ui.selectable_value(
-                            &mut st.node.condition.scope,
-                            ExceptionScope::Exception(ex.id),
-                            &ex.name,
-                        );
-                    }
-                });
-            if icon_button(
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let w = (ui.available_width() - 104.0).max(96.0);
+            dropdown(
                 ui,
                 pal,
-                Icon::Plus,
-                true,
-                false,
-                if zh {
-                    "新建例外规则"
-                } else {
-                    "New exception"
-                },
-            )
-            .clicked()
-            {
+                "cond_scope",
+                &mut st.node.condition.scope,
+                &scopes,
+                w,
+            );
+            ui.add_space(8.0);
+            let sel = match st.node.condition.scope {
+                ExceptionScope::Exception(id) if !dangling => Some(id),
+                _ => None,
+            };
+            let t = tr(zh, "新建例外规则", "New exception");
+            if icon_button(ui, pal, Icon::Plus, true, false, t).clicked() {
                 st.request_add_exception = true;
             }
-            let sel_ex_id = match st.node.condition.scope {
-                ExceptionScope::Exception(id) => Some(id),
-                ExceptionScope::Everywhere => None,
-            };
-            if icon_button(
-                ui,
-                pal,
-                Icon::Pencil,
-                sel_ex_id.is_some() && !dangling,
-                false,
-                if zh {
-                    "编辑例外规则"
-                } else {
-                    "Edit exception"
-                },
-            )
-            .clicked()
-            {
-                st.request_edit_exception = sel_ex_id;
+            let t = tr(zh, "编辑例外规则", "Edit exception");
+            if icon_button(ui, pal, Icon::Pencil, sel.is_some(), false, t).clicked() {
+                st.request_edit_exception = sel;
             }
-            if icon_button(
-                ui,
-                pal,
-                Icon::Trash,
-                sel_ex_id.is_some() && !dangling,
-                false,
-                if zh {
-                    "删除例外规则"
-                } else {
-                    "Delete exception"
-                },
-            )
-            .clicked()
-            {
-                st.request_delete_exception = sel_ex_id;
-            }
-
-            ui.add_space(14.0);
-            ui.label(
-                RichText::new(if zh { "键盘布局" } else { "Layout" })
-                    .size(12.5)
-                    .color(pal.text_muted),
-            );
-            let layouts: Vec<(String, String)> = vec![
-                (
-                    String::new(),
-                    if zh {
-                        "任意布局".into()
-                    } else {
-                        "Any layout".into()
-                    },
-                ),
-                ("0409".into(), "EN-US (0409)".into()),
-                ("0804".into(), "ZH-CN (0804)".into()),
-                ("0419".into(), "RU (0419)".into()),
-                ("0407".into(), "DE (0407)".into()),
-                ("0411".into(), "JA (0411)".into()),
-            ];
-            let mut layout = st.node.condition.keyboard_layout.clone();
-            if dropdown(ui, pal, "cond_layout_combo", &mut layout, &layouts, 136.0) {
-                st.node.condition.keyboard_layout = layout;
+            let t = tr(zh, "删除例外规则", "Delete exception");
+            if icon_button(ui, pal, Icon::Trash, sel.is_some(), false, t).clicked() {
+                st.request_delete_exception = sel;
             }
         });
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(if zh { "状态条件" } else { "State" })
-                    .size(12.5)
-                    .color(pal.text_muted),
-            );
-            let mut caps = st.node.condition.caps_lock;
-            tristate_chip(ui, pal, "Caps", &mut caps, zh);
-            st.node.condition.caps_lock = caps;
-            let mut num = st.node.condition.num_lock;
-            tristate_chip(ui, pal, "Num", &mut num, zh);
-            st.node.condition.num_lock = num;
-            let mut scroll = st.node.condition.scroll_lock;
-            tristate_chip(ui, pal, "Scroll", &mut scroll, zh);
-            st.node.condition.scroll_lock = scroll;
-
-            let (txt, on) = match (st.node.condition.fullscreen, zh) {
-                (ScreenModeCondition::Ignore, true) => ("全屏: 忽略", false),
-                (ScreenModeCondition::Fullscreen, true) => ("仅全屏", true),
-                (ScreenModeCondition::Windowed, true) => ("仅窗口", true),
-                (ScreenModeCondition::Ignore, false) => ("Screen: Any", false),
-                (ScreenModeCondition::Fullscreen, false) => ("Fullscreen only", true),
-                (ScreenModeCondition::Windowed, false) => ("Windowed only", true),
-            };
-            if chip_toggle(ui, pal, txt, on) {
-                st.node.condition.fullscreen = match st.node.condition.fullscreen {
-                    ScreenModeCondition::Ignore => ScreenModeCondition::Fullscreen,
-                    ScreenModeCondition::Fullscreen => ScreenModeCondition::Windowed,
-                    ScreenModeCondition::Windowed => ScreenModeCondition::Ignore,
-                };
-            }
-        });
-        if matches!(st.node.condition.scope, ExceptionScope::Exception(id)
-            if !cfg.exceptions.iter().any(|e| e.id == id))
-        {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(if zh {
-                    "引用的例外规则已被删除，该动作当前不会生效。请选择其它范围或新建规则。"
-                } else {
-                    "The referenced exception was deleted; this action will not fire. Pick another scope."
-                })
-                .size(12.0)
-                .color(DANGER),
-            );
-        }
-    });
-}
-
-// ================================================================ 名称行
-
-fn render_name_row(ui: &mut Ui, st: &mut ActionEditorState, pal: &Palette, zh: bool) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(if zh { "名称" } else { "Name" })
-                .size(12.5)
-                .strong()
-                .color(pal.text_muted),
+        let ui = &mut cols[1];
+        field_label(ui, pal, tr(zh, "键盘布局", "Keyboard layout"));
+        let layouts: Vec<(String, String)> = [
+            ("", tr(zh, "任意布局", "Any layout")),
+            ("0409", "EN-US (0409)"),
+            ("0804", "ZH-CN (0804)"),
+            ("0419", "RU (0419)"),
+            ("0407", "DE (0407)"),
+            ("0411", "JA (0411)"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let w = ui.available_width();
+        dropdown(
+            ui,
+            pal,
+            "cond_layout",
+            &mut st.node.condition.keyboard_layout,
+            &layouts,
+            w,
         );
-        let auto_label = if zh { "自动命名" } else { "Autoname" };
-        let auto_w = if zh { 92.0 } else { 98.0 };
-        let mut name = st.node.name.clone();
-        let width = (ui.available_width() - auto_w - 8.0).max(160.0);
-        let resp = text_input_enabled(ui, pal, &mut name, "", width, !st.node.auto_name);
-        if resp.changed() {
-            st.node.name = name;
-        }
-        ui.add_space(8.0);
-        let mut auto = st.node.auto_name;
-        if checkbox(ui, pal, &mut auto, auto_label) {
-            st.node.auto_name = auto;
-        }
     });
-    ui.add_space(12.0);
+    if dangling {
+        banner(
+            ui,
+            pal,
+            BannerKind::Error,
+            tr(
+                zh,
+                "所选的例外规则已被删除，这个动作目前不会执行。请换一个范围。",
+                "The selected exception was deleted, so this action will not run. Pick another scope.",
+            ),
+        );
+    }
+    ui.add_space(4.0);
+    let tri: Vec<(TriState, String)> = vec![
+        (TriState::Ignore, tr(zh, "不限", "Any").into()),
+        (TriState::On, tr(zh, "开启时", "On").into()),
+        (TriState::Off, tr(zh, "关闭时", "Off").into()),
+    ];
+    let screen: Vec<(ScreenModeCondition, String)> = vec![
+        (ScreenModeCondition::Ignore, tr(zh, "不限", "Any").into()),
+        (
+            ScreenModeCondition::Fullscreen,
+            tr(zh, "全屏时", "Fullscreen").into(),
+        ),
+        (
+            ScreenModeCondition::Windowed,
+            tr(zh, "窗口时", "Windowed").into(),
+        ),
+    ];
+    let c = &mut st.node.condition;
+    ui.columns(4, |cols| {
+        for (i, (name, v)) in [
+            ("Caps Lock", &mut c.caps_lock),
+            ("Num Lock", &mut c.num_lock),
+            ("Scroll Lock", &mut c.scroll_lock),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ui = &mut cols[i];
+            field_label(ui, pal, name);
+            let w = ui.available_width();
+            dropdown(ui, pal, name, v, &tri, w);
+        }
+        let ui = &mut cols[3];
+        field_label(ui, pal, tr(zh, "前台程序", "Foreground app"));
+        let w = ui.available_width();
+        dropdown(ui, pal, "cond_screen", &mut c.fullscreen, &screen, w);
+    });
 }
 
 // ================================================================ 13 类参数编辑
+
+/// 标签在上、输入在下的整行字段。
+fn text_field(ui: &mut Ui, pal: &Palette, name: &str, value: &mut String, placeholder: &str) {
+    field_label(ui, pal, name);
+    let w = ui.available_width();
+    text_input(ui, pal, value, placeholder, w);
+    ui.add_space(4.0);
+}
+
+/// 两个并排数值：`左 [ ] 上 [ ]`。
+fn pair_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    a: (&str, &mut i32),
+    b: (&str, &mut i32),
+    range: std::ops::RangeInclusive<i32>,
+) {
+    ui.horizontal(|ui| {
+        label(ui, a.0, 12.0, pal.text_muted);
+        number_input(ui, pal, a.1, range.clone(), " px");
+        ui.add_space(8.0);
+        label(ui, b.0, 12.0, pal.text_muted);
+        number_input(ui, pal, b.1, range, " px");
+    });
+}
 
 fn render_action_kind_editor(
     ui: &mut Ui,
@@ -1372,21 +1171,12 @@ fn render_action_kind_editor(
     zh: bool,
 ) {
     let kind_idx = st.node.kind.type_index();
-    ui.horizontal(|ui| {
-        super::icons::icon(ui, Icon::for_action(&st.node.kind), 20.0, pal.accent);
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(ActionKind::type_name_by_index(kind_idx, zh))
-                .size(15.0)
-                .strong()
-                .color(pal.text),
-        );
-    });
-    ui.add_space(12.0);
-
-    if !matches!(st.node.kind, ActionKind::KeyBlocking { .. }) {
-        render_name_row(ui, st, pal, zh);
-    }
+    label_strong(
+        ui,
+        ActionKind::type_name_by_index(kind_idx, zh),
+        13.0,
+        pal.text,
+    );
 
     // 先把 kind 取出，避免参数编辑时与 st 的其它字段借用冲突
     let mut kind = std::mem::replace(&mut st.node.kind, ActionKind::MenuSeparator);
@@ -1395,125 +1185,77 @@ fn render_action_kind_editor(
             focus_menu,
             position,
         } => {
-            let mut focus = *focus_menu;
             switch_row(
                 ui,
                 pal,
-                if zh {
-                    "将键盘焦点移至弹出菜单"
-                } else {
-                    "Move keyboard focus to the menu"
-                },
-                Some(if zh {
-                    "开启后可用方向键与助记键操作菜单"
-                } else {
-                    "Enables arrow-key and mnemonic navigation"
-                }),
-                &mut focus,
+                tr(zh, "打开后接管键盘", "Take keyboard focus"),
+                Some(tr(
+                    zh,
+                    "可用方向键和助记键选择菜单项",
+                    "Navigate with arrow keys and mnemonics",
+                )),
+                focus_menu,
             );
-            *focus_menu = focus;
             divider(ui, pal);
-            ui.add_space(10.0);
-            section_title(
-                ui,
-                pal,
-                if zh {
-                    "菜单显示位置"
-                } else {
-                    "Menu position"
-                },
-            );
-            let mut mode = match position {
+            let mode = match position {
                 MenuPosition::AtCaret { .. } => 0usize,
                 MenuPosition::AtMouse { .. } => 1,
                 MenuPosition::Exact { .. } => 2,
             };
-            let prev = mode;
-            radio_row(
+            let mut next = mode;
+            setting_row(
                 ui,
                 pal,
-                &mut mode,
-                0,
-                if zh {
-                    "文本光标处"
-                } else {
-                    "At text caret"
-                },
-                Some(if zh {
-                    "无光标时回退到鼠标位置"
-                } else {
-                    "Falls back to mouse position"
+                tr(zh, "显示位置", "Position"),
+                (mode == 0).then(|| {
+                    tr(
+                        zh,
+                        "找不到文本光标时显示在鼠标处",
+                        "Falls back to the mouse when there is no caret",
+                    )
                 }),
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                1,
-                if zh {
-                    "鼠标光标附近"
-                } else {
-                    "At mouse cursor"
+                296.0,
+                |ui| {
+                    segmented(
+                        ui,
+                        pal,
+                        &mut next,
+                        &[
+                            (0, tr(zh, "文本光标", "Caret")),
+                            (1, tr(zh, "鼠标", "Mouse")),
+                            (2, tr(zh, "固定坐标", "Fixed")),
+                        ],
+                    );
                 },
-                None,
             );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                2,
-                if zh {
-                    "精确屏幕坐标"
-                } else {
-                    "Exact screen coordinates"
-                },
-                None,
-            );
-            if mode != prev {
-                *position = match mode {
+            if next != mode {
+                *position = match next {
                     0 => MenuPosition::AtCaret { dx: 0, dy: 0 },
                     2 => MenuPosition::Exact { x: 400, y: 300 },
                     _ => MenuPosition::AtMouse { dx: 0, dy: 0 },
                 };
             }
-            ui.add_space(8.0);
             match position {
-                MenuPosition::AtCaret { dx, dy } | MenuPosition::AtMouse { dx, dy } => {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if zh { "左右偏移" } else { "Shift X" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
-                        number_input(ui, pal, dx, -32000..=32000, " px");
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(if zh { "上下偏移" } else { "Shift Y" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
-                        number_input(ui, pal, dy, -32000..=32000, " px");
-                    });
-                }
+                MenuPosition::AtCaret { dx, dy } | MenuPosition::AtMouse { dx, dy } => pair_row(
+                    ui,
+                    pal,
+                    (tr(zh, "左右偏移", "Offset X"), dx),
+                    (tr(zh, "上下偏移", "Offset Y"), dy),
+                    -32000..=32000,
+                ),
                 MenuPosition::Exact { x, y } => {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("X").size(12.5).color(pal.text_muted));
-                        number_input(ui, pal, x, -32000..=32000, " px");
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("Y").size(12.5).color(pal.text_muted));
-                        number_input(ui, pal, y, -32000..=32000, " px");
-                    });
+                    pair_row(ui, pal, ("X", x), ("Y", y), -32000..=32000)
                 }
             }
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(if zh {
-                    "提示：在子项名称的字符前加 & 可设定助记键，例如“粘贴日期 (&D)”在菜单打开时按 D 触发。"
-                } else {
-                    "Tip: put & before a character in item names for a mnemonic, e.g. Paste &date."
-                })
-                .size(12.0)
-                .color(pal.text_hint),
+            ui.add_space(4.0);
+            hint(
+                ui,
+                pal,
+                tr(
+                    zh,
+                    "在动作名称的某个字符前加 & 可设助记键：“粘贴日期 (&D)”在菜单打开时按 D 执行。",
+                    "Put & before a letter in an action name to give it a mnemonic: Paste &date runs with D.",
+                ),
             );
         }
 
@@ -1523,126 +1265,86 @@ fn render_action_kind_editor(
             extended,
             direct_global_remap,
         } => {
-            ui.label(
-                RichText::new(if zh {
-                    "要发送的目标按键、鼠标按钮或组合键"
-                } else {
-                    "Target key, mouse button or combination to send"
-                })
-                .size(12.5)
-                .strong()
-                .color(pal.text_muted),
-            );
-            ui.add_space(6.0);
-            let capturing = st.capture_target == Some(CaptureTarget::ComboTarget);
-            let txt = if capturing {
-                if zh {
-                    "请按下按键或鼠标按钮…".into()
-                } else {
-                    "Press a key or mouse button…".into()
-                }
-            } else if let Some(k) = key {
-                let m = modifiers.format_with_user_names(user_mod_names);
-                if m.is_empty() {
-                    k.display_name()
-                } else {
-                    format!("{m} + {}", k.display_name())
-                }
-            } else if zh {
-                "点击录入目标按键".into()
-            } else {
-                "Click to define".into()
-            };
-            let width = ui.available_width();
-            if capture_button(ui, pal, txt, capturing, width) {
-                start_capture(st, engine, CaptureTarget::ComboTarget);
-            }
-            ui.add_space(12.0);
-            section_title(
-                ui,
-                pal,
-                if zh {
-                    "手动指定（物理键盘缺失该键时）"
-                } else {
-                    "Define manually (physically missing key)"
-                },
-            );
+            field_label(ui, pal, tr(zh, "改为发送", "Send instead"));
             ui.horizontal(|ui| {
-                let mut k = *key;
-                key_pick_dropdown(ui, pal, "combo_missing_key", &mut k, zh);
-                if k != *key {
-                    *key = k;
-                }
-                if let Some(k) = key {
-                    badge(ui, pal, &k.display_name(), pal.text_muted, pal.key_bg);
-                }
-                let mut ext = *extended;
-                if checkbox(
+                let pick_w = 104.0;
+                let w = (ui.available_width() - pick_w - 8.0).max(160.0);
+                let capturing = st.capture_target == Some(CaptureTarget::ComboTarget);
+                let summary = combo_summary(*key, modifiers, user_mod_names);
+                if key_field(
                     ui,
                     pal,
-                    &mut ext,
-                    if zh { "扩展键" } else { "Extended key" },
-                ) {
-                    *extended = ext;
+                    "combo_target",
+                    &summary,
+                    tr(zh, "点击录入目标按键", "Click to record the target"),
+                    capturing.then(|| {
+                        tr(
+                            zh,
+                            "按下按键、鼠标键或组合键，Esc 取消",
+                            "Press a key, mouse button or combination. Esc cancels",
+                        )
+                    }),
+                    vec2(w, 40.0),
+                )
+                .clicked()
+                {
+                    start_capture(st, engine, CaptureTarget::ComboTarget);
                 }
+                let pick = tr(zh, "从列表选", "From list");
+                key_pick_dropdown(ui, pal, "combo_pick", key, pick, pick_w);
             });
-            ui.add_space(8.0);
-            let mut mods = *modifiers;
-            modifier_chips(ui, pal, &mut mods, user_mod_names, zh);
-            *modifiers = mods;
-            ui.add_space(10.0);
-            divider(ui, pal);
-            ui.add_space(8.0);
-            let mut direct = *direct_global_remap;
+            modifier_chips(ui, pal, modifiers, user_mod_names);
+            ui.add_space(4.0);
             switch_row(
                 ui,
                 pal,
-                if zh {
-                    "直接全局替换"
-                } else {
-                    "Direct global replacement"
-                },
-                Some(if zh {
-                    "忽略当前修饰键状态，按下原键始终视作新按键"
-                } else {
-                    "Remap regardless of modifier state"
-                }),
-                &mut direct,
+                tr(zh, "扩展键", "Extended key"),
+                Some(tr(
+                    zh,
+                    "区分主键区与小键盘上的同名键",
+                    "Tells apart keys that also exist on the numpad",
+                )),
+                extended,
             );
-            *direct_global_remap = direct;
+            divider(ui, pal);
+            switch_row(
+                ui,
+                pal,
+                tr(zh, "直接全局替换", "Replace globally"),
+                Some(tr(
+                    zh,
+                    "无论是否按着修饰键，原键都当作新按键",
+                    "The original key always acts as the new one, with any modifiers",
+                )),
+                direct_global_remap,
+            );
         }
 
         ActionKind::KeyBlocking { full_block } => {
-            let mut full = *full_block;
             radio_row(
                 ui,
                 pal,
-                &mut full,
+                full_block,
                 false,
-                if zh {
-                    "仅屏蔽所选组合"
-                } else {
-                    "Block only the selected combination"
-                },
-                Some(if zh {
-                    "只屏蔽触发器中定义的原始按键、鼠标按钮或精确组合键"
-                } else {
-                    "Blocks only the exact key/button/combination from the trigger"
-                }),
+                tr(zh, "只屏蔽触发组合", "Only the exact trigger"),
+                Some(tr(
+                    zh,
+                    "配合其他修饰键按下时仍然有效",
+                    "Still works with other modifiers",
+                )),
             );
             radio_row(
                 ui,
                 pal,
-                &mut full,
+                full_block,
                 true,
-                if zh { "完全屏蔽" } else { "Full blocking" },
-                Some(if zh {
-                    "即使配合任意修饰键按下也一并屏蔽"
-                } else {
-                    "Blocked even when pressed with any modifiers"
-                }),
+                tr(zh, "完全屏蔽", "Block completely"),
+                Some(tr(
+                    zh,
+                    "配合任何修饰键都不再响应",
+                    "Ignored with any modifiers",
+                )),
             );
-            *full_block = full;
         }
 
         ActionKind::KeySequence {
@@ -1657,32 +1359,24 @@ fn render_action_kind_editor(
         }
 
         ActionKind::PasteText { format, text } => {
-            let mut fmt = *format;
             setting_row(
                 ui,
                 pal,
-                if zh { "文本格式" } else { "Text format" },
+                tr(zh, "粘贴格式", "Paste as"),
                 None,
+                240.0,
                 |ui| {
                     segmented(
                         ui,
                         pal,
-                        &mut fmt,
+                        format,
                         &[
-                            (
-                                PasteFormat::PlainText,
-                                if zh { "纯文本" } else { "Plain text" },
-                            ),
-                            (
-                                PasteFormat::RtfText,
-                                if zh { "富文本 RTF" } else { "RTF text" },
-                            ),
+                            (PasteFormat::PlainText, tr(zh, "纯文本", "Plain text")),
+                            (PasteFormat::RtfText, tr(zh, "富文本 RTF", "RTF")),
                         ],
                     );
                 },
             );
-            *format = fmt;
-            ui.add_space(8.0);
             render_text_editor(ui, st, pal, zh, text, false);
         }
 
@@ -1691,39 +1385,22 @@ fn render_action_kind_editor(
             params,
             show_mode,
         } => {
-            ui.label(
-                RichText::new(if zh {
-                    "程序、文件或文件夹路径"
-                } else {
-                    "Path to program, file or folder"
-                })
-                .size(12.5)
-                .strong()
-                .color(pal.text_muted),
-            );
-            ui.add_space(6.0);
-            let mut p = path.clone();
-            let width = ui.available_width();
-            let resp = text_input(
+            text_field(
                 ui,
                 pal,
-                &mut p,
-                if zh {
-                    "例如 C:\\Windows\\notepad.exe"
-                } else {
-                    "e.g. C:\\Windows\\notepad.exe"
-                },
-                width,
+                tr(zh, "程序、文件或文件夹", "Program, file or folder"),
+                path,
+                tr(
+                    zh,
+                    r"例如 C:\Windows\notepad.exe",
+                    r"e.g. C:\Windows\notepad.exe",
+                ),
             );
-            if resp.changed() {
-                *path = p;
-            }
-            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if button(
                     ui,
                     pal,
-                    if zh { "选择文件…" } else { "File…" },
+                    tr(zh, "选择文件", "Choose file"),
                     BtnKind::Secondary,
                 )
                 .clicked()
@@ -1735,11 +1412,7 @@ fn render_action_kind_editor(
                 if button(
                     ui,
                     pal,
-                    if zh {
-                        "选择文件夹…"
-                    } else {
-                        "Folder…"
-                    },
+                    tr(zh, "选择文件夹", "Choose folder"),
                     BtnKind::Secondary,
                 )
                 .clicked()
@@ -1749,50 +1422,29 @@ fn render_action_kind_editor(
                     }
                 }
             });
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(if zh { "命令行参数" } else { "Parameters" })
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_muted),
+            ui.add_space(4.0);
+            text_field(
+                ui,
+                pal,
+                tr(zh, "命令行参数", "Arguments"),
+                params,
+                tr(zh, "可选", "Optional"),
             );
-            ui.add_space(6.0);
-            let mut pa = params.clone();
-            let width = ui.available_width();
-            let resp = text_input(ui, pal, &mut pa, "", width);
-            if resp.changed() {
-                *params = pa;
-            }
-            ui.add_space(12.0);
-            show_mode_row(ui, pal, show_mode, "launch_sw_combo", zh);
+            show_mode_row(ui, pal, show_mode, "launch_sw", zh);
         }
 
         ActionKind::OpenWebPage { url, show_mode } => {
-            ui.label(
-                RichText::new(if zh { "网站地址" } else { "Site address" })
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_muted),
+            text_field(ui, pal, tr(zh, "网址", "Address"), url, "https://");
+            hint(
+                ui,
+                pal,
+                tr(
+                    zh,
+                    "%km_seltext 代表选中的文本，%km_cbtext 代表剪贴板内容。",
+                    "%km_seltext inserts the selection, %km_cbtext the clipboard.",
+                ),
             );
-            ui.add_space(6.0);
-            let mut u = url.clone();
-            let width = ui.available_width();
-            let resp = text_input(ui, pal, &mut u, "https://", width);
-            if resp.changed() {
-                *url = u;
-            }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(if zh {
-                    "支持 %km_seltext / %km_cbtext 模板，把选中文本或剪贴板拼进网址。"
-                } else {
-                    "Supports %km_seltext / %km_cbtext templates."
-                })
-                .size(12.0)
-                .color(pal.text_hint),
-            );
-            ui.add_space(12.0);
-            show_mode_row(ui, pal, show_mode, "web_sw_combo", zh);
+            show_mode_row(ui, pal, show_mode, "web_sw", zh);
         }
 
         ActionKind::CreateEmail {
@@ -1802,304 +1454,37 @@ fn render_action_kind_editor(
             subject,
             body,
         } => {
-            for (label, field) in [
-                (if zh { "收件人" } else { "To" }, to),
-                (if zh { "抄送" } else { "Cc" }, cc),
-                (if zh { "密送" } else { "Bcc" }, bcc),
-                (if zh { "主题" } else { "Subject" }, subject),
+            for (name, field) in [
+                (tr(zh, "收件人", "To"), to),
+                (tr(zh, "抄送", "Cc"), cc),
+                (tr(zh, "密送", "Bcc"), bcc),
+                (tr(zh, "主题", "Subject"), subject),
             ] {
                 ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [52.0, CTRL_HEIGHT],
-                        egui::Label::new(RichText::new(label).size(12.5).color(pal.text_muted)),
+                    let (r, _) = ui.allocate_exact_size(vec2(56.0, CTRL_HEIGHT), Sense::hover());
+                    ui.painter().text(
+                        r.left_center(),
+                        Align2::LEFT_CENTER,
+                        name,
+                        font(12.0),
+                        pal.text_muted,
                     );
-                    ui.add_space(8.0);
-                    let mut v = field.clone();
-                    let width = ui.available_width();
-                    let resp = text_input(ui, pal, &mut v, "", width);
-                    if resp.changed() {
-                        *field = v;
-                    }
+                    let w = ui.available_width();
+                    text_input(ui, pal, field, "", w);
                 });
-                ui.add_space(6.0);
             }
-            ui.label(
-                RichText::new(if zh { "正文" } else { "Body" })
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_muted),
-            );
-            ui.add_space(6.0);
-            let mut b = body.clone();
-            let resp = text_area(ui, pal, &mut b, "", 6, true);
-            if resp.changed() {
-                *body = b;
-            }
+            field_label(ui, pal, tr(zh, "正文", "Body"));
+            text_area(ui, pal, body, "", 6, true);
         }
 
-        ActionKind::MakeScreenshot {
-            source,
-            include_frame,
-            resize_enabled,
-            resize_w,
-            resize_h,
-            keep_aspect,
-            save_to_clipboard,
-            save_to_file,
-            format,
-            quality,
-            ask_path,
-            folder,
-            prefix,
-            include_date,
-            include_counter,
-            counter,
-            suffix,
-        } => {
-            section_title(ui, pal, if zh { "截图区域" } else { "Capture source" });
-            let mut src = *source;
-            radio_row(
-                ui,
-                pal,
-                &mut src,
-                ScreenshotSource::FullScreen,
-                if zh { "整个屏幕" } else { "Full screen" },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut src,
-                ScreenshotSource::ActiveWindow,
-                if zh {
-                    "当前活动窗口"
-                } else {
-                    "Active window"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut src,
-                ScreenshotSource::SelectedRegion,
-                if zh {
-                    "自定义区域"
-                } else {
-                    "Selected region"
-                },
-                Some(if zh {
-                    "执行时拖拽框选区域"
-                } else {
-                    "Drag to select at run time"
-                }),
-            );
-            *source = src;
-            ui.add_space(6.0);
-            let mut frame = *include_frame;
-            switch_row(
-                ui,
-                pal,
-                if zh {
-                    "包含窗口边框"
-                } else {
-                    "Include window frame"
-                },
-                None,
-                &mut frame,
-            );
-            *include_frame = frame;
-            divider(ui, pal);
-            ui.add_space(10.0);
-
-            section_title(ui, pal, if zh { "缩放" } else { "Resize" });
-            let mut resize = *resize_enabled;
-            switch_row(
-                ui,
-                pal,
-                if zh { "启用缩放" } else { "Enable resize" },
-                None,
-                &mut resize,
-            );
-            *resize_enabled = resize;
-            if resize {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if zh { "宽" } else { "Width" })
-                            .size(12.5)
-                            .color(pal.text_muted),
-                    );
-                    number_input(ui, pal, resize_w, 16..=16000, " px");
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(if zh { "高" } else { "Height" })
-                            .size(12.5)
-                            .color(pal.text_muted),
-                    );
-                    number_input(ui, pal, resize_h, 16..=16000, " px");
-                });
-                ui.add_space(6.0);
-                let mut keep = *keep_aspect;
-                if checkbox(
-                    ui,
-                    pal,
-                    &mut keep,
-                    if zh {
-                        "保持宽高比"
-                    } else {
-                        "Keep aspect ratio"
-                    },
-                ) {
-                    *keep_aspect = keep;
-                }
-            }
-            divider(ui, pal);
-            ui.add_space(10.0);
-
-            section_title(ui, pal, if zh { "保存目标" } else { "Destination" });
-            let mut clip = *save_to_clipboard;
-            switch_row(
-                ui,
-                pal,
-                if zh {
-                    "保存到剪贴板"
-                } else {
-                    "Save to clipboard"
-                },
-                None,
-                &mut clip,
-            );
-            *save_to_clipboard = clip;
-            divider(ui, pal);
-            ui.add_space(6.0);
-            let mut file = *save_to_file;
-            switch_row(
-                ui,
-                pal,
-                if zh {
-                    "保存到文件"
-                } else {
-                    "Save to file"
-                },
-                None,
-                &mut file,
-            );
-            *save_to_file = file;
-            if file {
-                ui.add_space(8.0);
-                let mut fmt = *format;
-                setting_row(ui, pal, if zh { "格式" } else { "Format" }, None, |ui| {
-                    segmented(
-                        ui,
-                        pal,
-                        &mut fmt,
-                        &[
-                            (ImageFormatKind::Png, "PNG"),
-                            (ImageFormatKind::Jpeg, "JPEG"),
-                            (ImageFormatKind::Bmp, "BMP"),
-                        ],
-                    );
-                });
-                *format = fmt;
-                if fmt == ImageFormatKind::Jpeg {
-                    let mut q = *quality as u32;
-                    setting_row(
-                        ui,
-                        pal,
-                        if zh { "JPEG 质量" } else { "JPEG quality" },
-                        None,
-                        |ui| {
-                            number_input(ui, pal, &mut q, 0..=100, " %");
-                            ui.add_space(8.0);
-                            slider_u32(ui, pal, &mut q, 0..=100, 140.0);
-                        },
-                    );
-                    *quality = q.min(100) as u8;
-                }
-                let mut ask = *ask_path;
-                switch_row(
-                    ui,
-                    pal,
-                    if zh {
-                        "执行时询问保存路径"
-                    } else {
-                        "Ask for path at run time"
-                    },
-                    None,
-                    &mut ask,
-                );
-                *ask_path = ask;
-                if !ask {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if zh { "保存目录" } else { "Folder" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
-                        let mut f = folder.clone();
-                        let width = (ui.available_width() - 110.0).max(160.0);
-                        let resp = text_input(ui, pal, &mut f, "", width);
-                        if resp.changed() {
-                            *folder = f;
-                        }
-                        if button(
-                            ui,
-                            pal,
-                            if zh { "浏览…" } else { "Browse…" },
-                            BtnKind::Secondary,
-                        )
-                        .clicked()
-                        {
-                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                                *folder = d.display().to_string();
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(if zh { "文件名前缀" } else { "Prefix" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
-                        let mut p = prefix.clone();
-                        let resp = text_input(ui, pal, &mut p, "", 130.0);
-                        if resp.changed() {
-                            *prefix = p;
-                        }
-                        let mut date = *include_date;
-                        if checkbox(ui, pal, &mut date, if zh { "含日期" } else { "Date" }) {
-                            *include_date = date;
-                        }
-                        let mut cnt = *include_counter;
-                        if checkbox(ui, pal, &mut cnt, if zh { "含编号" } else { "Counter" }) {
-                            *include_counter = cnt;
-                        }
-                        if cnt {
-                            number_input(ui, pal, counter, 0..=999999, "");
-                        }
-                        ui.label(
-                            RichText::new(if zh { "后缀" } else { "Suffix" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
-                        let mut s = suffix.clone();
-                        let resp = text_input(ui, pal, &mut s, "", 90.0);
-                        if resp.changed() {
-                            *suffix = s;
-                        }
-                    });
-                }
-            }
-        }
+        ActionKind::MakeScreenshot { .. } => render_screenshot_editor(ui, pal, zh, &mut kind),
 
         ActionKind::SystemCommand { command } => {
             render_system_command_editor(ui, pal, zh, command);
         }
 
         ActionKind::KeyManagerControl { control } => {
-            let mut mode = match control {
+            let mode = match control {
                 KmControlKind::PauseToggle => 0usize,
                 KmControlKind::Pause => 1,
                 KmControlKind::Unpause => 2,
@@ -2108,93 +1493,26 @@ fn render_action_kind_editor(
                 KmControlKind::NextProfile => 5,
                 KmControlKind::SelectProfile(_) => 6,
             };
-            let prev = mode;
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                0,
-                if zh {
-                    "暂停 / 恢复 Dction"
-                } else {
-                    "Pause / resume Dction"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                1,
-                if zh {
-                    "暂停 Dction"
-                } else {
-                    "Pause Dction"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                2,
-                if zh {
-                    "恢复 Dction"
-                } else {
-                    "Resume Dction"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                3,
-                if zh {
-                    "中止当前正在执行的动作"
-                } else {
-                    "Stop the current action"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                4,
-                if zh {
-                    "切换到上一个配置文件"
-                } else {
-                    "Previous profile"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                5,
-                if zh {
-                    "切换到下一个配置文件"
-                } else {
-                    "Next profile"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut mode,
-                6,
-                if zh {
-                    "切换到指定配置文件"
-                } else {
-                    "Select a specific profile"
-                },
-                None,
-            );
-            if mode != prev {
-                *control = match mode {
+            let mut next = mode;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (i, name) in [
+                    tr(zh, "暂停或恢复", "Pause or resume"),
+                    tr(zh, "暂停", "Pause"),
+                    tr(zh, "恢复", "Resume"),
+                    tr(zh, "停止正在执行的动作", "Stop the running action"),
+                    tr(zh, "切换到上一个配置", "Previous profile"),
+                    tr(zh, "切换到下一个配置", "Next profile"),
+                    tr(zh, "切换到指定配置", "Switch to a profile"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    radio_row(ui, pal, &mut next, i, name, None);
+                }
+            });
+            if next != mode {
+                *control = match next {
                     0 => KmControlKind::PauseToggle,
                     1 => KmControlKind::Pause,
                     2 => KmControlKind::Unpause,
@@ -2210,111 +1528,237 @@ fn render_action_kind_editor(
                 };
             }
             if let KmControlKind::SelectProfile(pname) = control {
-                ui.add_space(8.0);
                 let options: Vec<(String, String)> = cfg
                     .profiles
                     .iter()
                     .map(|p| (p.name.clone(), p.name.clone()))
                     .collect();
-                let mut sel = pname.clone();
-                if dropdown(ui, pal, "kmctrl_profile_combo", &mut sel, &options, 260.0) {
-                    *pname = sel;
-                }
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    dropdown(ui, pal, "kmctrl_profile", pname, &options, 264.0);
+                });
             }
         }
 
         ActionKind::ExtendedClipboard { op, slot } => {
-            let mut operation = *op;
-            radio_row(
+            segmented(
                 ui,
                 pal,
-                &mut operation,
-                ExtClipboardOp::CopyTo,
-                if zh {
-                    "复制到槽位"
-                } else {
-                    "Copy to slot"
-                },
-                None,
+                op,
+                &[
+                    (ExtClipboardOp::CopyTo, tr(zh, "复制到槽位", "Copy to slot")),
+                    (ExtClipboardOp::CutTo, tr(zh, "剪切到槽位", "Cut to slot")),
+                    (
+                        ExtClipboardOp::PasteFrom,
+                        tr(zh, "从槽位粘贴", "Paste from slot"),
+                    ),
+                ],
             );
-            radio_row(
-                ui,
-                pal,
-                &mut operation,
-                ExtClipboardOp::CutTo,
-                if zh { "剪切到槽位" } else { "Cut to slot" },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut operation,
-                ExtClipboardOp::PasteFrom,
-                if zh {
-                    "从槽位粘贴"
-                } else {
-                    "Paste from slot"
-                },
-                None,
-            );
-            *op = operation;
-            ui.add_space(10.0);
-            section_title(
-                ui,
-                pal,
-                if zh {
-                    "剪贴板槽位"
-                } else {
-                    "Clipboard slot"
-                },
-            );
+            ui.add_space(8.0);
+            field_label(ui, pal, tr(zh, "槽位", "Slot"));
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for i in 0..EXTENDED_CLIPBOARD_SLOTS {
-                    if chip_toggle(ui, pal, &format!("#{}", i + 1), *slot == i) {
+                    if chip(ui, pal, &(i + 1).to_string(), *slot == i).clicked() {
                         *slot = i;
                     }
                 }
             });
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(if zh {
-                    "当前槽位内容预览"
-                } else {
-                    "Current slot contents"
-                })
-                .size(12.5)
-                .strong()
-                .color(pal.text_muted),
-            );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
+            field_label(ui, pal, tr(zh, "槽位里的内容", "Slot contents"));
             let mut preview = cfg
                 .extended_clipboard
                 .get(*slot)
                 .cloned()
                 .unwrap_or_default();
-            if preview.is_empty() {
-                preview = if zh {
-                    "（空）".into()
-                } else {
-                    "(empty)".into()
-                };
-            }
-            text_area(ui, pal, &mut preview, "", 5, false);
+            let empty = tr(zh, "这个槽位是空的", "This slot is empty");
+            text_area(ui, pal, &mut preview, empty, 3, false);
         }
 
         ActionKind::MenuSeparator => {
-            ui.label(
-                RichText::new(if zh {
-                    "菜单分隔线"
-                } else {
-                    "Menu separator"
-                })
-                .size(13.0)
-                .color(pal.text_muted),
+            hint(
+                ui,
+                pal,
+                tr(zh, "在菜单中显示为一条分隔线。", "Shown as a line in the menu."),
             );
         }
     }
     st.node.kind = kind;
+}
+
+fn render_screenshot_editor(ui: &mut Ui, pal: &Palette, zh: bool, kind: &mut ActionKind) {
+    let ActionKind::MakeScreenshot {
+        source,
+        include_frame,
+        resize_enabled,
+        resize_w,
+        resize_h,
+        keep_aspect,
+        save_to_clipboard,
+        save_to_file,
+        format,
+        quality,
+        ask_path,
+        folder,
+        prefix,
+        include_date,
+        include_counter,
+        counter,
+        suffix,
+    } = kind
+    else {
+        return;
+    };
+    setting_row(
+        ui,
+        pal,
+        tr(zh, "截取", "Capture"),
+        (*source == ScreenshotSource::SelectedRegion).then(|| {
+            tr(
+                zh,
+                "执行时拖动鼠标框选",
+                "Drag to select when the action runs",
+            )
+        }),
+        320.0,
+        |ui| {
+            segmented(
+                ui,
+                pal,
+                source,
+                &[
+                    (
+                        ScreenshotSource::FullScreen,
+                        tr(zh, "整个屏幕", "Full screen"),
+                    ),
+                    (ScreenshotSource::ActiveWindow, tr(zh, "活动窗口", "Window")),
+                    (
+                        ScreenshotSource::SelectedRegion,
+                        tr(zh, "框选区域", "Region"),
+                    ),
+                ],
+            );
+        },
+    );
+    divider(ui, pal);
+    switch_row(
+        ui,
+        pal,
+        tr(zh, "包含窗口边框", "Include window frame"),
+        None,
+        include_frame,
+    );
+    divider(ui, pal);
+    switch_row(
+        ui,
+        pal,
+        tr(zh, "缩放图片", "Resize image"),
+        None,
+        resize_enabled,
+    );
+    if *resize_enabled {
+        ui.horizontal(|ui| {
+            label(ui, tr(zh, "宽", "Width"), 12.0, pal.text_muted);
+            number_input(ui, pal, resize_w, 16..=16000, " px");
+            ui.add_space(8.0);
+            label(ui, tr(zh, "高", "Height"), 12.0, pal.text_muted);
+            number_input(ui, pal, resize_h, 16..=16000, " px");
+            ui.add_space(8.0);
+            checkbox(
+                ui,
+                pal,
+                keep_aspect,
+                tr(zh, "保持宽高比", "Keep aspect ratio"),
+            );
+        });
+    }
+    divider(ui, pal);
+    switch_row(
+        ui,
+        pal,
+        tr(zh, "复制到剪贴板", "Copy to clipboard"),
+        None,
+        save_to_clipboard,
+    );
+    divider(ui, pal);
+    switch_row(
+        ui,
+        pal,
+        tr(zh, "保存为文件", "Save as a file"),
+        None,
+        save_to_file,
+    );
+    if !*save_to_file {
+        return;
+    }
+    divider(ui, pal);
+    setting_row(ui, pal, tr(zh, "格式", "Format"), None, 208.0, |ui| {
+        segmented(
+            ui,
+            pal,
+            format,
+            &[
+                (ImageFormatKind::Png, "PNG"),
+                (ImageFormatKind::Jpeg, "JPEG"),
+                (ImageFormatKind::Bmp, "BMP"),
+            ],
+        );
+    });
+    if *format == ImageFormatKind::Jpeg {
+        let mut q = *quality as u32;
+        setting_row(ui, pal, tr(zh, "质量", "Quality"), None, 280.0, |ui| {
+            number_input(ui, pal, &mut q, 0..=100, " %");
+            slider_u32(ui, pal, &mut q, 0..=100, 144.0);
+        });
+        *quality = q.min(100) as u8;
+    }
+    divider(ui, pal);
+    switch_row(
+        ui,
+        pal,
+        tr(zh, "每次询问保存位置", "Ask where to save"),
+        None,
+        ask_path,
+    );
+    if *ask_path {
+        return;
+    }
+    field_label(ui, pal, tr(zh, "保存到", "Folder"));
+    ui.horizontal(|ui| {
+        let browse = Btn::new(tr(zh, "选择文件夹", "Choose folder"), BtnKind::Secondary);
+        let w = (ui.available_width() - browse.measure(ui) - 8.0).max(160.0);
+        text_input(ui, pal, folder, "", w);
+        if browse.show(ui, pal).clicked() {
+            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                *folder = d.display().to_string();
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.columns(2, |cols| {
+        text_field(
+            &mut cols[0],
+            pal,
+            tr(zh, "文件名前缀", "File name prefix"),
+            prefix,
+            "",
+        );
+        text_field(
+            &mut cols[1],
+            pal,
+            tr(zh, "文件名后缀", "File name suffix"),
+            suffix,
+            "",
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        checkbox(ui, pal, include_date, tr(zh, "加入日期", "Add date"));
+        checkbox(ui, pal, include_counter, tr(zh, "加入编号", "Add number"));
+        if *include_counter {
+            number_input(ui, pal, counter, 0..=999999, "");
+        }
+    });
 }
 
 fn show_mode_row(ui: &mut Ui, pal: &Palette, show_mode: &mut WindowShowMode, id: &str, zh: bool) {
@@ -2322,21 +1766,16 @@ fn show_mode_row(ui: &mut Ui, pal: &Palette, show_mode: &mut WindowShowMode, id:
         .iter()
         .map(|m| (*m, m.label(zh).to_string()))
         .collect();
-    let mut mode = *show_mode;
     setting_row(
         ui,
         pal,
-        if zh {
-            "窗口显示方式"
-        } else {
-            "Show window"
-        },
+        tr(zh, "窗口打开方式", "Open window as"),
         None,
+        232.0,
         |ui| {
-            dropdown(ui, pal, id, &mut mode, &options, 240.0);
+            dropdown(ui, pal, id, show_mode, &options, 224.0);
         },
     );
-    *show_mode = mode;
 }
 
 fn render_text_editor(
@@ -2347,93 +1786,85 @@ fn render_text_editor(
     text: &mut String,
     allow_key_tokens: bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(if zh { "文本内容" } else { "Text" })
-                .size(12.5)
-                .strong()
-                .color(pal.text_muted),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.menu_button(
-                if zh {
-                    "+ 插入模板"
-                } else {
-                    "+ Insert template"
-                },
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(280.0)
-                        .show(ui, |ui| {
-                            for (label, tok) in preset_templates(zh) {
-                                if !allow_key_tokens && tok.starts_with("%km_vk_") {
-                                    continue;
-                                }
-                                if ui.button(format!("{label}  ({tok})")).clicked() {
-                                    text.push_str(tok);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                },
-            );
-        });
-    });
-    ui.add_space(6.0);
-    let mut t = text.clone();
-    let resp = text_area(
+    title_with_action(
         ui,
         pal,
-        &mut t,
-        if zh {
-            "输入文本，可混用 %km_ 模板"
-        } else {
-            "Enter text; %km_ templates supported"
+        tr(zh, "文本", "Text"),
+        |ui| {
+            let resp = Btn::new(tr(zh, "插入模板", "Insert template"), BtnKind::Ghost)
+                .chevron()
+                .show(ui, pal);
+            let id = ui.id().with("tpl");
+            if resp.clicked() {
+                toggle_popup(ui.ctx(), id);
+            }
+            popup(ui, pal, id, resp.rect, true, 384.0, |ui| {
+                for (name, tok) in preset_templates(zh) {
+                    if !allow_key_tokens && tok.starts_with("%km_vk_") {
+                        continue;
+                    }
+                    if menu_item(ui, pal, None, name, tok, true, false) {
+                        text.push_str(tok);
+                        close_popup(ui.ctx());
+                    }
+                }
+            });
         },
+    );
+    text_area(
+        ui,
+        pal,
+        text,
+        tr(
+            zh,
+            "输入要发送的文本，可插入日期、剪贴板等模板",
+            "Text to send. Templates insert dates, the clipboard and more",
+        ),
         6,
         true,
     );
-    if resp.changed() {
-        *text = t;
-    }
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(if zh { "展开预览" } else { "Preview" })
-                .size(12.5)
-                .strong()
-                .color(pal.text_muted),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if button(
-                ui,
-                pal,
-                if zh {
-                    "刷新剪贴板"
-                } else {
-                    "Refresh clipboard"
-                },
-                BtnKind::Ghost,
-            )
-            .clicked()
-            {
-                st.clipboard_preview = get_clipboard_text().unwrap_or_default();
-            }
-        });
+    ui.add_space(4.0);
+    title_with_action(ui, pal, tr(zh, "预览", "Preview"), |ui| {
+        if button(
+            ui,
+            pal,
+            tr(zh, "重新读取剪贴板", "Reload clipboard"),
+            BtnKind::Ghost,
+        )
+        .clicked()
+        {
+            st.clipboard_preview = get_clipboard_text().unwrap_or_default();
+        }
     });
-    ui.add_space(6.0);
     // 预览用打开时读到的剪贴板快照，不每帧读系统剪贴板。
-    let mut preview = expand_templates(text, &st.clipboard_preview, "<selected text>");
-    text_area(ui, pal, &mut preview, "", 4, false);
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(if zh {
-            "预览中的剪贴板内容为打开编辑器时的快照，点“刷新剪贴板”更新；选中文本以占位符显示。"
-        } else {
-            "Clipboard in preview is a snapshot from when the editor opened; refresh to update."
-        })
-        .size(11.5)
-        .color(pal.text_hint),
+    let mut preview = expand_templates(
+        text,
+        &st.clipboard_preview,
+        tr(zh, "〈选中的文本〉", "<selected text>"),
+    );
+    text_area(
+        ui,
+        pal,
+        &mut preview,
+        tr(
+            zh,
+            "输入文本后在这里查看展开结果",
+            "The expanded text appears here",
+        ),
+        3,
+        false,
+    );
+}
+
+/// 字段标签 + 右侧轻量操作。
+fn title_with_action(ui: &mut Ui, pal: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CTRL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            field_label(ui, pal, title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+        },
     );
 }
 
@@ -2448,6 +1879,7 @@ fn sync_recording_options(st: &ActionEditorState, engine: &KeyManagerEngine) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_sequence_editor(
     ui: &mut Ui,
     st: &mut ActionEditorState,
@@ -2466,24 +1898,13 @@ fn render_sequence_editor(
     let stop_key = vk_name(cfg.options.record_stop_vk);
     let start_key = vk_name(cfg.options.record_start_vk);
 
-    ui.horizontal_wrapped(|ui| {
-        let label = if is_recording {
-            if zh {
-                format!("停止录制（{stop_key}）")
-            } else {
-                format!("Stop recording ({stop_key})")
-            }
-        } else if zh {
-            format!("开始录制（{start_key}）")
+    ui.horizontal(|ui| {
+        let (text, kind) = if is_recording {
+            (tr(zh, "停止录制", "Stop recording"), BtnKind::Danger)
         } else {
-            format!("Start recording ({start_key})")
+            (tr(zh, "录制按键", "Record keys"), BtnKind::Secondary)
         };
-        let kind = if is_recording {
-            BtnKind::Danger
-        } else {
-            BtnKind::Primary
-        };
-        if button(ui, pal, &label, kind).clicked() {
+        if button(ui, pal, text, kind).clicked() {
             if let Ok(mut est) = engine.state.lock() {
                 if is_recording {
                     est.record_settings.active = false;
@@ -2500,448 +1921,347 @@ fn render_sequence_editor(
                 }
             }
         }
-        if is_recording {
-            let label = if zh {
-                format!("录制中 · {} 步", steps.len())
-            } else {
-                format!("Recording · {} steps", steps.len())
-            };
-            badge(ui, pal, &label, DANGER, pal.danger_soft);
-        }
-    });
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        let mut v = st.rec_pass_through;
-        if checkbox(
+        keycaps(
             ui,
             pal,
-            &mut v,
-            if zh {
-                "录制时透传按键"
-            } else {
-                "Pass through"
-            },
-        ) {
-            st.rec_pass_through = v;
-            sync_recording_options(st, engine);
-        }
-        let mut v = st.rec_delays;
-        if checkbox(
-            ui,
-            pal,
-            &mut v,
-            if zh { "记录延时" } else { "Record delays" },
-        ) {
-            st.rec_delays = v;
-            sync_recording_options(st, engine);
-        }
-        let mut v = st.rec_mouse;
-        if checkbox(
-            ui,
-            pal,
-            &mut v,
-            if zh { "记录鼠标" } else { "Record mouse" },
-        ) {
-            st.rec_mouse = v;
-            sync_recording_options(st, engine);
-        }
-        let mut rc = *return_cursor;
-        if checkbox(
-            ui,
-            pal,
-            &mut rc,
-            if zh {
-                "执行后归位光标"
-            } else {
-                "Return cursor after action"
-            },
-        ) {
-            *return_cursor = rc;
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(if zh {
-                "记录光标位置"
-            } else {
-                "Record cursor"
-            })
-            .size(12.5)
-            .color(pal.text_muted),
+            if is_recording { &stop_key } else { &start_key },
+            true,
         );
-        let options: Vec<(Option<CursorMoveMode>, String)> = vec![
-            (None, if zh { "不记录".into() } else { "Off".into() }),
-            (
-                Some(CursorMoveMode::Screen),
-                if zh {
-                    "相对屏幕".into()
-                } else {
-                    "Screen".into()
-                },
-            ),
-            (
-                Some(CursorMoveMode::ActiveWindow),
-                if zh {
-                    "相对活动窗口".into()
-                } else {
-                    "Active window".into()
-                },
-            ),
-            (
-                Some(CursorMoveMode::RelativeShift),
-                if zh {
-                    "相对位移".into()
-                } else {
-                    "Relative shift".into()
-                },
-            ),
-        ];
-        let mut mode = st.rec_cursor_mode;
-        if dropdown(ui, pal, "rec_cursor_mode", &mut mode, &options, 150.0) {
-            st.rec_cursor_mode = mode;
+        ui.add_space(8.0);
+        if is_recording {
+            let msg = if zh {
+                format!("正在录制，已有 {} 步", steps.len())
+            } else {
+                format!("Recording, {} steps so far", steps.len())
+            };
+            label(ui, &msg, 12.0, pal.danger);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        let mut sync = false;
+        sync |= checkbox(
+            ui,
+            pal,
+            &mut st.rec_delays,
+            tr(zh, "记录间隔", "Record delays"),
+        );
+        sync |= checkbox(
+            ui,
+            pal,
+            &mut st.rec_mouse,
+            tr(zh, "记录鼠标键", "Record mouse buttons"),
+        );
+        sync |= checkbox(
+            ui,
+            pal,
+            &mut st.rec_pass_through,
+            tr(zh, "录制时按键照常生效", "Let keys through while recording"),
+        );
+        if sync {
             sync_recording_options(st, engine);
         }
     });
-
-    ui.add_space(12.0);
-    section_title(
+    let modes = [
+        (CursorMoveMode::Screen, tr(zh, "相对屏幕", "Screen")),
+        (
+            CursorMoveMode::ActiveWindow,
+            tr(zh, "相对活动窗口", "Active window"),
+        ),
+        (
+            CursorMoveMode::RelativeShift,
+            tr(zh, "相对位移", "Relative shift"),
+        ),
+    ];
+    setting_row(
         ui,
         pal,
-        if zh {
-            "手动添加步骤"
-        } else {
-            "Add steps manually"
-        },
-    );
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(if zh { "按键" } else { "Key" })
-                .size(12.5)
-                .color(pal.text_muted),
-        );
-        let mut k = Some(st.seq_add_key);
-        key_pick_dropdown(ui, pal, "seq_key_combo", &mut k, zh);
-        if let Some(k) = k {
-            st.seq_add_key = k;
-        }
-        badge(
-            ui,
-            pal,
-            &st.seq_add_key.display_name(),
-            pal.text_muted,
-            pal.key_bg,
-        );
-        let mut v = st.seq_add_pressed;
-        if checkbox(ui, pal, &mut v, if zh { "按下" } else { "Down" }) {
-            st.seq_add_pressed = v;
-        }
-        let mut v = st.seq_add_released;
-        if checkbox(ui, pal, &mut v, if zh { "松开" } else { "Up" }) {
-            st.seq_add_released = v;
-        }
-        let mut v = st.seq_add_extended;
-        if checkbox(ui, pal, &mut v, if zh { "扩展键" } else { "Extended" }) {
-            st.seq_add_extended = v;
-        }
-        let can_add = st.seq_add_pressed || st.seq_add_released;
-        if button_enabled(
-            ui,
-            pal,
-            if zh { "添加按键" } else { "Add key" },
-            BtnKind::Secondary,
-            can_add,
-        )
-        .clicked()
-        {
-            if st.seq_add_pressed {
-                steps.push(SequenceStep::KeyEvent {
-                    key: st.seq_add_key,
-                    pressed: true,
-                    extended: st.seq_add_extended,
-                });
-            }
-            if st.seq_add_released {
-                steps.push(SequenceStep::KeyEvent {
-                    key: st.seq_add_key,
-                    pressed: false,
-                    extended: st.seq_add_extended,
-                });
-            }
-        }
-    });
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(if zh { "光标" } else { "Cursor" })
-                .size(12.5)
-                .color(pal.text_muted),
-        );
-        let mode_options: Vec<(CursorMoveMode, String)> = vec![
-            (
-                CursorMoveMode::Screen,
-                if zh {
-                    "相对屏幕".into()
-                } else {
-                    "Screen".into()
-                },
-            ),
-            (
-                CursorMoveMode::ActiveWindow,
-                if zh {
-                    "相对活动窗口".into()
-                } else {
-                    "Active window".into()
-                },
-            ),
-            (
-                CursorMoveMode::RelativeShift,
-                if zh {
-                    "相对位移".into()
-                } else {
-                    "Relative shift".into()
-                },
-            ),
-        ];
-        let mut mode = st.seq_cursor_mode;
-        if dropdown(ui, pal, "seq_cur_mode", &mut mode, &mode_options, 130.0) {
-            st.seq_cursor_mode = mode;
-        }
-        if st.seq_cursor_mode != CursorMoveMode::RelativeShift {
-            let anchor_options: Vec<(CornerAnchor, String)> = vec![
-                (
-                    CornerAnchor::UpperLeft,
-                    if zh {
-                        "左上".into()
-                    } else {
-                        "Top-left".into()
-                    },
-                ),
-                (
-                    CornerAnchor::UpperRight,
-                    if zh {
-                        "右上".into()
-                    } else {
-                        "Top-right".into()
-                    },
-                ),
-                (
-                    CornerAnchor::LowerLeft,
-                    if zh {
-                        "左下".into()
-                    } else {
-                        "Bottom-left".into()
-                    },
-                ),
-                (
-                    CornerAnchor::LowerRight,
-                    if zh {
-                        "右下".into()
-                    } else {
-                        "Bottom-right".into()
-                    },
-                ),
-            ];
-            let mut anchor = st.seq_cursor_anchor;
+        tr(zh, "录制光标位置", "Record cursor position"),
+        None,
+        184.0,
+        |ui| {
+            let mut options = vec![(None, tr(zh, "不录制", "Off").to_owned())];
+            options.extend(modes.iter().map(|(m, s)| (Some(*m), s.to_string())));
             if dropdown(
                 ui,
                 pal,
-                "seq_cur_anchor",
-                &mut anchor,
-                &anchor_options,
-                100.0,
+                "rec_cursor_mode",
+                &mut st.rec_cursor_mode,
+                &options,
+                176.0,
             ) {
-                st.seq_cursor_anchor = anchor;
+                sync_recording_options(st, engine);
             }
+        },
+    );
+    divider(ui, pal);
+    switch_row(
+        ui,
+        pal,
+        tr(
+            zh,
+            "执行后把光标移回原处",
+            "Return the cursor afterwards",
+        ),
+        None,
+        return_cursor,
+    );
+
+    // 步骤列表与就地操作
+    let count = if zh {
+        format!("步骤 {}", steps.len())
+    } else {
+        format!("Steps {}", steps.len())
+    };
+    title_with_action(ui, pal, &count, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let sel = st.seq_selected_step.filter(|i| *i < steps.len());
+        let t = tr(zh, "清空全部步骤", "Clear all steps");
+        if icon_button(ui, pal, Icon::Eraser, !steps.is_empty(), false, t).clicked() {
+            steps.clear();
+            st.seq_selected_step = None;
+            return;
         }
-        ui.label("X");
-        number_input(ui, pal, &mut st.seq_cursor_x, -16000..=16000, "");
-        ui.label("Y");
-        number_input(ui, pal, &mut st.seq_cursor_y, -16000..=16000, "");
-        if button(
-            ui,
-            pal,
-            if zh { "添加光标" } else { "Add cursor" },
-            BtnKind::Secondary,
-        )
-        .clicked()
-        {
-            steps.push(SequenceStep::CursorMove {
-                mode: st.seq_cursor_mode,
-                anchor: st.seq_cursor_anchor,
-                x: st.seq_cursor_x,
-                y: st.seq_cursor_y,
-            });
-        }
-    });
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(if zh { "延时" } else { "Delay" })
-                .size(12.5)
-                .color(pal.text_muted),
-        );
-        number_input(ui, pal, &mut st.seq_add_delay_ms, 0..=600_000, " ms");
-        if button(
-            ui,
-            pal,
-            if zh { "添加延时" } else { "Add delay" },
-            BtnKind::Secondary,
-        )
-        .clicked()
-        {
-            steps.push(SequenceStep::Delay {
-                ms: st.seq_add_delay_ms,
-            });
-        }
-        ui.add_space(12.0);
-        let sel = st.seq_selected_step;
-        if button_enabled(
-            ui,
-            pal,
-            if zh { "上移" } else { "Up" },
-            BtnKind::Ghost,
-            sel.map_or(false, |i| i > 0),
-        )
-        .clicked()
-        {
+        let t = tr(zh, "删除步骤", "Delete step");
+        if icon_button(ui, pal, Icon::Trash, sel.is_some(), false, t).clicked() {
             if let Some(i) = sel {
-                steps.swap(i, i - 1);
-                st.seq_selected_step = Some(i - 1);
+                steps.remove(i);
+                st.seq_selected_step = (!steps.is_empty()).then(|| i.min(steps.len() - 1));
+                return;
             }
         }
-        if button_enabled(
-            ui,
-            pal,
-            if zh { "下移" } else { "Down" },
-            BtnKind::Ghost,
-            sel.map_or(false, |i| i + 1 < steps.len()),
-        )
-        .clicked()
-        {
+        let can = sel.is_some_and(|i| i + 1 < steps.len());
+        let t = tr(zh, "下移", "Move down");
+        if icon_button(ui, pal, Icon::ArrowDown, can, false, t).clicked() {
             if let Some(i) = sel {
                 steps.swap(i, i + 1);
                 st.seq_selected_step = Some(i + 1);
             }
         }
-        if button_enabled(
-            ui,
-            pal,
-            if zh { "删除步骤" } else { "Remove" },
-            BtnKind::Ghost,
-            sel.is_some(),
-        )
-        .clicked()
-        {
-            if let Some(i) = st.seq_selected_step.take() {
-                if i < steps.len() {
-                    steps.remove(i);
+        let can = sel.is_some_and(|i| i > 0);
+        let t = tr(zh, "上移", "Move up");
+        if icon_button(ui, pal, Icon::ArrowUp, can, false, t).clicked() {
+            if let Some(i) = sel {
+                steps.swap(i, i - 1);
+                st.seq_selected_step = Some(i - 1);
+            }
+        }
+    });
+    card_with_margin(ui, pal, egui::Margin::same(4.0), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("seq_steps")
+            .max_height(196.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if steps.is_empty() {
+                    let (r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        tr(
+                            zh,
+                            "还没有步骤，录制按键或在下面手动添加",
+                            "No steps yet. Record keys or add them below",
+                        ),
+                        font(12.0),
+                        pal.text_hint,
+                    );
+                }
+                for (idx, step) in steps.iter().enumerate() {
+                    if step_row(ui, pal, zh, idx, step, st.seq_selected_step == Some(idx)) {
+                        st.seq_selected_step = Some(idx);
+                    }
+                }
+            });
+    });
+
+    ui.add_space(4.0);
+    field_label(ui, pal, tr(zh, "手动添加", "Add manually"));
+    segmented(
+        ui,
+        pal,
+        &mut st.seq_add_kind,
+        &[
+            (0, tr(zh, "按键", "Key")),
+            (1, tr(zh, "移动光标", "Move cursor")),
+            (2, tr(zh, "等待", "Wait")),
+        ],
+    );
+    ui.horizontal_wrapped(|ui| {
+        let add = tr(zh, "添加步骤", "Add step");
+        match st.seq_add_kind {
+            0 => {
+                let mut k = Some(st.seq_add_key);
+                let name = st.seq_add_key.display_name();
+                key_pick_dropdown(ui, pal, "seq_key", &mut k, &name, 144.0);
+                if let Some(k) = k {
+                    st.seq_add_key = k;
+                }
+                ui.add_space(4.0);
+                checkbox(ui, pal, &mut st.seq_add_pressed, tr(zh, "按下", "Down"));
+                ui.add_space(4.0);
+                checkbox(ui, pal, &mut st.seq_add_released, tr(zh, "松开", "Up"));
+                ui.add_space(4.0);
+                checkbox(
+                    ui,
+                    pal,
+                    &mut st.seq_add_extended,
+                    tr(zh, "扩展键", "Extended"),
+                );
+                ui.add_space(4.0);
+                let can = st.seq_add_pressed || st.seq_add_released;
+                if button_enabled(ui, pal, add, BtnKind::Secondary, can).clicked() {
+                    for (on, pressed) in [(st.seq_add_pressed, true), (st.seq_add_released, false)]
+                    {
+                        if on {
+                            steps.push(SequenceStep::KeyEvent {
+                                key: st.seq_add_key,
+                                pressed,
+                                extended: st.seq_add_extended,
+                            });
+                        }
+                    }
+                }
+            }
+            1 => {
+                let options: Vec<(CursorMoveMode, String)> =
+                    modes.iter().map(|(m, s)| (*m, s.to_string())).collect();
+                dropdown(
+                    ui,
+                    pal,
+                    "seq_cur_mode",
+                    &mut st.seq_cursor_mode,
+                    &options,
+                    136.0,
+                );
+                if st.seq_cursor_mode != CursorMoveMode::RelativeShift {
+                    let anchors: Vec<(CornerAnchor, String)> = [
+                        CornerAnchor::UpperLeft,
+                        CornerAnchor::UpperRight,
+                        CornerAnchor::LowerLeft,
+                        CornerAnchor::LowerRight,
+                    ]
+                    .iter()
+                    .map(|a| (*a, anchor_name(*a, zh).to_owned()))
+                    .collect();
+                    dropdown(
+                        ui,
+                        pal,
+                        "seq_cur_anchor",
+                        &mut st.seq_cursor_anchor,
+                        &anchors,
+                        96.0,
+                    );
+                }
+                label(ui, "X", 12.0, pal.text_muted);
+                number_input(ui, pal, &mut st.seq_cursor_x, -16000..=16000, "");
+                label(ui, "Y", 12.0, pal.text_muted);
+                number_input(ui, pal, &mut st.seq_cursor_y, -16000..=16000, "");
+                if button(ui, pal, add, BtnKind::Secondary).clicked() {
+                    steps.push(SequenceStep::CursorMove {
+                        mode: st.seq_cursor_mode,
+                        anchor: st.seq_cursor_anchor,
+                        x: st.seq_cursor_x,
+                        y: st.seq_cursor_y,
+                    });
+                }
+            }
+            _ => {
+                number_input(ui, pal, &mut st.seq_add_delay_ms, 0..=600_000, " ms");
+                if button(ui, pal, add, BtnKind::Secondary).clicked() {
+                    steps.push(SequenceStep::Delay {
+                        ms: st.seq_add_delay_ms,
+                    });
                 }
             }
         }
-        if button_enabled(
-            ui,
-            pal,
-            if zh { "清空" } else { "Clear" },
-            BtnKind::Ghost,
-            !steps.is_empty(),
-        )
-        .clicked()
-        {
-            steps.clear();
-            st.seq_selected_step = None;
-        }
     });
+}
 
-    ui.add_space(10.0);
-    egui::Frame::none()
-        .fill(pal.input)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .rounding(10.0)
-        .inner_margin(egui::Margin::same(6.0))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("seq_steps")
-                .max_height(170.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    if steps.is_empty() {
-                        ui.label(
-                            RichText::new(if zh {
-                                "暂无步骤。点击“开始录制”或用上方按钮手动添加。"
-                            } else {
-                                "No steps yet. Start recording or add steps above."
-                            })
-                            .size(12.5)
-                            .color(pal.text_hint),
-                        );
-                    }
-                    for (idx, step) in steps.iter().enumerate() {
-                        let desc = match step {
-                            SequenceStep::KeyEvent {
-                                key,
-                                pressed,
-                                extended,
-                            } => format!(
-                                "{:02}  {}  {}{}",
-                                idx + 1,
-                                if *pressed {
-                                    if zh {
-                                        "按下"
-                                    } else {
-                                        "Down"
-                                    }
-                                } else if zh {
-                                    "松开"
-                                } else {
-                                    "Up"
-                                },
-                                key.display_name(),
-                                if *extended { " (ext)" } else { "" }
-                            ),
-                            SequenceStep::Delay { ms } => {
-                                format!(
-                                    "{:02}  {}  {} ms",
-                                    idx + 1,
-                                    if zh { "延时" } else { "Delay" },
-                                    ms
-                                )
-                            }
-                            SequenceStep::CursorMove { mode, anchor, x, y } => {
-                                format!(
-                                    "{:02}  {}  {:?} {:?} ({}, {})",
-                                    idx + 1,
-                                    if zh { "光标" } else { "Cursor" },
-                                    mode,
-                                    anchor,
-                                    x,
-                                    y
-                                )
-                            }
-                        };
-                        let selected = st.seq_selected_step == Some(idx);
-                        let width = ui.available_width();
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            if selected {
-                                ui.painter().rect_filled(rect, 7.0, pal.active_bg);
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(rect, 7.0, pal.hover);
-                            }
-                            ui.painter().text(
-                                Pos2::new(rect.left() + 10.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &desc,
-                                FontId::proportional(12.5),
-                                pal.text,
-                            );
-                        }
-                        if resp.clicked() {
-                            st.seq_selected_step = Some(idx);
-                        }
-                    }
-                });
-        });
+fn anchor_name(a: CornerAnchor, zh: bool) -> &'static str {
+    match a {
+        CornerAnchor::UpperLeft => tr(zh, "左上角", "Top left"),
+        CornerAnchor::UpperRight => tr(zh, "右上角", "Top right"),
+        CornerAnchor::LowerLeft => tr(zh, "左下角", "Bottom left"),
+        CornerAnchor::LowerRight => tr(zh, "右下角", "Bottom right"),
+    }
+}
+
+/// 步骤行：序号 + 图标 + 动作 + 键帽或数值。
+fn step_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    zh: bool,
+    idx: usize,
+    step: &SequenceStep,
+    selected: bool,
+) -> bool {
+    let resp = list_row(ui, pal, None, "", None, selected);
+    let rect = resp.rect;
+    if ui.is_rect_visible(rect) {
+        let cy = rect.center().y;
+        let p = ui.painter();
+        p.text(
+            pos2(rect.left() + 12.0, cy),
+            Align2::LEFT_CENTER,
+            format!("{:02}", idx + 1),
+            font(11.0),
+            pal.text_hint,
+        );
+        let (icon, text) = match step {
+            SequenceStep::KeyEvent { pressed: true, .. } => {
+                (Icon::ArrowDown, tr(zh, "按下", "Down").to_owned())
+            }
+            SequenceStep::KeyEvent { .. } => (Icon::ArrowUp, tr(zh, "松开", "Up").to_owned()),
+            SequenceStep::Delay { ms } => (Icon::Clock, format!("{} {ms} ms", tr(zh, "等待", "Wait"))),
+            SequenceStep::CursorMove { mode, anchor, x, y } => {
+                let place = match mode {
+                    CursorMoveMode::RelativeShift => tr(zh, "相对位移", "Shift by").to_owned(),
+                    CursorMoveMode::Screen => format!(
+                        "{} {}",
+                        tr(zh, "屏幕", "Screen"),
+                        anchor_name(*anchor, zh)
+                    ),
+                    CursorMoveMode::ActiveWindow => format!(
+                        "{} {}",
+                        tr(zh, "活动窗口", "Window"),
+                        anchor_name(*anchor, zh)
+                    ),
+                };
+                (Icon::Cursor, format!("{place}  {x}, {y}"))
+            }
+        };
+        paint_icon(
+            p,
+            Rect::from_center_size(pos2(rect.left() + 48.0, cy), Vec2::splat(14.0)),
+            icon,
+            pal.text_muted,
+        );
+        let r = p.text(
+            pos2(rect.left() + 64.0, cy),
+            Align2::LEFT_CENTER,
+            text,
+            font(13.0),
+            pal.text,
+        );
+        if let SequenceStep::KeyEvent { key, extended, .. } = step {
+            let name = key.display_name();
+            let x = r.right() + 12.0;
+            paint_keycaps(p, pal, x, cy, &name, true);
+            if *extended {
+                p.text(
+                    pos2(x + keycaps_width(p, &name) + 8.0, cy),
+                    Align2::LEFT_CENTER,
+                    tr(zh, "扩展", "extended"),
+                    font(11.0),
+                    pal.text_hint,
+                );
+            }
+        }
+    }
+    resp.clicked()
 }
 
 fn render_system_command_editor(
@@ -2950,7 +2270,7 @@ fn render_system_command_editor(
     zh: bool,
     command: &mut SysCommandKind,
 ) {
-    let mut cat = match command {
+    let cur = match command {
         SysCommandKind::ActiveWindow { .. } => 0usize,
         SysCommandKind::MinimizeAllWindows => 1,
         SysCommandKind::MinimizeOrRestoreAllWindows => 2,
@@ -2960,57 +2280,27 @@ fn render_system_command_editor(
         SysCommandKind::Sound { .. } => 6,
     };
     let options: Vec<(usize, String)> = [
-        if zh { "活动窗口" } else { "Active window" },
-        if zh {
-            "最小化所有窗口"
-        } else {
-            "Minimize all windows"
-        },
-        if zh {
-            "最小化 / 还原所有窗口"
-        } else {
-            "Minimize / restore all windows"
-        },
-        if zh {
-            "启动屏幕保护程序"
-        } else {
-            "Start screensaver"
-        },
-        if zh {
-            "计算机电源管理"
-        } else {
-            "Computer power"
-        },
-        if zh {
-            "显示器电源"
-        } else {
-            "Monitor power"
-        },
-        if zh { "音量与声音" } else { "Sound" },
+        tr(zh, "活动窗口", "Active window"),
+        tr(zh, "最小化所有窗口", "Minimize all windows"),
+        tr(
+            zh,
+            "最小化或还原所有窗口",
+            "Minimize or restore all windows",
+        ),
+        tr(zh, "启动屏幕保护程序", "Start screensaver"),
+        tr(zh, "电脑电源", "Computer power"),
+        tr(zh, "显示器电源", "Display power"),
+        tr(zh, "音量", "Volume"),
     ]
     .iter()
     .enumerate()
     .map(|(i, s)| (i, s.to_string()))
     .collect();
-    setting_row(
-        ui,
-        pal,
-        if zh { "命令类别" } else { "Command" },
-        None,
-        |ui| {
-            dropdown(ui, pal, "syscmd_cat", &mut cat, &options, 260.0);
-        },
-    );
-    let cur_cat = match command {
-        SysCommandKind::ActiveWindow { .. } => 0,
-        SysCommandKind::MinimizeAllWindows => 1,
-        SysCommandKind::MinimizeOrRestoreAllWindows => 2,
-        SysCommandKind::StartScreensaver => 3,
-        SysCommandKind::Power { .. } => 4,
-        SysCommandKind::Monitor { .. } => 5,
-        SysCommandKind::Sound { .. } => 6,
-    };
-    if cat != cur_cat {
+    let mut cat = cur;
+    setting_row(ui, pal, tr(zh, "命令", "Command"), None, 256.0, |ui| {
+        dropdown(ui, pal, "syscmd_cat", &mut cat, &options, 248.0);
+    });
+    if cat != cur {
         *command = match cat {
             0 => SysCommandKind::default(),
             1 => SysCommandKind::MinimizeAllWindows,
@@ -3029,7 +2319,6 @@ fn render_system_command_editor(
             },
         };
     }
-    ui.add_space(10.0);
 
     match command {
         SysCommandKind::ActiveWindow {
@@ -3042,261 +2331,156 @@ fn render_system_command_editor(
             height,
             redraw,
         } => {
-            let op_label = |o: ActiveWindowOp| -> String {
-                match (o, zh) {
-                    (ActiveWindowOp::Close, true) => "关闭".into(),
-                    (ActiveWindowOp::Minimize, true) => "最小化".into(),
-                    (ActiveWindowOp::Maximize, true) => "最大化".into(),
-                    (ActiveWindowOp::MinimizeRestore, true) => "最小化 / 还原".into(),
-                    (ActiveWindowOp::MinimizeMaximize, true) => "最小化 / 最大化".into(),
-                    (ActiveWindowOp::Hide, true) => "隐藏".into(),
-                    (ActiveWindowOp::HideShow, true) => "隐藏 / 显示".into(),
-                    (ActiveWindowOp::Redraw, true) => "重绘".into(),
-                    (ActiveWindowOp::Move, true) => "移动".into(),
-                    (ActiveWindowOp::Resize, true) => "调整大小".into(),
-                    (ActiveWindowOp::MoveAndResize, true) => "移动并调整大小".into(),
-                    (o, false) => format!("{:?}", o),
-                }
-            };
+            divider(ui, pal);
             let options: Vec<(ActiveWindowOp, String)> = [
-                ActiveWindowOp::Close,
-                ActiveWindowOp::Minimize,
-                ActiveWindowOp::Maximize,
-                ActiveWindowOp::MinimizeRestore,
-                ActiveWindowOp::MinimizeMaximize,
-                ActiveWindowOp::Hide,
-                ActiveWindowOp::HideShow,
-                ActiveWindowOp::Redraw,
-                ActiveWindowOp::Move,
-                ActiveWindowOp::Resize,
-                ActiveWindowOp::MoveAndResize,
+                (ActiveWindowOp::Close, tr(zh, "关闭", "Close")),
+                (ActiveWindowOp::Minimize, tr(zh, "最小化", "Minimize")),
+                (ActiveWindowOp::Maximize, tr(zh, "最大化", "Maximize")),
+                (
+                    ActiveWindowOp::MinimizeRestore,
+                    tr(zh, "最小化或还原", "Minimize or restore"),
+                ),
+                (
+                    ActiveWindowOp::MinimizeMaximize,
+                    tr(zh, "最小化或最大化", "Minimize or maximize"),
+                ),
+                (ActiveWindowOp::Hide, tr(zh, "隐藏", "Hide")),
+                (ActiveWindowOp::HideShow, tr(zh, "隐藏或显示", "Hide or show")),
+                (ActiveWindowOp::Redraw, tr(zh, "重绘", "Redraw")),
+                (ActiveWindowOp::Move, tr(zh, "移动", "Move")),
+                (ActiveWindowOp::Resize, tr(zh, "调整大小", "Resize")),
+                (
+                    ActiveWindowOp::MoveAndResize,
+                    tr(zh, "移动并调整大小", "Move and resize"),
+                ),
             ]
             .iter()
-            .map(|o| (*o, op_label(*o)))
+            .map(|(o, s)| (*o, s.to_string()))
             .collect();
-            let mut operation = *op;
-            setting_row(
-                ui,
-                pal,
-                if zh { "窗口操作" } else { "Window action" },
-                None,
-                |ui| {
-                    dropdown(ui, pal, "syscmd_win_op", &mut operation, &options, 240.0);
-                },
-            );
-            *op = operation;
+            setting_row(ui, pal, tr(zh, "操作", "Action"), None, 256.0, |ui| {
+                dropdown(ui, pal, "syscmd_win_op", op, &options, 248.0);
+            });
             if matches!(
                 op,
                 ActiveWindowOp::Move | ActiveWindowOp::Resize | ActiveWindowOp::MoveAndResize
             ) {
-                ui.add_space(8.0);
-                let mut mv = *move_enabled;
+                divider(ui, pal);
                 switch_row(
                     ui,
                     pal,
-                    if zh {
-                        "移动到精确坐标"
-                    } else {
-                        "Move to exact coordinates"
-                    },
+                    tr(zh, "移动到指定坐标", "Move to exact coordinates"),
                     None,
-                    &mut mv,
+                    move_enabled,
                 );
-                *move_enabled = mv;
-                if mv {
+                if *move_enabled {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if zh { "左" } else { "Left" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
+                        label(ui, tr(zh, "左", "Left"), 12.0, pal.text_muted);
                         number_input(ui, pal, left, -32000..=32000, " px");
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(if zh { "上" } else { "Top" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
+                        ui.add_space(8.0);
+                        label(ui, tr(zh, "上", "Top"), 12.0, pal.text_muted);
                         number_input(ui, pal, top, -32000..=32000, " px");
                     });
                 }
                 divider(ui, pal);
-                ui.add_space(6.0);
-                let mut rs = *resize_enabled;
                 switch_row(
                     ui,
                     pal,
-                    if zh {
-                        "设置精确窗口尺寸"
-                    } else {
-                        "Set exact size"
-                    },
+                    tr(zh, "调整到指定尺寸", "Resize to exact size"),
                     None,
-                    &mut rs,
+                    resize_enabled,
                 );
-                *resize_enabled = rs;
-                if rs {
+                if *resize_enabled {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if zh { "宽" } else { "Width" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
+                        label(ui, tr(zh, "宽", "Width"), 12.0, pal.text_muted);
                         number_input(ui, pal, width, 0..=32000, " px");
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(if zh { "高" } else { "Height" })
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
+                        ui.add_space(8.0);
+                        label(ui, tr(zh, "高", "Height"), 12.0, pal.text_muted);
                         number_input(ui, pal, height, 0..=32000, " px");
                     });
                 }
                 divider(ui, pal);
-                ui.add_space(6.0);
-                let mut rd = *redraw;
                 switch_row(
                     ui,
                     pal,
-                    if zh {
-                        "重绘窗口（推荐）"
-                    } else {
-                        "Redraw window (recommended)"
-                    },
-                    None,
-                    &mut rd,
+                    tr(zh, "完成后重绘窗口", "Redraw the window afterwards"),
+                    Some(tr(
+                        zh,
+                        "建议开启，避免残留旧画面",
+                        "Recommended, avoids stale content",
+                    )),
+                    redraw,
                 );
-                *redraw = rd;
             }
         }
         SysCommandKind::Power { op, force } => {
+            divider(ui, pal);
             let options: Vec<(PowerOp, String)> = [
-                (PowerOp::Sleep, if zh { "睡眠" } else { "Sleep" }),
-                (
-                    PowerOp::LightSleep,
-                    if zh { "轻度睡眠" } else { "Light sleep" },
-                ),
-                (PowerOp::Hibernate, if zh { "休眠" } else { "Hibernate" }),
-                (PowerOp::LogOut, if zh { "注销" } else { "Log out" }),
-                (PowerOp::Restart, if zh { "重启" } else { "Restart" }),
-                (PowerOp::ShutDown, if zh { "关机" } else { "Shut down" }),
+                (PowerOp::Sleep, tr(zh, "睡眠", "Sleep")),
+                (PowerOp::LightSleep, tr(zh, "轻度睡眠", "Light sleep")),
+                (PowerOp::Hibernate, tr(zh, "休眠", "Hibernate")),
+                (PowerOp::LogOut, tr(zh, "注销", "Log out")),
+                (PowerOp::Restart, tr(zh, "重启", "Restart")),
+                (PowerOp::ShutDown, tr(zh, "关机", "Shut down")),
             ]
             .iter()
             .map(|(o, s)| (*o, s.to_string()))
             .collect();
-            let mut operation = *op;
-            setting_row(
-                ui,
-                pal,
-                if zh { "电源操作" } else { "Power action" },
-                None,
-                |ui| {
-                    dropdown(ui, pal, "syscmd_pwr_op", &mut operation, &options, 200.0);
-                },
-            );
-            *op = operation;
-            ui.add_space(8.0);
-            let mut f = *force;
+            setting_row(ui, pal, tr(zh, "操作", "Action"), None, 256.0, |ui| {
+                dropdown(ui, pal, "syscmd_pwr_op", op, &options, 248.0);
+            });
+            divider(ui, pal);
             switch_row(
                 ui,
                 pal,
-                if zh { "强制执行" } else { "Force" },
-                Some(if zh {
-                    "不等待程序关闭"
-                } else {
-                    "Do not wait for programs to close"
-                }),
-                &mut f,
+                tr(zh, "强制执行", "Force"),
+                Some(tr(
+                    zh,
+                    "不等待程序关闭，未保存的内容会丢失",
+                    "Does not wait for programs to close; unsaved work is lost",
+                )),
+                force,
             );
-            *force = f;
         }
         SysCommandKind::Monitor { op } => {
-            let mut operation = *op;
-            radio_row(
-                ui,
-                pal,
-                &mut operation,
-                MonitorOp::TurnOff,
-                if zh {
-                    "关闭显示器"
-                } else {
-                    "Turn off monitor"
-                },
-                None,
-            );
-            radio_row(
-                ui,
-                pal,
-                &mut operation,
-                MonitorOp::TurnOn,
-                if zh {
-                    "打开显示器"
-                } else {
-                    "Turn on monitor"
-                },
-                None,
-            );
-            *op = operation;
+            divider(ui, pal);
+            setting_row(ui, pal, tr(zh, "操作", "Action"), None, 256.0, |ui| {
+                segmented(
+                    ui,
+                    pal,
+                    op,
+                    &[
+                        (MonitorOp::TurnOff, tr(zh, "关闭显示器", "Turn off")),
+                        (MonitorOp::TurnOn, tr(zh, "打开显示器", "Turn on")),
+                    ],
+                );
+            });
         }
         SysCommandKind::Sound { op, volume_percent } => {
+            divider(ui, pal);
             let options: Vec<(SoundOp, String)> = [
-                (
-                    SoundOp::ToggleMute,
-                    if zh { "静音切换" } else { "Toggle mute" },
-                ),
-                (SoundOp::Mute, if zh { "静音" } else { "Mute" }),
-                (SoundOp::Unmute, if zh { "取消静音" } else { "Unmute" }),
-                (
-                    SoundOp::SetVolume,
-                    if zh { "设置音量" } else { "Set volume" },
-                ),
-                (
-                    SoundOp::VolumeDown,
-                    if zh { "音量减小" } else { "Volume down" },
-                ),
-                (SoundOp::VolumeUp, if zh { "音量增大" } else { "Volume up" }),
+                (SoundOp::ToggleMute, tr(zh, "切换静音", "Toggle mute")),
+                (SoundOp::Mute, tr(zh, "静音", "Mute")),
+                (SoundOp::Unmute, tr(zh, "取消静音", "Unmute")),
+                (SoundOp::SetVolume, tr(zh, "设为指定音量", "Set volume")),
+                (SoundOp::VolumeDown, tr(zh, "调低音量", "Volume down")),
+                (SoundOp::VolumeUp, tr(zh, "调高音量", "Volume up")),
             ]
             .iter()
             .map(|(o, s)| (*o, s.to_string()))
             .collect();
-            let mut operation = *op;
-            setting_row(
-                ui,
-                pal,
-                if zh { "声音操作" } else { "Sound action" },
-                None,
-                |ui| {
-                    dropdown(ui, pal, "syscmd_snd_op", &mut operation, &options, 200.0);
-                },
-            );
-            *op = operation;
-            if operation == SoundOp::SetVolume {
-                ui.add_space(8.0);
+            setting_row(ui, pal, tr(zh, "操作", "Action"), None, 256.0, |ui| {
+                dropdown(ui, pal, "syscmd_snd_op", op, &options, 248.0);
+            });
+            if *op == SoundOp::SetVolume {
+                divider(ui, pal);
                 let mut vol = *volume_percent as u32;
-                setting_row(
-                    ui,
-                    pal,
-                    if zh { "目标音量" } else { "Target volume" },
-                    None,
-                    |ui| {
-                        number_input(ui, pal, &mut vol, 0..=100, " %");
-                        ui.add_space(8.0);
-                        slider_u32(ui, pal, &mut vol, 0..=100, 160.0);
-                    },
-                );
+                setting_row(ui, pal, tr(zh, "音量", "Volume"), None, 280.0, |ui| {
+                    number_input(ui, pal, &mut vol, 0..=100, " %");
+                    slider_u32(ui, pal, &mut vol, 0..=100, 144.0);
+                });
                 *volume_percent = vol.min(100) as u8;
             }
         }
-        _ => {
-            ui.label(
-                RichText::new(if zh {
-                    "该命令无额外参数。"
-                } else {
-                    "This command has no extra parameters."
-                })
-                .size(12.5)
-                .color(pal.text_hint),
-            );
-        }
+        _ => {}
     }
 }

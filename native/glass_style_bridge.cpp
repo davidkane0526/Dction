@@ -1,4 +1,4 @@
-// DKMaterial v1.3.1 的 C 接口 + 玻璃样式（上游 1.3.1 只有 C++ 接口）。
+// DKMaterial v1.3.3 的 C 接口 + 玻璃样式（上游 1.3.3 只有 C++ 接口）。
 // 若上游后续提供官方 dkm_set_glass_style_* C 导出，可删除 native/ 并改用官方导出。
 #include "adapters/CAbiBridge.cpp"
 

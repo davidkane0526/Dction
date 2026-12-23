@@ -1,10 +1,11 @@
-//! Din 风格设计令牌与 egui 全局样式。
+//! 设计令牌与 egui 全局样式。
 //!
-//! 色值提取自 Din `theme.rs` 的 `UiPalette::resolve`（浅/深 × 纯色/半透明材质）。
-//! 半透明版各层背景带 alpha，配合 Windows DWM 亚克力/Mica backdrop；
-//! backdrop 不可用时 `translucent=false` 回退纯色，文字始终不透明保证可读。
+//! 中性灰阶 + 单一强调色。窗口底层交给 DKMaterial，界面只在其上叠一层内容面板：
+//! `canvas`（侧栏/标题栏的极淡着色）→ `sheet`（内容面板）→ `card`（分组）→ `elevated`（浮层）。
+//! 材质不可用时 `translucent=false`，全部回退为不透明同色，文字对比度不变。
 
-use egui::{Color32, Rounding, Stroke};
+use egui::{Color32, FontFamily, FontId, Rounding, Stroke};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 外观模式：浅色 / 深色 / 跟随系统（持久化在 ui_state.json，不改 model）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,269 +83,329 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x25, 0x89, 0xFF);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x19, 0x76, 0xEB);
-#[allow(dead_code)]
-pub const DOCK_ACCENT_DARK: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
-pub const DANGER: Color32 = Color32::from_rgb(0xE0, 0x3A, 0x3A);
-pub const SUCCESS: Color32 = Color32::from_rgb(0x1E, 0x8E, 0x3E);
-pub const WARNING: Color32 = Color32::from_rgb(0xB4, 0x53, 0x09);
+/// 半粗字体族名。`install_system_fonts` 保证它始终已注册。
+pub const SEMIBOLD: &str = "semibold";
 
-fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(r, g, b, a)
+/// 正文字号阶梯：11 / 12 / 13 / 15 / 22。
+pub fn font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
 }
-fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
+pub fn font_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+}
+pub fn font_mono(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
 }
 
-/// 与 Din UiPalette 对齐的运行时调色板（egui Color32 版）。
+static MOTION: AtomicBool = AtomicBool::new(true);
+
+/// 控件过渡时长（秒）；系统关闭“动画效果”或截图模式时为 0。
+pub fn motion() -> f32 {
+    if MOTION.load(Ordering::Relaxed) {
+        0.14
+    } else {
+        0.0
+    }
+}
+
+pub fn set_motion_enabled(on: bool) {
+    MOTION.store(on, Ordering::Relaxed);
+}
+
+/// 系统“动画效果”开关（设置 › 辅助功能 › 视觉效果）。
+pub fn system_animations_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn SystemParametersInfoW(
+                action: u32,
+                param: u32,
+                pv: *mut core::ffi::c_void,
+                win_ini: u32,
+            ) -> i32;
+        }
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut on: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                &mut on as *mut i32 as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        ok == 0 || on != 0
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+/// 半透明色。直接在 sRGB 编码值上预乘，与 egui_glow 的混合方式一致；
+/// `from_rgba_unmultiplied` 在线性空间预乘，低透明度时会明显偏亮、偏色。
+fn alpha(hex: u32, a: f32) -> Color32 {
+    let c = rgb(hex);
+    let a = a.clamp(0.0, 1.0);
+    let f = |v: u8| (v as f32 * a).round() as u8;
+    Color32::from_rgba_premultiplied(f(c.r()), f(c.g()), f(c.b()), (a * 255.0).round() as u8)
+}
+
+/// 两色线性混合（t=0 → a，t=1 → b）。
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        f(a.r(), b.r()),
+        f(a.g(), b.g()),
+        f(a.b(), b.b()),
+        f(a.a(), b.a()),
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub struct Palette {
     pub dark: bool,
     pub translucent: bool,
+    /// 窗口底层；材质生效时是一层很淡的着色。
     pub canvas: Color32,
-    pub sidebar: Color32,
-    pub header: Color32,
+    /// 承载页面内容的面板。
+    pub sheet: Color32,
+    /// 面板上的分组底。
     pub card: Color32,
-    pub card_elevated: Color32,
-    pub dropdown: Color32,
-    pub input: Color32,
+    /// 对话框、菜单、Toast（始终不透明）。
+    pub elevated: Color32,
+    /// 次要按钮 / 分段控件滑块 / 键帽的凸起面。
+    pub raised: Color32,
+    /// 输入框、轨道等内凹填充。
+    pub field: Color32,
+    pub field_hover: Color32,
+    /// 发丝线（≤8%）。
     pub border: Color32,
+    /// 需要可辨边界的控件描边（复选框、关闭态开关，≥3:1）。
     pub control_border: Color32,
     pub divider: Color32,
     pub hover: Color32,
-    pub active_bg: Color32,
+    pub press: Color32,
+    /// 当前项的中性底色。
+    pub selected: Color32,
     pub text: Color32,
     pub text_muted: Color32,
     pub text_hint: Color32,
-    pub icon_disabled: Color32,
-    pub key_bg: Color32,
-    pub danger_soft: Color32,
-    pub success_soft: Color32,
-    pub success_text: Color32,
-    pub warning_soft: Color32,
+    pub disabled: Color32,
+    /// 键帽侧壁。
+    pub key_side: Color32,
+    /// 强调色：图标与文字。
     pub accent: Color32,
+    /// 强调色：承载白字的实心填充。
+    pub accent_fill: Color32,
+    pub accent_fill_hover: Color32,
+    pub accent_soft: Color32,
+    pub danger: Color32,
+    pub danger_fill: Color32,
+    pub danger_fill_hover: Color32,
+    pub danger_soft: Color32,
+    pub success: Color32,
+    pub warning: Color32,
+    pub warning_soft: Color32,
 }
 
 impl Palette {
-    pub fn resolve(dark: bool, translucent: bool) -> Self {
-        Self::resolve_with_opacity(dark, translucent, 65)
-    }
-
+    /// `opacity_pct` 只影响材质之上的两层（canvas / sheet），浮层与控件始终保持实底可读。
     pub fn resolve_with_opacity(dark: bool, translucent: bool, opacity_pct: u8) -> Self {
-        let scale = (opacity_pct.clamp(30, 100) as f32) / 65.0;
-        let scaled_a = |base: u8| -> u8 { ((base as f32) * scale).round().clamp(40.0, 250.0) as u8 };
-        match (dark, translucent) {
-            (false, false) => Self {
+        let o = opacity_pct.clamp(30, 100) as f32 / 100.0;
+        let (canvas_a, sheet_a) = if translucent {
+            (o * 0.45, 0.50 + o * 0.50)
+        } else {
+            (1.0, 1.0)
+        };
+        if dark {
+            Self {
                 dark,
                 translucent,
-                canvas: rgb(0xF5, 0xF7, 0xFA),
-                sidebar: rgb(0xFF, 0xFF, 0xFF),
-                header: rgb(0xF5, 0xF7, 0xFA),
-                card: rgb(0xFF, 0xFF, 0xFF),
-                card_elevated: rgb(0xFF, 0xFF, 0xFF),
-                dropdown: rgb(0xFF, 0xFF, 0xFF),
-                input: rgb(0xFF, 0xFF, 0xFF),
-                border: rgb(0xD0, 0xD7, 0xE2),
-                control_border: rgb(0xC6, 0xCF, 0xDC),
-                divider: rgba(0x1F, 0x23, 0x29, 0x17),
-                hover: rgba(0x1F, 0x23, 0x29, 0x14),
-                active_bg: rgba(0x25, 0x89, 0xFF, 0x24),
-                text: rgb(0x1F, 0x23, 0x29),
-                text_muted: rgb(0x52, 0x5B, 0x6A),
-                text_hint: rgb(0x78, 0x82, 0x94),
-                icon_disabled: rgb(0xA6, 0xAE, 0xBC),
-                key_bg: rgba(0x1F, 0x23, 0x29, 0x12),
-                danger_soft: rgb(0xFD, 0xEC, 0xEC),
-                success_soft: rgb(0xE8, 0xF8, 0xEC),
-                success_text: SUCCESS,
-                warning_soft: rgb(0xFE, 0xF3, 0xC7),
-                accent: ACCENT,
-            },
-            (true, false) => Self {
+                canvas: alpha(0x161617, canvas_a),
+                sheet: alpha(0x1D1D1F, sheet_a),
+                card: if translucent { alpha(0xFFFFFF, 0.05) } else { rgb(0x272729) },
+                elevated: rgb(0x2A2A2C),
+                raised: rgb(0x3B3B3E),
+                field: alpha(0xFFFFFF, 0.07),
+                field_hover: alpha(0xFFFFFF, 0.10),
+                border: alpha(0xFFFFFF, 0.08),
+                control_border: rgb(0x86868C),
+                divider: alpha(0xFFFFFF, 0.06),
+                hover: alpha(0xFFFFFF, 0.06),
+                press: alpha(0xFFFFFF, 0.10),
+                selected: alpha(0xFFFFFF, 0.10),
+                text: rgb(0xF4F4F5),
+                text_muted: rgb(0xC4C4CA),
+                text_hint: rgb(0xAEAEB5),
+                disabled: rgb(0x66666C),
+                key_side: rgb(0x141415),
+                accent: rgb(0x6CB0FF),
+                accent_fill: rgb(0x2670D8),
+                accent_fill_hover: rgb(0x2164C4),
+                accent_soft: alpha(0x4C9BFF, 0.16),
+                danger: rgb(0xFF8A84),
+                danger_fill: rgb(0xC93A34),
+                danger_fill_hover: rgb(0xB5322D),
+                danger_soft: alpha(0xFF5A52, 0.14),
+                success: rgb(0x5CCB7F),
+                warning: rgb(0xF0B357),
+                warning_soft: alpha(0xF0A030, 0.13),
+            }
+        } else {
+            Self {
                 dark,
                 translucent,
-                canvas: rgb(0x18, 0x1B, 0x22),
-                sidebar: rgb(0x1E, 0x22, 0x2B),
-                header: rgb(0x18, 0x1B, 0x22),
-                card: rgb(0x24, 0x29, 0x34),
-                card_elevated: rgb(0x2A, 0x30, 0x3D),
-                dropdown: rgb(0x27, 0x2C, 0x38),
-                input: rgb(0x1D, 0x21, 0x2A),
-                border: rgb(0x35, 0x3C, 0x4B),
-                control_border: rgb(0x42, 0x4B, 0x5C),
-                divider: rgb(0x2D, 0x34, 0x42),
-                hover: rgb(0x2F, 0x36, 0x46),
-                active_bg: rgb(0x1C, 0x3B, 0x63),
-                text: rgb(0xF1, 0xF5, 0xF9),
-                text_muted: rgb(0x94, 0xA3, 0xB8),
-                text_hint: rgb(0x88, 0x95, 0xAA),
-                icon_disabled: rgb(0x52, 0x5D, 0x70),
-                key_bg: rgb(0x32, 0x3A, 0x49),
-                danger_soft: rgb(0x4A, 0x1E, 0x22),
-                success_soft: rgb(0x18, 0x3F, 0x29),
-                success_text: rgb(0x4A, 0xDE, 0x80),
-                warning_soft: rgb(0x45, 0x2E, 0x12),
-                accent: ACCENT,
-            },
-            // 半透明材质版：canvas/sidebar/card 不同 alpha 叠加在 DKMaterial/DWM backdrop 上。
-            (false, true) => Self {
-                dark,
-                translucent,
-                canvas: rgba(0xF5, 0xF7, 0xFA, scaled_a(0x9E)),
-                sidebar: rgba(0xFF, 0xFF, 0xFF, scaled_a(0xB4)),
-                header: rgba(0xF5, 0xF7, 0xFA, scaled_a(0xC8)),
-                card: rgba(0xFF, 0xFF, 0xFF, scaled_a(0xA8)),
-                card_elevated: rgba(0xFF, 0xFF, 0xFF, 0xEE),
-                dropdown: rgba(0xFF, 0xFF, 0xFF, 0xF2),
-                input: rgba(0xFF, 0xFF, 0xFF, 0xEB),
-                border: rgba(0xD0, 0xD7, 0xE2, 0xC0),
-                control_border: rgba(0xC6, 0xCF, 0xDC, 0xD4),
-                divider: rgba(0x1F, 0x23, 0x29, 0x18),
-                hover: rgba(0x1F, 0x23, 0x29, 0x14),
-                active_bg: rgba(0x25, 0x89, 0xFF, 0x24),
-                text: rgb(0x1F, 0x23, 0x29),
-                text_muted: rgb(0x52, 0x5B, 0x6A),
-                text_hint: rgb(0x64, 0x6E, 0x80),
-                icon_disabled: rgb(0xA6, 0xAE, 0xBC),
-                key_bg: rgba(0x1F, 0x23, 0x29, 0x18),
-                danger_soft: rgba(0xFD, 0xE2, 0xE2, 0xDC),
-                success_soft: rgba(0xDF, 0xF7, 0xE6, 0xDC),
-                success_text: SUCCESS,
-                warning_soft: rgba(0xFE, 0xF3, 0xC7, 0xDC),
-                accent: ACCENT,
-            },
-            (true, true) => Self {
-                dark,
-                translucent,
-                canvas: rgba(0x14, 0x18, 0x21, scaled_a(0xA6)),
-                sidebar: rgba(0x1A, 0x1E, 0x28, scaled_a(0xB4)),
-                header: rgba(0x16, 0x1A, 0x23, scaled_a(0xC8)),
-                card: rgba(0x22, 0x27, 0x34, scaled_a(0xA6)),
-                card_elevated: rgba(0x28, 0x2E, 0x3D, 0xEC),
-                dropdown: rgba(0x24, 0x29, 0x36, 0xF2),
-                input: rgba(0x1A, 0x1E, 0x27, 0xE6),
-                border: rgba(0xFF, 0xFF, 0xFF, 0x2A),
-                control_border: rgba(0xFF, 0xFF, 0xFF, 0x36),
-                divider: rgba(0xFF, 0xFF, 0xFF, 0x1A),
-                hover: rgba(0xFF, 0xFF, 0xFF, 0x1C),
-                active_bg: rgba(0x25, 0x89, 0xFF, 0x3A),
-                text: rgb(0xF5, 0xF7, 0xFA),
-                text_muted: rgb(0xAE, 0xBA, 0xCC),
-                text_hint: rgb(0x94, 0xA3, 0xB8),
-                icon_disabled: rgb(0x64, 0x74, 0x8B),
-                key_bg: rgba(0xFF, 0xFF, 0xFF, 0x24),
-                danger_soft: rgba(0x5B, 0x22, 0x27, 0xD4),
-                success_soft: rgba(0x1B, 0x48, 0x2E, 0xD4),
-                success_text: rgb(0x4A, 0xDE, 0x80),
-                warning_soft: rgba(0x45, 0x2E, 0x12, 0xD4),
-                accent: ACCENT,
-            },
+                canvas: alpha(0xEDEDEF, canvas_a),
+                sheet: alpha(0xF7F7F8, sheet_a),
+                card: rgb(0xFFFFFF),
+                elevated: rgb(0xFFFFFF),
+                raised: rgb(0xFFFFFF),
+                field: alpha(0x1A1A1C, 0.05),
+                field_hover: alpha(0x1A1A1C, 0.075),
+                border: alpha(0x1A1A1C, 0.08),
+                control_border: rgb(0x86868C),
+                divider: alpha(0x1A1A1C, 0.065),
+                hover: alpha(0x1A1A1C, 0.045),
+                press: alpha(0x1A1A1C, 0.08),
+                selected: alpha(0x1A1A1C, 0.07),
+                text: rgb(0x1A1A1C),
+                text_muted: rgb(0x47474D),
+                text_hint: rgb(0x5C5C63),
+                disabled: rgb(0xA3A3A9),
+                key_side: rgb(0xC9C9CE),
+                accent: rgb(0x1458B8),
+                accent_fill: rgb(0x1B6FE0),
+                accent_fill_hover: rgb(0x155FC4),
+                accent_soft: alpha(0x1B6FE0, 0.10),
+                danger: rgb(0xAE2A25),
+                danger_fill: rgb(0xCB352F),
+                danger_fill_hover: rgb(0xB12C27),
+                danger_soft: alpha(0xD8362F, 0.09),
+                success: rgb(0x126327),
+                warning: rgb(0x855000),
+                warning_soft: alpha(0xE89A1C, 0.14),
+            }
         }
     }
 
-    /// 不透明版（弹出菜单 viewport / 截图模式等不叠 backdrop 的表面）。
-    pub fn opaque(self) -> Self {
-        Palette::resolve(self.dark, false)
+    /// 浮层上的调色板：分组底用内凹填充，避免白卡叠白底。
+    pub fn on_elevated(self) -> Self {
+        Self {
+            card: if self.dark {
+                alpha(0xFFFFFF, 0.04)
+            } else {
+                alpha(0x1A1A1C, 0.03)
+            },
+            ..self
+        }
     }
 }
 
-/// 把调色板写入 egui 全局 Style，使原生控件（ComboBox 菜单、滚动条、Tooltip 等）同色系。
+/// 把调色板写入 egui 全局 Style，使原生部件（滚动条、Tooltip、右键菜单、文本光标）同色系。
 pub fn apply_style(ctx: &egui::Context, pal: &Palette) {
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.interact_size = egui::vec2(40.0, 32.0);
-    style.spacing.menu_margin = egui::Margin::same(6.0);
-    style.spacing.indent = 18.0;
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.interact_size = egui::vec2(32.0, 32.0);
+    style.spacing.menu_margin = egui::Margin::same(4.0);
+    style.spacing.window_margin = egui::Margin::same(8.0);
+    style.spacing.indent = 16.0;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 6.0,
+        floating_width: 3.0,
+        ..egui::style::ScrollStyle::floating()
+    };
+    style.interaction.tooltip_delay = 0.4;
+    style.interaction.selectable_labels = false;
+    style.animation_time = motion();
 
-    use egui::{FontFamily, FontId, TextStyle};
-    style.text_styles.insert(
-        TextStyle::Heading,
-        FontId::new(19.0, FontFamily::Proportional),
-    );
-    style
-        .text_styles
-        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
-    style.text_styles.insert(
-        TextStyle::Button,
-        FontId::new(13.0, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Small,
-        FontId::new(11.5, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Monospace,
-        FontId::new(12.0, FontFamily::Monospace),
-    );
+    use egui::TextStyle;
+    style.text_styles.insert(TextStyle::Heading, font_semibold(22.0));
+    style.text_styles.insert(TextStyle::Body, font(13.0));
+    style.text_styles.insert(TextStyle::Button, font(13.0));
+    style.text_styles.insert(TextStyle::Small, font(11.0));
+    style.text_styles.insert(TextStyle::Monospace, font_mono(12.0));
 
     let mut v = if pal.dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
-    v.dark_mode = pal.dark;
-    v.window_fill = pal.card_elevated;
-    v.panel_fill = pal.canvas;
-    v.extreme_bg_color = pal.input;
+    v.window_fill = pal.elevated;
+    v.panel_fill = Color32::TRANSPARENT;
+    v.extreme_bg_color = Color32::TRANSPARENT;
     v.faint_bg_color = pal.hover;
-    v.code_bg_color = pal.key_bg;
+    v.code_bg_color = pal.field;
     v.window_stroke = Stroke::new(1.0_f32, pal.border);
-    v.window_rounding = Rounding::same(12.0);
+    v.window_rounding = Rounding::same(8.0);
     v.menu_rounding = Rounding::same(10.0);
-    let mut shadow = egui::epaint::Shadow::default();
-    shadow.offset = egui::vec2(0.0, 6.0);
-    shadow.blur = 24.0;
-    shadow.color = Color32::from_black_alpha(if pal.dark { 110 } else { 46 });
-    v.window_shadow = shadow;
+    v.window_shadow = popup_shadow(pal);
     v.popup_shadow = v.window_shadow;
     v.hyperlink_color = pal.accent;
-    v.warn_fg_color = WARNING;
-    v.error_fg_color = DANGER;
-    v.selection.bg_fill = pal.accent;
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.warn_fg_color = pal.warning;
+    v.error_fg_color = pal.danger;
+    v.selection.bg_fill = if pal.dark {
+        alpha(0x4C9BFF, 0.38)
+    } else {
+        alpha(0x1B6FE0, 0.24)
+    };
+    v.selection.stroke = Stroke::new(1.0_f32, pal.text);
+    v.text_cursor.stroke = Stroke::new(1.5_f32, pal.accent);
 
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = pal.card;
-    w.noninteractive.weak_bg_fill = pal.card;
+    for (wv, fill) in [
+        (&mut w.noninteractive, Color32::TRANSPARENT),
+        (&mut w.inactive, pal.field),
+        (&mut w.hovered, pal.press),
+        (&mut w.active, pal.selected),
+        (&mut w.open, pal.hover),
+    ] {
+        wv.bg_fill = fill;
+        wv.weak_bg_fill = fill;
+        wv.bg_stroke = Stroke::NONE;
+        wv.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        wv.rounding = Rounding::same(6.0);
+        wv.expansion = 0.0;
+    }
     w.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.divider);
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    w.noninteractive.rounding = Rounding::same(7.0);
-
-    w.inactive.bg_fill = pal.input;
-    w.inactive.weak_bg_fill = pal.hover;
-    w.inactive.bg_stroke = Stroke::new(1.0_f32, pal.control_border);
-    w.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    w.inactive.rounding = Rounding::same(7.0);
-    w.inactive.expansion = 0.0;
-
-    w.hovered.bg_fill = pal.hover;
-    w.hovered.weak_bg_fill = pal.hover;
-    w.hovered.bg_stroke = Stroke::new(1.0_f32, pal.control_border);
-    w.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    w.hovered.rounding = Rounding::same(7.0);
-    w.hovered.expansion = 0.0;
-
-    w.active.bg_fill = pal.active_bg;
-    w.active.weak_bg_fill = pal.active_bg;
-    w.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
-    w.active.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    w.active.rounding = Rounding::same(7.0);
-    w.active.expansion = 0.0;
-
-    w.open.bg_fill = pal.dropdown;
-    w.open.weak_bg_fill = pal.hover;
-    w.open.bg_stroke = Stroke::new(1.0_f32, pal.control_border);
-    w.open.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    w.open.rounding = Rounding::same(7.0);
-    w.open.expansion = 0.0;
+    // 滚动条滑块取 fg_stroke：保持中性且低调
+    w.inactive.fg_stroke.color = pal.text_hint;
 
     style.visuals = v;
-    ctx.set_style(style);
+    // egui 为深浅两套主题各存一份样式；两份写成同一份，避免系统主题与所选主题不一致时用错
+    ctx.set_theme(if pal.dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    let style = std::sync::Arc::new(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+}
+
+/// 菜单 / 下拉 / Toast 的投影。
+pub fn popup_shadow(pal: &Palette) -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 8.0),
+        blur: 24.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(if pal.dark { 120 } else { 36 }),
+    }
+}
+
+/// 对话框投影。
+pub fn dialog_shadow(pal: &Palette) -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 16.0),
+        blur: 48.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(if pal.dark { 150 } else { 56 }),
+    }
 }
 
 /// 通过只读文件映射把系统 CJK 字体直接暴露为 `&'static [u8]`（`Cow::Borrowed`），
@@ -424,48 +485,142 @@ fn map_font_readonly_static(path: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// 加载系统 CJK 字体（微软雅黑优先），保证中文显示并最小化私有内存占用。
+fn load_font(path: &str) -> Option<egui::FontData> {
+    #[cfg(windows)]
+    if let Some(bytes) = map_font_readonly_static(path) {
+        return Some(egui::FontData::from_static(bytes));
+    }
+    std::fs::read(path).ok().map(egui::FontData::from_owned)
+}
+
+/// 装载系统字体：Segoe UI + 微软雅黑，各取常规与真实的半粗/粗体字重。
+/// `SEMIBOLD` 与默认两族始终被注册，缺字体时逐级回退到 egui 内嵌字体。
 pub fn install_system_fonts(ctx: &egui::Context) {
-    let candidates = [
+    const LATIN: &[&str] = &[r"C:\Windows\Fonts\segoeui.ttf"];
+    const LATIN_SEMI: &[&str] = &[r"C:\Windows\Fonts\seguisb.ttf"];
+    const MONO: &[&str] = &[
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ];
+    const CJK: &[&str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\msyhl.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
         "/System/Library/Fonts/PingFang.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     ];
-    for path in candidates {
-        #[cfg(windows)]
-        let font_data = map_font_readonly_static(path)
-            .map(egui::FontData::from_static)
-            .or_else(|| std::fs::read(path).ok().map(egui::FontData::from_owned));
-        #[cfg(not(windows))]
-        let font_data = std::fs::read(path).ok().map(egui::FontData::from_owned);
+    const CJK_SEMI: &[&str] = &[
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    ];
 
-        if let Some(data) = font_data {
-            let mut fonts = egui::FontDefinitions::default();
-            // 移除与系统 CJK 字体重复/未使用的内嵌回退字体，节省解析开销与常驻内存
-            for unused in ["Ubuntu-Light", "NotoEmoji-Regular"] {
-                fonts.font_data.remove(unused);
-                for list in fonts.families.values_mut() {
-                    list.retain(|name| name != unused);
-                }
+    let mut fonts = egui::FontDefinitions::default();
+    let mut load = |key: &str, paths: &[&str]| -> Option<String> {
+        let data = paths.iter().find_map(|p| load_font(p))?;
+        fonts.font_data.insert(key.to_owned(), data);
+        Some(key.to_owned())
+    };
+    let latin = load("latin", LATIN);
+    let latin_semi = load("latin_semi", LATIN_SEMI);
+    let mono = load("mono", MONO);
+    let cjk = load("cjk", CJK);
+    let cjk_semi = load("cjk_semi", CJK_SEMI);
+
+    if cjk.is_some() {
+        // 内嵌回退字体与系统字体重复，移除以减少解析与常驻内存
+        for unused in ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"] {
+            fonts.font_data.remove(unused);
+            for list in fonts.families.values_mut() {
+                list.retain(|name| name != unused);
             }
-            fonts.font_data.insert("cjk_sys".to_owned(), data);
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cjk_sys".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("cjk_sys".to_owned());
-            ctx.set_fonts(fonts);
-            break;
+        }
+    }
+    let builtin_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let builtin_mono = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    let chain = |parts: &[&Option<String>], tail: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in parts.iter().filter_map(|p| p.as_ref()).chain(tail.iter()) {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        if out.is_empty() {
+            out.push("Hack".to_owned());
+        }
+        out
+    };
+    let prop = chain(&[&latin, &cjk], &builtin_prop);
+    let semi = chain(&[&latin_semi, &cjk_semi, &latin, &cjk], &builtin_prop);
+    let mono = chain(&[&mono, &cjk], &builtin_mono);
+    fonts.families.insert(FontFamily::Proportional, prop);
+    fonts
+        .families
+        .insert(FontFamily::Name(SEMIBOLD.into()), semi);
+    fonts.families.insert(FontFamily::Monospace, mono);
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lum(c: Color32) -> f32 {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    /// `top` 叠到不透明 `under` 上。
+    fn over(top: Color32, under: Color32) -> Color32 {
+        let k = 1.0 - top.a() as f32 / 255.0;
+        let f = |t: u8, u: u8| (t as f32 + u as f32 * k).round() as u8;
+        Color32::from_rgb(f(top.r(), under.r()), f(top.g(), under.g()), f(top.b(), under.b()))
+    }
+
+    #[test]
+    fn text_contrast_meets_aa() {
+        for dark in [false, true] {
+            let p = Palette::resolve_with_opacity(dark, false, 65);
+            for bg in [p.canvas, p.sheet, p.card, p.elevated] {
+                for surface in [bg, over(p.selected, bg), over(p.field, bg)] {
+                    for fg in [p.text, p.text_muted, p.text_hint, p.accent, p.danger, p.success] {
+                        assert!(
+                            contrast(fg, surface) >= 4.5,
+                            "dark={dark} fg={fg:?} bg={surface:?} {}",
+                            contrast(fg, surface)
+                        );
+                    }
+                }
+                assert!(contrast(p.warning, over(p.warning_soft, bg)) >= 4.5);
+                assert!(contrast(p.danger, over(p.danger_soft, bg)) >= 4.5);
+                assert!(contrast(p.accent, over(p.accent_soft, bg)) >= 4.5);
+                assert!(contrast(p.control_border, bg) >= 2.9);
+            }
+            for fill in [p.accent_fill, p.accent_fill_hover, p.danger_fill, p.danger_fill_hover] {
+                assert!(contrast(Color32::WHITE, fill) >= 4.5, "{fill:?}");
+            }
         }
     }
 }

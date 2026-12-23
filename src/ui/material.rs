@@ -1,4 +1,4 @@
-//! DKMaterial v1.3.1 原生材质绑定：
+//! DKMaterial v1.3.3 原生材质绑定：
 //! - Windows MSVC 静态链接 `third_party/DKMaterial`（`cfg(has_dkmaterial_static)`）
 //! - 其它 Windows 目标（如 GNU）优先动态加载同目录 `DKMaterial.dll`，缺失或失败时回退 `DwmSetWindowAttribute`
 //! - 非 Windows 平台为空实现（纯色背景）
@@ -8,6 +8,17 @@
 use serde::{Deserialize, Serialize};
 
 pub const DKM_ABI_VERSION_1: u32 = 1;
+/// 子模块固定的 DKMaterial 版本。
+pub const DKMATERIAL_VERSION: &str = "1.3.3";
+
+/// 玻璃着色：与界面同一套中性灰，不偏蓝。
+const fn glass_rgb(dark: bool) -> u32 {
+    if dark {
+        0x16_16_17
+    } else {
+        0xF2_F2_F4
+    }
+}
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -70,13 +81,13 @@ impl MaterialKind {
         match (self, zh) {
             (Self::Solid, true) => "纯色",
             (Self::Solid, false) => "Solid",
-            (Self::Mica, true) => "Mica 云母",
+            (Self::Mica, true) => "云母 Mica",
             (Self::Mica, false) => "Mica",
-            (Self::MicaAlt, true) => "Mica Alt 深云母",
+            (Self::MicaAlt, true) => "深云母 Mica Alt",
             (Self::MicaAlt, false) => "Mica Alt",
             (Self::DesktopAcrylic, true) => "桌面亚克力",
             (Self::DesktopAcrylic, false) => "Desktop Acrylic",
-            (Self::Aero, true) => "Aero 毛玻璃",
+            (Self::Aero, true) => "毛玻璃 Aero",
             (Self::Aero, false) => "Aero",
             (Self::GaussianBlur, true) => "高斯模糊",
             (Self::GaussianBlur, false) => "Gaussian Blur",
@@ -361,7 +372,7 @@ impl MaterialPrefs {
         DkmGlassParamsV1 {
             struct_size: std::mem::size_of::<DkmGlassParamsV1>() as u32,
             abi_version: DKM_ABI_VERSION_1,
-            rgb: if dark { 0x14_18_21 } else { 0xF5_F7_FA },
+            rgb: glass_rgb(dark),
             blur: p.blur,
             tint: if dark { 14.0 } else { 12.0 },
             overlay: if dark { 16.0 } else { 12.0 },
@@ -379,7 +390,7 @@ impl MaterialPrefs {
         let p = self.clamped();
         GlassStyle {
             thickness: p.thickness,
-            accent_rgb: if dark { 0x14_18_21 } else { 0xF5_F7_FA },
+            accent_rgb: glass_rgb(dark),
             accent: 0.15,
             fill: 0.35,
         }
@@ -565,11 +576,13 @@ mod native_dll {
 }
 
 pub struct MaterialSession {
+    role: SurfaceRole,
     provider: ActiveProvider,
     attached_hwnd: usize,
     last_kind: Option<MaterialKind>,
     last_result: Option<DkmMaterialResult>,
-    last_applied: Option<(MaterialPrefs, bool)>,
+    /// (偏好, 深色, 直角)
+    last_applied: Option<(MaterialPrefs, bool, bool)>,
     #[cfg(all(windows, not(has_dkmaterial_static)))]
     dll: Option<native_dll::DkDll>,
     #[cfg(all(windows, not(has_dkmaterial_static)))]
@@ -584,7 +597,12 @@ impl Default for MaterialSession {
 
 impl MaterialSession {
     pub fn new() -> Self {
+        Self::with_role(SurfaceRole::MainPanel)
+    }
+
+    pub fn with_role(role: SurfaceRole) -> Self {
         Self {
+            role,
             provider: ActiveProvider::None,
             attached_hwnd: 0,
             last_kind: None,
@@ -616,15 +634,22 @@ impl MaterialSession {
     }
 
     /// 对主窗口应用材质偏好。返回当前窗口是否处于半透明材质状态。
-    pub fn apply(&mut self, hwnd_raw: usize, prefs: &MaterialPrefs, dark: bool) -> bool {
+    /// `square`：窗口最大化时四角为直角，玻璃层同步取消圆角。
+    pub fn apply(
+        &mut self,
+        hwnd_raw: usize,
+        prefs: &MaterialPrefs,
+        dark: bool,
+        square: bool,
+    ) -> bool {
         let p = prefs.clamped();
         if !cfg!(windows) || hwnd_raw == 0 {
             self.provider = ActiveProvider::None;
             self.attached_hwnd = 0;
-            self.last_applied = Some((p, dark));
+            self.last_applied = Some((p, dark, square));
             return false;
         }
-        if self.attached_hwnd == hwnd_raw && self.last_applied == Some((p, dark)) {
+        if self.attached_hwnd == hwnd_raw && self.last_applied == Some((p, dark, square)) {
             return self.is_translucent_active();
         }
 
@@ -632,7 +657,7 @@ impl MaterialSession {
             self.detach();
             super::platform::set_window_dark_mode(hwnd_raw, dark);
             super::platform::reset_dwm_backdrop(hwnd_raw);
-            self.last_applied = Some((p, dark));
+            self.last_applied = Some((p, dark, square));
             return false;
         }
 
@@ -640,7 +665,10 @@ impl MaterialSession {
 
         #[cfg(all(windows, has_dkmaterial_static))]
         {
-            let params = p.build_params(dark);
+            let mut params = p.build_params(dark);
+            if square {
+                params.corner_radius_dip = 0.0;
+            }
             let hr = unsafe {
                 if self.provider == ActiveProvider::DkStatic
                     && self.attached_hwnd == hwnd_raw
@@ -650,7 +678,7 @@ impl MaterialSession {
                 } else {
                     native_static::dkm_attach_v1(
                         hwnd_raw,
-                        SurfaceRole::MainPanel as u32,
+                        self.role as u32,
                         p.kind as u32,
                         &params,
                     )
@@ -695,7 +723,7 @@ impl MaterialSession {
                     .unwrap_or(MaterialBackend::Solid);
                 let ok = !matches!(actual, MaterialBackend::Solid | MaterialBackend::SolidColor);
                 if ok {
-                    self.last_applied = Some((p, dark));
+                    self.last_applied = Some((p, dark, square));
                     return true;
                 }
                 self.detach();
@@ -709,7 +737,10 @@ impl MaterialSession {
                 self.dll = native_dll::DkDll::try_load();
             }
             if let Some(dll) = &self.dll {
-                let params = p.build_params(dark);
+                let mut params = p.build_params(dark);
+            if square {
+                params.corner_radius_dip = 0.0;
+            }
                 let hr = unsafe {
                     if self.provider == ActiveProvider::DkDll
                         && self.attached_hwnd == hwnd_raw
@@ -719,7 +750,7 @@ impl MaterialSession {
                     } else {
                         (dll.attach)(
                             hwnd_raw,
-                            SurfaceRole::MainPanel as u32,
+                            self.role as u32,
                             p.kind as u32,
                             &params,
                         )
@@ -755,7 +786,7 @@ impl MaterialSession {
                     let ok =
                         !matches!(actual, MaterialBackend::Solid | MaterialBackend::SolidColor);
                     if ok {
-                        self.last_applied = Some((p, dark));
+                        self.last_applied = Some((p, dark, square));
                         return true;
                     }
                     self.detach();
@@ -777,7 +808,7 @@ impl MaterialSession {
             self.attached_hwnd = hwnd_raw;
             self.last_kind = Some(p.kind);
             self.last_result = None;
-            self.last_applied = Some((p, dark));
+            self.last_applied = Some((p, dark, square));
             if ok {
                 self.provider = ActiveProvider::DwmFallback;
                 return true;
@@ -830,43 +861,39 @@ impl MaterialSession {
         self.last_applied = None;
     }
 
+    /// 当前实际生效的材质说明（选项页显示）。
     pub fn status_text(&self, zh: bool) -> String {
         if !cfg!(windows) {
             return if zh {
-                "非 Windows 平台 · 纯色背景（Windows 构建启用 DKMaterial v1.3.1）".into()
+                "材质仅在 Windows 上可用，当前为纯色".into()
             } else {
-                "Non-Windows · solid (Windows builds enable DKMaterial v1.3.1)".into()
+                "Materials need Windows; using a solid background".into()
             };
         }
+        let backend = self
+            .last_result
+            .map(|r| MaterialBackend::from_u32(r.actual).name());
         match self.provider {
-            ActiveProvider::DkStatic => {
-                let backend = self
-                    .last_result
-                    .map(|r| MaterialBackend::from_u32(r.actual).name())
-                    .unwrap_or("Active");
-                let fb = self
-                    .last_result
-                    .filter(|r| r.fallback_reason != 0)
-                    .map(|r| format!(" · fb={}", r.fallback_reason))
-                    .unwrap_or_default();
-                format!("DKMaterial v1.3.1 · {backend}{fb}")
-            }
-            ActiveProvider::DkDll => {
-                let backend = self
-                    .last_result
-                    .map(|r| MaterialBackend::from_u32(r.actual).name())
-                    .unwrap_or("DLL");
-                format!("DKMaterial.dll · {backend}")
+            ActiveProvider::DkStatic | ActiveProvider::DkDll => {
+                let mut s = format!("DKMaterial {DKMATERIAL_VERSION}");
+                if let Some(b) = backend {
+                    s.push_str(if zh { "，" } else { ", " });
+                    s.push_str(b);
+                }
+                if let Some(r) = self.last_result.filter(|r| r.fallback_reason != 0) {
+                    s.push_str(&if zh {
+                        format!("（已降级，原因 {}）", r.fallback_reason)
+                    } else {
+                        format!(" (fallback, reason {})", r.fallback_reason)
+                    });
+                }
+                s
             }
             ActiveProvider::DwmFallback => {
-                let kind = self
-                    .last_kind
-                    .map(|k| k.display_name(zh))
-                    .unwrap_or("DWM");
                 if zh {
-                    format!("DWM 回退 · {kind}")
+                    "由系统 DWM 绘制".into()
                 } else {
-                    format!("DWM fallback · {kind}")
+                    "Drawn by the system (DWM)".into()
                 }
             }
             ActiveProvider::None => {
@@ -892,7 +919,7 @@ mod tests {
     use std::mem::{offset_of, size_of};
 
     #[test]
-    fn dkmaterial_v131_abi_layout() {
+    fn dkmaterial_abi_layout() {
         assert_eq!(size_of::<DkmGlassParamsV1>(), 52);
         assert_eq!(offset_of!(DkmGlassParamsV1, blend_policy), 48);
         assert_eq!(size_of::<DkmControlShapeV1>(), 24);

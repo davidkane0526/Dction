@@ -1,0 +1,4 @@
+# 静态链接 VC++ 运行库：发布的 dction.exe 不再要求目标电脑预装 VC++ Redistributable。
+# build.rs 会据此让 DKMaterial 使用同一种运行库。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,17 +1,17 @@
-//! Dction 主窗口：Din 风格侧边栏信息架构
-//! （动作 / 例外规则 / 自定义修饰键 / 扩展剪贴板 / 日志 / 选项），
-//! 顶部搜索与主要操作、动作树卡片、托盘驻留、DKMaterial v1.3.1 材质、内置更新与按需重绘。
+//! Dction 主窗口：应用状态、引擎/托盘/更新事件、材质会话、快捷键与对话框调度。
+//! 外壳（标题栏、侧边栏）在 `shell`，各页面在 `pages`。
 //!
-//! 空闲不重绘：删除旧版 120ms 强制 repaint。引擎事件/托盘事件由后台
-//! 轮询线程唤醒（ctx.request_repaint），动画/捕获/录制/防抖保存时
-//! 才 request_repaint_after。动作树借用渲染，不每帧克隆整棵树。
+//! 空闲不重绘：引擎与托盘事件由后台唤醒（ctx.request_repaint），
+//! 动画/捕获/录制/防抖保存时才 request_repaint_after。
 
 pub mod action_editor;
 pub mod controls;
 pub mod dialogs;
 pub mod icons;
 pub mod material;
+mod pages;
 pub mod platform;
+mod shell;
 pub mod theme;
 pub mod tray;
 
@@ -22,23 +22,21 @@ use crate::storage::{self, NoticeLevel};
 use crate::ui::action_editor::{show_action_editor, ActionEditorState};
 use crate::ui::controls::*;
 use crate::ui::dialogs::{
-    render_appearance_section_with_status, render_delays_and_remapping_section,
-    render_exception_editor, render_general_and_recording_section, render_modifiers_editor,
     show_about_dialog, show_confirm, show_exception_dialog, show_import_export_dialog,
     show_options_dialog, show_popup_menu, show_profile_dialog, show_user_modifiers_dialog,
-    stop_modifier_capture,
-    try_apply_options, validate_exception, validate_modifiers, AboutUpdateView,
-    ExceptionDialogState, ImportExportDialogState, OptionsDialogState, PopupMenuState,
-    ProfileDialogState, StatusKind, UiPrefs, UserModifiersDialogState,
+    stop_modifier_capture, AboutUpdateView, ExceptionDialogState, ImportExportDialogState,
+    OptionsDialogState, PopupMenuState, ProfileDialogState, StatusKind, UiPrefs,
+    UserModifiersDialogState,
 };
-use crate::ui::icons::{paint_action_icon, paint_icon, Icon};
 use crate::ui::material::{MaterialKind, MaterialPrefs, MaterialSession};
-use crate::ui::platform::{find_main_hwnd_raw, main_window_ready};
-use crate::ui::theme::{apply_style, install_system_fonts, Palette, ThemeMode, DANGER};
+use crate::ui::platform::{find_main_hwnd_raw, main_window_ready, round_window_corners};
+use crate::ui::theme::{
+    apply_style, install_system_fonts, set_motion_enabled, system_animations_enabled, Palette,
+    ThemeMode,
+};
 use crate::ui::tray::{TrayCommand, TrayHandle};
 use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::win_engine::{apply_startup_registry, EngineUiEvent, KeyManagerEngine};
-use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -84,6 +82,22 @@ impl Page {
             Page::Clipboard => "clipboard",
             Page::Logs => "logs",
             Page::Options => "options",
+        }
+    }
+    fn title(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Page::Actions, true) => "动作",
+            (Page::Actions, false) => "Actions",
+            (Page::Exceptions, true) => "例外规则",
+            (Page::Exceptions, false) => "Exceptions",
+            (Page::Modifiers, true) => "自定义修饰键",
+            (Page::Modifiers, false) => "Modifiers",
+            (Page::Clipboard, true) => "扩展剪贴板",
+            (Page::Clipboard, false) => "Clipboard",
+            (Page::Logs, true) => "日志",
+            (Page::Logs, false) => "Logs",
+            (Page::Options, true) => "选项",
+            (Page::Options, false) => "Options",
         }
     }
 }
@@ -223,6 +237,7 @@ struct DragState {
 }
 
 enum TreeCommand {
+    ClearSearch,
     Select(u64),
     ToggleExpand(u64),
     ToggleEnabled(u64, bool),
@@ -253,6 +268,18 @@ struct SearchCache {
     matched: HashSet<u64>,
 }
 
+/// 启动参数中影响界面的部分。
+pub struct LaunchOptions {
+    pub load_notice: Option<String>,
+    pub load_notice_level: NoticeLevel,
+    pub screenshot_path: Option<PathBuf>,
+    pub open_dialog: Option<String>,
+    pub updated: bool,
+    /// 只看界面：不装钩子、不建托盘、不写自启动、不检查更新。
+    pub preview: bool,
+    pub theme: Option<ThemeMode>,
+}
+
 pub struct KeyManagerApp {
     pub config: AppConfig,
     pub engine: KeyManagerEngine,
@@ -263,6 +290,8 @@ pub struct KeyManagerApp {
     last_failed_material: Option<MaterialKind>,
     backdrop_frames: u32,
     last_synced_size: Option<[i32; 2]>,
+    /// 上次设置窗口圆角时的 (窗口, 是否最大化)。
+    corners_for: Option<(usize, bool)>,
 
     // 更新状态
     update_checking: bool,
@@ -286,6 +315,10 @@ pub struct KeyManagerApp {
     next_toast_id: u64,
     undo_stack: Vec<(String, AppConfig)>,
     drag: Option<DragState>,
+    /// 下一帧把焦点交给搜索框（Ctrl+F）。
+    focus_search: bool,
+    /// 下一帧滚动到选中行（键盘浏览后）。
+    scroll_to_selected: bool,
 
     // 页面内编辑器状态
     exception_page: Option<ExceptionDialogState>,
@@ -324,23 +357,33 @@ impl KeyManagerApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         mut config: AppConfig,
-        load_notice: Option<String>,
-        load_notice_level: NoticeLevel,
-        screenshot_path: Option<PathBuf>,
-        open_dialog: Option<String>,
         ui_state: UiStateFile,
-        updated: bool,
+        launch: LaunchOptions,
     ) -> Self {
+        let LaunchOptions {
+            load_notice,
+            load_notice_level,
+            screenshot_path,
+            open_dialog,
+            updated,
+            preview,
+            theme,
+        } = launch;
         install_system_fonts(&cc.egui_ctx);
         config.validate_and_clamp();
-        let prefs = ui_state.prefs();
+        let mut prefs = ui_state.prefs();
+        if let Some(t) = theme {
+            prefs.theme_mode = t;
+        }
+        set_motion_enabled(screenshot_path.is_none() && system_animations_enabled());
         let dark = prefs.theme_mode.resolve_dark();
         let palette = Palette::resolve_with_opacity(dark, false, prefs.material.opacity);
         apply_style(&cc.egui_ctx, &palette);
 
         let zh = config.language == UiLanguage::Chinese;
-        let is_screenshot = screenshot_path.is_some();
-        let engine = KeyManagerEngine::new(config.clone(), !is_screenshot);
+        // 截图与预览都不接触系统：无钩子、托盘、注册表与网络
+        let inert = screenshot_path.is_some() || preview;
+        let engine = KeyManagerEngine::new(config.clone(), !inert);
 
         let mut toasts = Vec::new();
         let mut logs = VecDeque::new();
@@ -383,7 +426,7 @@ impl KeyManagerApp {
             });
         }
         // 启动时按配置修复自启动注册表路径（exe 移动后自愈），失败如实提示。
-        if config.options.launch_on_startup && !is_screenshot {
+        if config.options.launch_on_startup && !inert {
             if let Err(e) = apply_startup_registry(true) {
                 let msg = if zh {
                     format!("自启动注册表修复失败：{e}")
@@ -402,14 +445,14 @@ impl KeyManagerApp {
         }
 
         // 事件驱动唤醒：引擎状态变化时直接 request_repaint，不再起 60ms 空转轮询线程。
-        if !is_screenshot {
+        if !inert {
             let wake_ctx = cc.egui_ctx.clone();
             engine.set_ui_wake(Arc::new(move || {
                 wake_ctx.request_repaint();
             }));
         }
 
-        let tray = if is_screenshot {
+        let tray = if inert {
             None
         } else {
             TrayHandle::new(
@@ -436,6 +479,7 @@ impl KeyManagerApp {
             last_failed_material: None,
             backdrop_frames: 0,
             last_synced_size: None,
+            corners_for: None,
             update_checking: false,
             update_downloading: false,
             update_available: None,
@@ -445,7 +489,7 @@ impl KeyManagerApp {
                 format!("Current version v{}", updater::CURRENT_VERSION)
             },
             update_progress: None,
-            update_auto_check_at: if prefs.auto_check_updates && !is_screenshot && cfg!(windows) {
+            update_auto_check_at: if prefs.auto_check_updates && !inert && cfg!(windows) {
                 Some(Instant::now() + Duration::from_secs(3))
             } else {
                 None
@@ -464,6 +508,8 @@ impl KeyManagerApp {
             next_toast_id: 100,
             undo_stack: Vec::new(),
             drag: None,
+            focus_search: false,
+            scroll_to_selected: false,
             exception_page: None,
             modifiers_page: None,
             options_page: None,
@@ -652,6 +698,7 @@ impl KeyManagerApp {
         }
         let dark = self.prefs.theme_mode.resolve_dark();
         let kind = self.prefs.material.kind;
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if self.last_failed_material != Some(kind) {
             self.last_failed_material = None;
         }
@@ -666,7 +713,13 @@ impl KeyManagerApp {
             if main_window_ready() {
                 let hwnd = find_main_hwnd_raw();
                 if hwnd != 0 {
-                    active = self.material_session.apply(hwnd, &self.prefs.material, dark);
+                    if self.corners_for != Some((hwnd, maximized)) {
+                        self.corners_for = Some((hwnd, maximized));
+                        round_window_corners(hwnd, !maximized);
+                    }
+                    active =
+                        self.material_session
+                            .apply(hwnd, &self.prefs.material, dark, maximized);
                     ready = self.material_session.is_ready();
                     if want_translucent && !active {
                         if self.last_failed_material != Some(kind) {
@@ -1032,6 +1085,13 @@ impl KeyManagerApp {
         if self.window_hidden {
             return;
         }
+        // 最大化/最小化的几何不作为下次启动的窗口大小
+        if ctx.input(|i| {
+            let v = i.viewport();
+            v.maximized == Some(true) || v.minimized == Some(true)
+        }) {
+            return;
+        }
         let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
         if let Some(rect) = inner {
             let size = [rect.width(), rect.height()];
@@ -1238,17 +1298,14 @@ impl KeyManagerApp {
             key_z,
             key_f,
         ) = input;
+        // 焦点在某个按钮上时，Enter 归按钮
+        let enter = enter && ctx.memory(|m| m.focused().is_none());
         let target_folder = self.selected_folder_id();
 
         if ctrl && key_z {
             self.undo();
         } else if ctrl && key_f {
-            // 聚焦搜索框由搜索框自身处理；这里仅提示
-            self.info_toast(if self.zh() {
-                "在顶部搜索框输入即可筛选动作。".into()
-            } else {
-                "Type in the search box above to filter actions.".into()
-            });
+            self.focus_search = true;
         } else if ins {
             if shift {
                 self.open_new_action(
@@ -1322,6 +1379,8 @@ impl KeyManagerApp {
             }
         } else if ctrl && key_v {
             self.paste_clipboard_node(target_folder);
+        } else {
+            self.handle_tree_keys(ctx);
         }
     }
 
@@ -1352,354 +1411,6 @@ impl KeyManagerApp {
 }
 
 impl KeyManagerApp {
-    // ------------------------------------------------------------ 侧边栏
-
-    fn render_sidebar(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-            ui.painter().rect_filled(rect, 9.0, pal.accent);
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(rect.center(), Vec2::splat(22.0)),
-                Icon::Keyboard,
-                Color32::WHITE,
-            );
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Dction")
-                        .size(15.0)
-                        .strong()
-                        .color(pal.text),
-                );
-                ui.label(
-                    RichText::new(if zh {
-                        "键鼠重映射"
-                    } else {
-                        "Key & mouse remapper"
-                    })
-                    .size(11.5)
-                    .color(pal.text_hint),
-                );
-            });
-        });
-        ui.add_space(18.0);
-
-        let (folders, actions) = self.config.active_profile().count_stats();
-        let clip_filled = self
-            .config
-            .extended_clipboard
-            .iter()
-            .filter(|s| !s.is_empty())
-            .count();
-        let items: [(Page, Icon, &str, Option<String>); 6] = [
-            (
-                Page::Actions,
-                Icon::Actions,
-                if zh { "动作" } else { "Actions" },
-                Some(format!("{}", folders + actions)),
-            ),
-            (
-                Page::Exceptions,
-                Icon::Shield,
-                if zh { "例外规则" } else { "Exceptions" },
-                Some(format!("{}", self.config.exceptions.len())),
-            ),
-            (
-                Page::Modifiers,
-                Icon::ModifierKey,
-                if zh {
-                    "自定义修饰键"
-                } else {
-                    "Modifiers"
-                },
-                None,
-            ),
-            (
-                Page::Clipboard,
-                Icon::Clipboard,
-                if zh { "扩展剪贴板" } else { "Clipboard" },
-                Some(format!("{clip_filled}/10")),
-            ),
-            (
-                Page::Logs,
-                Icon::Logs,
-                if zh { "日志" } else { "Logs" },
-                None,
-            ),
-            (
-                Page::Options,
-                Icon::Sliders,
-                if zh { "选项" } else { "Options" },
-                None,
-            ),
-        ];
-        for (page, icon, label, badge) in items {
-            if nav_item(ui, &pal, icon, label, self.page == page, badge.as_deref()).clicked()
-                && self.page != page
-            {
-                self.page = page;
-                self.mark_ui_state_dirty();
-                self.save_ui_state();
-            }
-            ui.add_space(4.0);
-        }
-
-        // 底部状态：监听状态 + 暂停开关（正常 top-down 计算间距，避免 bottom_up 撑高卡片）
-        let (hook_active, hook_err) = self
-            .engine
-            .state
-            .lock()
-            .map(|s| (s.hook_active, s.hook_error.clone()))
-            .unwrap_or((false, None));
-        let card_h = if hook_err.is_some() { 84.0 } else { 48.0 };
-        let gap = (ui.available_height() - card_h - 10.0).max(16.0);
-        ui.add_space(gap);
-        card_compact(ui, &pal, |ui| {
-            ui.horizontal(|ui| {
-                let (dot, text) = if self.config.paused {
-                    (
-                        crate::ui::theme::WARNING,
-                        if zh { "已暂停" } else { "Paused" },
-                    )
-                } else if hook_err.is_some() {
-                    (DANGER, if zh { "钩子异常" } else { "Hook error" })
-                } else if hook_active {
-                    (pal.success_text, if zh { "监听中" } else { "Listening" })
-                } else {
-                    (pal.text_hint, if zh { "就绪" } else { "Ready" })
-                };
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.5, dot);
-                ui.label(RichText::new(text).size(12.5).color(pal.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut running = !self.config.paused;
-                    if switch(ui, &pal, &mut running).changed() {
-                        self.config.paused = !running;
-                        self.persist_and_sync();
-                    }
-                });
-            });
-            if let Some(err) = hook_err {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(DANGER)).wrap());
-            }
-        });
-    }
-
-    // ------------------------------------------------------------ 页眉
-
-    fn render_header(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        let (title, desc) = match self.page {
-            Page::Actions => (
-                if zh { "动作" } else { "Actions" },
-                if zh {
-                    "触发键、菜单与自动化动作"
-                } else {
-                    "Triggers, menus and automation"
-                },
-            ),
-            Page::Exceptions => (
-                if zh { "例外规则" } else { "Exceptions" },
-                if zh {
-                    "限定动作在哪些程序中生效"
-                } else {
-                    "Limit where actions apply"
-                },
-            ),
-            Page::Modifiers => (
-                if zh {
-                    "自定义修饰键"
-                } else {
-                    "Custom modifiers"
-                },
-                if zh {
-                    "16 个槽位，把任意按键变成修饰键"
-                } else {
-                    "16 slots; turn any key into a modifier"
-                },
-            ),
-            Page::Clipboard => (
-                if zh {
-                    "扩展剪贴板"
-                } else {
-                    "Extended clipboard"
-                },
-                if zh {
-                    "10 个文本槽位（Windows 下本地 DPAPI 加密保存）"
-                } else {
-                    "10 text slots (DPAPI-encrypted on Windows)"
-                },
-            ),
-            Page::Logs => (
-                if zh { "日志" } else { "Logs" },
-                if zh {
-                    "最近的引擎活动"
-                } else {
-                    "Recent engine activity"
-                },
-            ),
-            Page::Options => (
-                if zh { "选项" } else { "Options" },
-                if zh {
-                    "外观、窗口行为与引擎参数"
-                } else {
-                    "Appearance, window behavior and engine settings"
-                },
-            ),
-        };
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(20.0).strong().color(pal.text));
-                ui.label(RichText::new(desc).size(12.5).color(pal.text_hint));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Din 风格 32×32 更多菜单按钮，与搜索框、新动作按钮水平基线对齐
-                let menu_id = ui.make_persistent_id("header_more_menu");
-                let is_open = ui.memory(|m| m.is_popup_open(menu_id));
-                let more_resp = icon_button(
-                    ui,
-                    &pal,
-                    Icon::More,
-                    true,
-                    is_open,
-                    if zh { "更多操作" } else { "More" },
-                );
-                if more_resp.clicked() {
-                    ui.memory_mut(|m| m.toggle_popup(menu_id));
-                }
-                egui::popup_below_widget(
-                    ui,
-                    menu_id,
-                    &more_resp,
-                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                    |ui| {
-                        ui.set_min_width(156.0);
-                        let mut close_popup = false;
-                        if ui
-                            .button(if zh { "导入配置…" } else { "Import…" })
-                            .clicked()
-                        {
-                            self.import_export_dialog =
-                                Some(ImportExportDialogState::new(false, false));
-                            close_popup = true;
-                        }
-                        if ui
-                            .button(if zh { "导出配置…" } else { "Export…" })
-                            .clicked()
-                        {
-                            self.import_export_dialog = Some(ImportExportDialogState::new(
-                                true,
-                                self.config.options.export_clipboard,
-                            ));
-                            close_popup = true;
-                        }
-                        ui.separator();
-                        if ui
-                            .button(if zh { "保存配置" } else { "Save config" })
-                            .clicked()
-                        {
-                            if self.persist_and_sync() {
-                                self.toast(
-                                    ToastKind::Success,
-                                    if zh {
-                                        "配置已保存".into()
-                                    } else {
-                                        "Config saved".into()
-                                    },
-                                    false,
-                                );
-                            }
-                            close_popup = true;
-                        }
-                        ui.separator();
-                        if ui
-                            .selectable_label(
-                                self.config.language == UiLanguage::Chinese,
-                                "简体中文",
-                            )
-                            .clicked()
-                        {
-                            self.config.language = UiLanguage::Chinese;
-                            self.persist_and_sync();
-                            close_popup = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                self.config.language == UiLanguage::English,
-                                "English",
-                            )
-                            .clicked()
-                        {
-                            self.config.language = UiLanguage::English;
-                            self.persist_and_sync();
-                            close_popup = true;
-                        }
-                        ui.separator();
-                        if ui
-                            .button(if zh {
-                                "关于 Dction"
-                            } else {
-                                "About Dction"
-                            })
-                            .clicked()
-                        {
-                            self.show_about = true;
-                            close_popup = true;
-                        }
-                        ui.separator();
-                        if ui.button(if zh { "退出" } else { "Quit" }).clicked() {
-                            let ctx = ui.ctx().clone();
-                            self.quit(&ctx);
-                            close_popup = true;
-                        }
-                        if close_popup {
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                    },
-                );
-                ui.add_space(6.0);
-                if self.page == Page::Actions {
-                    if button(
-                        ui,
-                        &pal,
-                        if zh { "+ 新动作" } else { "+ New action" },
-                        BtnKind::Primary,
-                    )
-                    .clicked()
-                    {
-                        let target = self.selected_folder_id();
-                        self.open_new_action(target, ActionKind::default_for_index(1));
-                    }
-                    ui.add_space(8.0);
-                    let mut query = self.search_query.clone();
-                    let resp = search_box(
-                        ui,
-                        &pal,
-                        &mut query,
-                        if zh {
-                            "搜索动作、触发键…"
-                        } else {
-                            "Search actions, triggers…"
-                        },
-                        240.0,
-                    );
-                    if resp.changed() {
-                        self.search_query = query;
-                    }
-                }
-            });
-        });
-        ui.add_space(14.0);
-    }
-
-    // ------------------------------------------------------------ 动作页
-
     fn rebuild_search_cache(&mut self) {
         let query = self.search_query.trim().to_lowercase();
         let stale = self.search_cache.as_ref().map_or(true, |c| {
@@ -1752,1393 +1463,6 @@ impl KeyManagerApp {
             visible,
             matched,
         });
-    }
-
-    fn render_actions_page(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        self.rebuild_search_cache();
-
-        // 配置文件行
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if zh { "配置文件" } else { "Profile" })
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_muted),
-            );
-            let options: Vec<(usize, String)> = self
-                .config
-                .profiles
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i, p.name.clone()))
-                .collect();
-            let mut sel = self.config.active_profile_idx;
-            if dropdown(ui, &pal, "main_profile_combo", &mut sel, &options, 210.0)
-                && sel != self.config.active_profile_idx
-            {
-                self.config.active_profile_idx = sel;
-                self.selected_node_id = self.config.active_profile().items.first().map(|n| n.id);
-                self.persist_and_sync();
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Plus,
-                true,
-                false,
-                if zh {
-                    "新建配置文件"
-                } else {
-                    "New profile"
-                },
-            )
-            .clicked()
-            {
-                self.profile_dialog = Some(ProfileDialogState {
-                    is_rename: false,
-                    name: format!("Profile {}", self.config.profiles.len() + 1),
-                    copy_current: false,
-                    status_msg: None,
-                });
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Pencil,
-                true,
-                false,
-                if zh {
-                    "重命名当前配置文件"
-                } else {
-                    "Rename profile"
-                },
-            )
-            .clicked()
-            {
-                self.profile_dialog = Some(ProfileDialogState {
-                    is_rename: true,
-                    name: self.config.active_profile().name.clone(),
-                    copy_current: false,
-                    status_msg: None,
-                });
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Trash,
-                self.config.profiles.len() > 1,
-                false,
-                if zh {
-                    "删除当前配置文件"
-                } else {
-                    "Delete profile"
-                },
-            )
-            .clicked()
-            {
-                self.confirm = Some(ConfirmAction::DeleteProfile);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (folders, actions) = self.config.active_profile().count_stats();
-                let mut text = if zh {
-                    format!("{folders} 个文件夹 · {actions} 个动作")
-                } else {
-                    format!("{folders} folders · {actions} actions")
-                };
-                if let Some(cache) = &self.search_cache {
-                    text = if zh {
-                        format!("找到 {} 个匹配", cache.matched.len())
-                    } else {
-                        format!("{} matches", cache.matched.len())
-                    };
-                }
-                ui.label(RichText::new(text).size(12.0).color(pal.text_hint));
-            });
-        });
-        ui.add_space(10.0);
-
-        // 工具栏行
-        let target_folder = self.selected_folder_id();
-        let has_sel = self.selected_node_id.is_some();
-        let sel_is_separator = self.selected_node_id.map_or(false, |id| {
-            find_node(&self.config.active_profile().items, id)
-                .map_or(false, |n| n.kind.is_separator())
-        });
-        let has_items = !self.config.active_profile().items.is_empty();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Plus,
-                true,
-                false,
-                if zh {
-                    "插入动作 (Insert)"
-                } else {
-                    "Insert action (Insert)"
-                },
-            )
-            .clicked()
-            {
-                self.open_new_action(target_folder, ActionKind::default_for_index(1));
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::FolderPlus,
-                true,
-                false,
-                if zh {
-                    "插入弹出菜单/文件夹 (Shift+Insert)"
-                } else {
-                    "Insert folder/menu (Shift+Insert)"
-                },
-            )
-            .clicked()
-            {
-                self.open_new_action(
-                    target_folder,
-                    ActionKind::PopupMenu {
-                        focus_menu: true,
-                        position: MenuPosition::default(),
-                    },
-                );
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Separator,
-                true,
-                false,
-                if zh {
-                    "插入菜单分隔符 (Alt+Insert)"
-                } else {
-                    "Insert separator (Alt+Insert)"
-                },
-            )
-            .clicked()
-            {
-                self.open_new_separator(target_folder);
-            }
-            toolbar_divider(ui, &pal);
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Pencil,
-                has_sel && !sel_is_separator,
-                false,
-                if zh {
-                    "修改动作 (Enter)"
-                } else {
-                    "Edit action (Enter)"
-                },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    self.open_edit_action(id);
-                }
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Play,
-                has_sel && !sel_is_separator,
-                false,
-                if zh { "立即测试执行" } else { "Test run" },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    self.test_run(id);
-                }
-            }
-            toolbar_divider(ui, &pal);
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Copy,
-                has_sel,
-                false,
-                if zh {
-                    "复制 (Ctrl+C)"
-                } else {
-                    "Copy (Ctrl+C)"
-                },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    if let Some(n) = find_node(&self.config.active_profile().items, id) {
-                        self.clipboard_node = Some(n.clone());
-                    }
-                }
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Cut,
-                has_sel,
-                false,
-                if zh {
-                    "剪切 (Ctrl+X)"
-                } else {
-                    "Cut (Ctrl+X)"
-                },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    let name = find_node(&self.config.active_profile().items, id)
-                        .map(|n| n.name.clone())
-                        .unwrap_or_default();
-                    self.push_undo(if zh {
-                        format!("剪切“{name}”")
-                    } else {
-                        format!("Cut \"{name}\"")
-                    });
-                    if let Some(n) = remove_node(&mut self.config.active_profile_mut().items, id) {
-                        self.clipboard_node = Some(n);
-                        self.selected_node_id = None;
-                        self.persist_and_sync();
-                    }
-                }
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Paste,
-                self.clipboard_node.is_some(),
-                false,
-                if zh {
-                    "粘贴 (Ctrl+V)"
-                } else {
-                    "Paste (Ctrl+V)"
-                },
-            )
-            .clicked()
-            {
-                self.paste_clipboard_node(target_folder);
-            }
-            toolbar_divider(ui, &pal);
-            if icon_button(
-                ui,
-                &pal,
-                Icon::ChevronDown,
-                has_sel,
-                false,
-                if zh {
-                    "下移 (Ctrl+↓)"
-                } else {
-                    "Move down (Ctrl+Down)"
-                },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    if move_node(&mut self.config.active_profile_mut().items, id, 1) {
-                        self.persist_and_sync();
-                    }
-                }
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::ChevronUp,
-                has_sel,
-                false,
-                if zh {
-                    "上移 (Ctrl+↑)"
-                } else {
-                    "Move up (Ctrl+Up)"
-                },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    if move_node(&mut self.config.active_profile_mut().items, id, -1) {
-                        self.persist_and_sync();
-                    }
-                }
-            }
-            toolbar_divider(ui, &pal);
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Trash,
-                has_sel,
-                false,
-                if zh {
-                    "删除选中项 (Del)"
-                } else {
-                    "Delete (Del)"
-                },
-            )
-            .clicked()
-            {
-                if let Some(id) = self.selected_node_id {
-                    self.delete_node(id);
-                }
-            }
-            if icon_button(
-                ui,
-                &pal,
-                Icon::Close,
-                has_items,
-                false,
-                if zh {
-                    "清空当前配置 (Ctrl+Del)"
-                } else {
-                    "Delete all (Ctrl+Del)"
-                },
-            )
-            .clicked()
-            {
-                self.confirm = Some(ConfirmAction::DeleteAll);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let copy_label = if zh {
-                    "复制配置为文件夹"
-                } else {
-                    "Copy profile as folder"
-                };
-                if ui.available_width() >= 150.0 {
-                    if button(ui, &pal, copy_label, BtnKind::Ghost).clicked() {
-                        self.copy_entire_profile_as_folder();
-                    }
-                } else if icon_button(ui, &pal, Icon::FolderPlus, true, false, copy_label).clicked()
-                {
-                    self.copy_entire_profile_as_folder();
-                }
-            });
-        });
-        ui.add_space(10.0);
-
-        self.render_action_tree(ui);
-    }
-
-    fn test_run(&mut self, id: u64) {
-        if let Some(node) = find_node(&self.config.active_profile().items, id).cloned() {
-            let name = node.name.clone();
-            self.engine.execute_node_async(node);
-            let zh = self.zh();
-            self.info_toast(if zh {
-                format!("已测试执行：{name}")
-            } else {
-                format!("Executed: {name}")
-            });
-        }
-    }
-
-    fn render_action_tree(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        let user_mod_names = self.config.user_mod_names();
-        let mut cmds: Vec<TreeCommand> = Vec::new();
-        let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos());
-        let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
-        let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-        if esc {
-            self.drag = None;
-        }
-        let drag_id = self.drag.as_ref().map(|d| d.id);
-        let mut new_drop_target: Option<(u64, DropPos)> = None;
-
-        card(ui, &pal, |ui| {
-            let avail_h = ui.available_height();
-            egui::ScrollArea::vertical()
-                .id_salt("action_tree_scroll")
-                .max_height(avail_h.max(180.0))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    padded_scroll_content(ui, 8.0, |ui| {
-                        // 迭代展平可见行（借用渲染，不克隆树；深度上限防栈溢出）
-                        let rows = flatten_visible(
-                            &self.config.active_profile().items,
-                            self.search_cache.as_ref(),
-                        );
-                        if rows.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(36.0);
-                                ui.label(
-                                    RichText::new(if self.search_cache.is_some() {
-                                        if zh {
-                                            "没有匹配的动作"
-                                        } else {
-                                            "No matching actions"
-                                        }
-                                    } else if zh {
-                                        "暂无动作"
-                                    } else {
-                                        "No actions yet"
-                                    })
-                                    .size(15.0)
-                                    .strong()
-                                    .color(pal.text),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(if zh {
-                                        "点击右上角“新动作”，或双击下方区域添加。"
-                                    } else {
-                                        "Click New action, or double-click below to add one."
-                                    })
-                                    .size(12.5)
-                                    .color(pal.text_hint),
-                                );
-                                ui.add_space(28.0);
-                            });
-                        }
-                        for (node, depth) in &rows {
-                            let (cmd, drop) = render_tree_row(
-                                ui,
-                                node,
-                                *depth,
-                                self.selected_node_id,
-                                &self.config,
-                                &user_mod_names,
-                                &pal,
-                                zh,
-                                drag_id,
-                                pointer_pos,
-                            );
-                            cmds.extend(cmd);
-                            if drop.is_some() {
-                                new_drop_target = drop;
-                            }
-                        }
-                        // 底部双击添加占位
-                        ui.add_space(4.0);
-                        let width = ui.available_width();
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, 8.0, pal.hover);
-                            }
-                            ui.painter().text(
-                                Pos2::new(rect.left() + 14.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                if zh {
-                                    "双击此处添加新动作"
-                                } else {
-                                    "Double-click to add an action"
-                                },
-                                FontId::proportional(12.5),
-                                pal.text_hint,
-                            );
-                        }
-                        if resp.double_clicked() {
-                            cmds.push(TreeCommand::AddChildAction(u64::MAX));
-                        }
-                    });
-                });
-        });
-
-        // 拖拽开始（行渲染时写入 egui 临时数据）
-        if self.drag.is_none() {
-            if let Some(id) = ui
-                .ctx()
-                .data_mut(|d| d.remove_temp::<u64>(egui::Id::new("km_drag_start")))
-            {
-                self.drag = Some(DragState { id, target: None });
-            }
-        }
-        // 拖拽落点更新与释放应用
-        if let Some(drag) = &mut self.drag {
-            if new_drop_target.is_some() {
-                drag.target = new_drop_target;
-            }
-        }
-        if pointer_released {
-            if let Some(drag) = self.drag.take() {
-                if let Some((target_id, pos)) = drag.target {
-                    if target_id != drag.id
-                        && !is_descendant(&self.config.active_profile().items, drag.id, target_id)
-                    {
-                        if move_node_to(
-                            &mut self.config.active_profile_mut().items,
-                            drag.id,
-                            target_id,
-                            pos,
-                        ) {
-                            self.persist_and_sync();
-                        }
-                    }
-                }
-            }
-        }
-
-        for cmd in cmds {
-            match cmd {
-                TreeCommand::Select(id) => {
-                    self.selected_node_id = Some(id);
-                    self.mark_ui_state_dirty();
-                }
-                TreeCommand::ToggleExpand(id) => {
-                    if let Some(n) = find_node_mut(&mut self.config.active_profile_mut().items, id)
-                    {
-                        n.expanded = !n.expanded;
-                    }
-                    self.config_version += 1;
-                    self.persist_and_sync();
-                }
-                TreeCommand::ToggleEnabled(id, en) => {
-                    if let Some(n) = find_node_mut(&mut self.config.active_profile_mut().items, id)
-                    {
-                        n.enabled = en;
-                    }
-                    self.persist_and_sync();
-                }
-                TreeCommand::Edit(id) => self.open_edit_action(id),
-                TreeCommand::TestRun(id) => self.test_run(id),
-                TreeCommand::MoveUp(id) => {
-                    if move_node(&mut self.config.active_profile_mut().items, id, -1) {
-                        self.persist_and_sync();
-                    }
-                }
-                TreeCommand::MoveDown(id) => {
-                    if move_node(&mut self.config.active_profile_mut().items, id, 1) {
-                        self.persist_and_sync();
-                    }
-                }
-                TreeCommand::Delete(id) => self.delete_node(id),
-                TreeCommand::AddChildAction(pid) => {
-                    if pid == u64::MAX {
-                        self.open_new_action(None, ActionKind::default_for_index(1));
-                    } else {
-                        self.open_new_action(Some(pid), ActionKind::default_for_index(1));
-                    }
-                }
-                TreeCommand::AddChildFolder(pid) => {
-                    self.open_new_action(
-                        Some(pid),
-                        ActionKind::PopupMenu {
-                            focus_menu: true,
-                            position: MenuPosition::default(),
-                        },
-                    );
-                }
-                TreeCommand::AddChildSeparator(pid) => self.open_new_separator(Some(pid)),
-                TreeCommand::Cut(id) => {
-                    let name = find_node(&self.config.active_profile().items, id)
-                        .map(|n| n.name.clone())
-                        .unwrap_or_default();
-                    self.push_undo(if zh {
-                        format!("剪切“{name}”")
-                    } else {
-                        format!("Cut \"{name}\"")
-                    });
-                    if let Some(n) = remove_node(&mut self.config.active_profile_mut().items, id) {
-                        self.clipboard_node = Some(n);
-                        self.selected_node_id = None;
-                        self.persist_and_sync();
-                    }
-                }
-                TreeCommand::Copy(id) => {
-                    if let Some(n) = find_node(&self.config.active_profile().items, id) {
-                        self.clipboard_node = Some(n.clone());
-                    }
-                }
-                TreeCommand::PasteInto(pid) => self.paste_clipboard_node(pid),
-            }
-        }
-    }
-
-    // ------------------------------------------------------------ 其它页面
-
-    fn render_exceptions_page(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        let avail_h = ui.available_height().max(300.0);
-        let inner_card_h = (avail_h - 34.0).max(240.0);
-        ui.horizontal_top(|ui| {
-            // 左：规则列表
-            ui.vertical(|ui| {
-                ui.set_width(240.0);
-                card(ui, &pal, |ui| {
-                    ui.set_min_height(inner_card_h);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if zh { "全部规则" } else { "All rules" })
-                                .size(12.5)
-                                .strong()
-                                .color(pal.text_muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                &pal,
-                                Icon::Plus,
-                                true,
-                                false,
-                                if zh {
-                                    "新建例外规则"
-                                } else {
-                                    "New exception"
-                                },
-                            )
-                            .clicked()
-                            {
-                                let id = self.config.alloc_id();
-                                self.exception_page = Some(ExceptionDialogState::new_rule(id));
-                            }
-                        });
-                    });
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("exceptions_list_scroll")
-                        .max_height((inner_card_h - 46.0).max(160.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            padded_scroll_content(ui, 6.0, |ui| {
-                                if self.config.exceptions.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(if zh {
-                                                "暂无例外规则。新建一条，把动作限定到特定程序。"
-                                            } else {
-                                                "No exceptions yet. Create one to scope actions to specific apps."
-                                            })
-                                            .size(12.5)
-                                            .color(pal.text_hint),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                let editing_id = self.exception_page.as_ref().map(|s| s.rule.id);
-                                for rule in self.config.exceptions.clone() {
-                                    let selected = editing_id == Some(rule.id);
-                                    let width = ui.available_width();
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
-                                    if ui.is_rect_visible(rect) {
-                                        if selected {
-                                            ui.painter().rect_filled(rect, 9.0, pal.active_bg);
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_filled(rect, 9.0, pal.hover);
-                                        }
-                                        paint_icon(
-                                            ui.painter(),
-                                            Rect::from_center_size(
-                                                Pos2::new(rect.left() + 18.0, rect.center().y),
-                                                Vec2::splat(18.0),
-                                            ),
-                                            Icon::Shield,
-                                            if selected { pal.accent } else { pal.text_muted },
-                                        );
-                                        ui.painter().text(
-                                            Pos2::new(rect.left() + 36.0, rect.center().y - 8.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            &rule.name,
-                                            FontId::proportional(13.0),
-                                            pal.text,
-                                        );
-                                        ui.painter().text(
-                                            Pos2::new(rect.left() + 36.0, rect.center().y + 10.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            if zh {
-                                                format!("{} 个条目", rule.entries.len())
-                                            } else {
-                                                format!("{} entries", rule.entries.len())
-                                            },
-                                            FontId::proportional(11.5),
-                                            pal.text_hint,
-                                        );
-                                    }
-                                    if resp.clicked() {
-                                        self.exception_page =
-                                            Some(ExceptionDialogState::edit_rule(rule.clone()));
-                                    }
-                                }
-                            });
-                        });
-                });
-            });
-            ui.add_space(14.0);
-            // 右：编辑器
-            ui.vertical(|ui| {
-                let width = ui.available_width();
-                ui.set_width(width);
-                if self.exception_page.is_none() {
-                    if let Some(first) = self.config.exceptions.first().cloned() {
-                        self.exception_page = Some(ExceptionDialogState::edit_rule(first));
-                    }
-                }
-                if let Some(mut st) = self.exception_page.take() {
-                    let is_existing = self.config.exceptions.iter().any(|e| e.id == st.rule.id);
-                    card(ui, &pal, |ui| {
-                        ui.set_min_height(inner_card_h);
-                        egui::ScrollArea::vertical()
-                            .id_salt("exception_editor_scroll")
-                            .max_height((inner_card_h - 62.0).max(160.0))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                padded_scroll_content(ui, 10.0, |ui| {
-                                    render_exception_editor(ui, &mut st, &pal, zh);
-                                });
-                            });
-                        ui.add_space(12.0);
-                        divider(ui, &pal);
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if is_existing
-                                && button(
-                                    ui,
-                                    &pal,
-                                    if zh { "删除规则" } else { "Delete rule" },
-                                    BtnKind::Danger,
-                                )
-                                .clicked()
-                            {
-                                self.confirm = Some(ConfirmAction::DeleteException(st.rule.id));
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if button(
-                                        ui,
-                                        &pal,
-                                        if zh { "保存规则" } else { "Save rule" },
-                                        BtnKind::Primary,
-                                    )
-                                    .clicked()
-                                    {
-                                        match validate_exception(&st, &self.config, zh) {
-                                            Ok(()) => {
-                                                if let Some(existing) = self
-                                                    .config
-                                                    .exceptions
-                                                    .iter_mut()
-                                                    .find(|e| e.id == st.rule.id)
-                                                {
-                                                    *existing = st.rule.clone();
-                                                } else {
-                                                    self.config.exceptions.push(st.rule.clone());
-                                                }
-                                                st.editing_id = Some(st.rule.id);
-                                                st.status_msg = None;
-                                                self.persist_and_sync();
-                                                self.toast(
-                                                    ToastKind::Success,
-                                                    if zh {
-                                                        "例外规则已保存".into()
-                                                    } else {
-                                                        "Exception saved".into()
-                                                    },
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => st.status_msg = Some(e),
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    });
-                    self.exception_page = Some(st);
-                } else {
-                    card(ui, &pal, |ui| {
-                        ui.set_min_height(inner_card_h);
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(30.0);
-                            ui.label(
-                                RichText::new(if zh {
-                                    "选择左侧规则，或新建一条例外规则。"
-                                } else {
-                                    "Select a rule, or create a new exception."
-                                })
-                                .size(13.5)
-                                .color(pal.text_muted),
-                            );
-                            ui.add_space(14.0);
-                            if button(
-                                ui,
-                                &pal,
-                                if zh {
-                                    "+ 新建例外规则"
-                                } else {
-                                    "+ New exception"
-                                },
-                                BtnKind::Primary,
-                            )
-                            .clicked()
-                            {
-                                let id = self.config.alloc_id();
-                                self.exception_page = Some(ExceptionDialogState::new_rule(id));
-                            }
-                            ui.add_space(30.0);
-                        });
-                    });
-                }
-            });
-        });
-    }
-
-    fn render_modifiers_page(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        if self.modifiers_page.is_none() {
-            self.modifiers_page = Some(UserModifiersDialogState::from_config(&self.config));
-        }
-        let mut st = self.modifiers_page.take().unwrap();
-        egui::ScrollArea::vertical()
-            .id_salt("modifiers_page_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 10.0, |ui| {
-                    card(ui, &pal, |ui| {
-                        render_modifiers_editor(ui, &mut st, &self.engine, &pal, zh);
-                        ui.add_space(14.0);
-                        divider(ui, &pal);
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if button(
-                                ui,
-                                &pal,
-                                if zh { "重置" } else { "Reset" },
-                                BtnKind::Secondary,
-                            )
-                            .clicked()
-                            {
-                                stop_modifier_capture(&mut st, &self.engine);
-                                st = UserModifiersDialogState::from_config(&self.config);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if button(
-                                        ui,
-                                        &pal,
-                                        if zh { "应用" } else { "Apply" },
-                                        BtnKind::Primary,
-                                    )
-                                    .clicked()
-                                    {
-                                        match validate_modifiers(&st.slots, zh) {
-                                            Ok(()) => {
-                                                stop_modifier_capture(&mut st, &self.engine);
-                                                self.config.user_modifiers = st.slots.clone();
-                                                self.config.user_modifiers_auto_name = st.auto_name;
-                                                st.status_msg = None;
-                                                self.persist_and_sync();
-                                                self.toast(
-                                                    ToastKind::Success,
-                                                    if zh {
-                                                        "自定义修饰键已应用".into()
-                                                    } else {
-                                                        "Modifiers applied".into()
-                                                    },
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => st.status_msg = Some(e),
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    });
-                });
-            });
-        self.modifiers_page = Some(st);
-    }
-
-    fn render_clipboard_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let pal = self.palette;
-        let zh = self.zh();
-        // 防抖保存：停顿 800ms 后落盘，不每字符写盘
-        if let Some(deadline) = self.clipboard_save_deadline {
-            if Instant::now() >= deadline {
-                self.clipboard_save_deadline = None;
-                self.persist_and_sync();
-            } else {
-                ctx.request_repaint_after(deadline - Instant::now());
-            }
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("clipboard_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 10.0, |ui| {
-                    banner(
-                        ui,
-                        &pal,
-                        BannerKind::Warn,
-                        if zh {
-                            "扩展剪贴板在 Windows 下使用 DPAPI 本地加密保存，导出时默认不包含；如主动开启导出剪贴板，备份文件将以明文写入。仍建议避免长期存放密码等敏感内容。"
-                        } else {
-                            "Clipboard slots are DPAPI-encrypted locally on Windows and excluded from export by default; enabling clipboard export writes them in plain text. Avoid storing passwords or secrets here."
-                        },
-                    );
-                    ui.add_space(12.0);
-                    card(ui, &pal, |ui| {
-                        for i in 0..self.config.extended_clipboard.len() {
-                            ui.horizontal(|ui| {
-                                fixed_badge(
-                                    ui,
-                                    &pal,
-                                    &format!("#{:02}", i + 1),
-                                    pal.text_muted,
-                                    pal.key_bg,
-                                    40.0,
-                                );
-                                let mut text = self.config.extended_clipboard[i].clone();
-                                let width = (ui.available_width() - 124.0).max(180.0);
-                                let resp = text_input(
-                                    ui,
-                                    &pal,
-                                    &mut text,
-                                    if zh { "（空）" } else { "(empty)" },
-                                    width,
-                                );
-                                if resp.changed() {
-                                    self.config.extended_clipboard[i] = text;
-                                    self.clipboard_save_deadline =
-                                        Some(Instant::now() + Duration::from_millis(800));
-                                }
-                                if resp.lost_focus() && self.clipboard_save_deadline.is_some() {
-                                    self.clipboard_save_deadline = None;
-                                    self.persist_and_sync();
-                                }
-                                if icon_button(
-                                    ui,
-                                    &pal,
-                                    Icon::Copy,
-                                    !self.config.extended_clipboard[i].is_empty(),
-                                    false,
-                                    if zh {
-                                        "复制到系统剪贴板"
-                                    } else {
-                                        "Copy to system clipboard"
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    let content = self.config.extended_clipboard[i].clone();
-                                    if crate::win_engine::set_clipboard_text(&content) {
-                                        self.info_toast(if zh {
-                                            format!("槽位 #{} 已复制", i + 1)
-                                        } else {
-                                            format!("Slot #{} copied", i + 1)
-                                        });
-                                    } else {
-                                        self.error_toast(if zh {
-                                            "写入系统剪贴板失败。".into()
-                                        } else {
-                                            "Failed to write to the system clipboard.".into()
-                                        });
-                                    }
-                                }
-                                if icon_button(
-                                    ui,
-                                    &pal,
-                                    Icon::Paste,
-                                    true,
-                                    false,
-                                    if zh {
-                                        "从系统剪贴板填入"
-                                    } else {
-                                        "Fill from system clipboard"
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    match crate::win_engine::get_clipboard_text() {
-                                        Some(text) => {
-                                            self.config.extended_clipboard[i] = text;
-                                            self.persist_and_sync();
-                                        }
-                                        None => {
-                                            self.error_toast(if zh {
-                                                "系统剪贴板为空或无文本。".into()
-                                            } else {
-                                                "System clipboard has no text.".into()
-                                            });
-                                        }
-                                    }
-                                }
-                                if icon_button(
-                                    ui,
-                                    &pal,
-                                    Icon::Close,
-                                    !self.config.extended_clipboard[i].is_empty(),
-                                    false,
-                                    if zh { "清空槽位" } else { "Clear slot" },
-                                )
-                                .clicked()
-                                {
-                                    self.config.extended_clipboard[i].clear();
-                                    self.persist_and_sync();
-                                }
-                            });
-                            if i + 1 < self.config.extended_clipboard.len() {
-                                ui.add_space(4.0);
-                                divider(ui, &pal);
-                                ui.add_space(4.0);
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_logs_page(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        ui.horizontal(|ui| {
-            if button(
-                ui,
-                &pal,
-                if zh { "清空日志" } else { "Clear logs" },
-                BtnKind::Secondary,
-            )
-            .clicked()
-            {
-                self.logs.clear();
-                self.logs.shrink_to_fit();
-            }
-            if button_enabled(
-                ui,
-                &pal,
-                if zh { "复制全部" } else { "Copy all" },
-                BtnKind::Ghost,
-                !self.logs.is_empty(),
-            )
-            .clicked()
-            {
-                let all = self
-                    .logs
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if crate::win_engine::set_clipboard_text(&all) {
-                    self.info_toast(if zh {
-                        "日志已复制".into()
-                    } else {
-                        "Logs copied".into()
-                    });
-                } else {
-                    self.error_toast(if zh {
-                        "写入系统剪贴板失败。".into()
-                    } else {
-                        "Failed to write to the system clipboard.".into()
-                    });
-                }
-            }
-        });
-        ui.add_space(10.0);
-        card(ui, &pal, |ui| {
-            let avail_h = ui.available_height().max(180.0);
-            egui::ScrollArea::vertical()
-                .id_salt("logs_scroll")
-                .max_height(avail_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    padded_scroll_content(ui, 10.0, |ui| {
-                        if self.logs.is_empty() {
-                            ui.label(
-                                RichText::new(if zh {
-                                    "暂无日志。"
-                                } else {
-                                    "No logs yet."
-                                })
-                                .size(13.0)
-                                .color(pal.text_hint),
-                            );
-                        }
-                        for line in &self.logs {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(line)
-                                        .size(12.0)
-                                        .monospace()
-                                        .color(pal.text_muted),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(2.0);
-                        }
-                    });
-                });
-        });
-    }
-
-    fn render_options_page(&mut self, ui: &mut Ui) {
-        let pal = self.palette;
-        let zh = self.zh();
-        if self.options_page.is_none() {
-            self.options_page = Some(OptionsDialogState::from_config(&self.config));
-        }
-        let mut st = self.options_page.take().unwrap();
-        let prefs_before = self.prefs;
-        let footer_h = 56.0;
-        let scroll_h = (ui.available_height() - footer_h - 10.0).max(160.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt("options_page_scroll")
-            .max_height(scroll_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                padded_scroll_content(ui, 10.0, |ui| {
-                    if let Some(msg) = st.status_msg.clone() {
-                        banner(ui, &pal, BannerKind::Error, &msg);
-                        ui.add_space(10.0);
-                    }
-                    card(ui, &pal, |ui| {
-                        section_title(ui, &pal, if zh { "语言" } else { "Language" });
-                        let mut lang = self.config.language;
-                        setting_row_min_ctrl(
-                            ui,
-                            &pal,
-                            if zh {
-                                "界面语言"
-                            } else {
-                                "Interface language"
-                            },
-                            None,
-                            180.0,
-                            |ui| {
-                                segmented(
-                                    ui,
-                                    &pal,
-                                    &mut lang,
-                                    &[
-                                        (UiLanguage::Chinese, "简体中文"),
-                                        (UiLanguage::English, "English"),
-                                    ],
-                                );
-                            },
-                        );
-                        if lang != self.config.language {
-                            self.config.language = lang;
-                            self.persist_and_sync();
-                        }
-                        divider(ui, &pal);
-                        ui.add_space(8.0);
-                        let mat_status = self.material_session.status_text(zh);
-                        let supports_style = self.material_session.supports_glass_style();
-                        render_appearance_section_with_status(
-                            ui,
-                            &mut self.prefs,
-                            &pal,
-                            zh,
-                            &mat_status,
-                            supports_style,
-                        );
-                    });
-                    ui.add_space(12.0);
-                    card(ui, &pal, |ui| {
-                        render_general_and_recording_section(ui, &mut st, &pal, zh);
-                    });
-                    ui.add_space(12.0);
-                    card(ui, &pal, |ui| {
-                        render_delays_and_remapping_section(ui, &mut st, &pal, zh);
-                    });
-                    ui.add_space(12.0);
-                    let mut req_check = false;
-                    let mut req_install = false;
-                    let mut open_url: Option<String> = None;
-                    card(ui, &pal, |ui| {
-                        section_title(ui, &pal, if zh { "软件更新" } else { "Software Updates" });
-                        let version_desc = if zh {
-                            format!(
-                                "当前版本 v{} · 通道：{}",
-                                updater::CURRENT_VERSION,
-                                updater::GITHUB_REPO
-                            )
-                        } else {
-                            format!(
-                                "Current v{} · Channel: {}",
-                                updater::CURRENT_VERSION,
-                                updater::GITHUB_REPO
-                            )
-                        };
-                        setting_row_min_ctrl(
-                            ui,
-                            &pal,
-                            &self.update_status,
-                            Some(&version_desc),
-                            280.0,
-                            |ui| {
-                                if let Some(info) = &self.update_available {
-                                    if !self.update_downloading {
-                                        if button(
-                                            ui,
-                                            &pal,
-                                            if zh { "立即更新" } else { "Update now" },
-                                            BtnKind::Primary,
-                                        )
-                                        .clicked()
-                                        {
-                                            req_install = true;
-                                        }
-                                        ui.add_space(6.0);
-                                        if button(
-                                            ui,
-                                            &pal,
-                                            if zh { "查看发布页" } else { "Release page" },
-                                            BtnKind::Secondary,
-                                        )
-                                        .clicked()
-                                        {
-                                            open_url = Some(info.release_url.clone());
-                                        }
-                                    }
-                                } else {
-                                    let label = if self.update_checking {
-                                        if zh { "正在检查…" } else { "Checking…" }
-                                    } else if zh {
-                                        "检查更新"
-                                    } else {
-                                        "Check updates"
-                                    };
-                                    if ui
-                                        .add_enabled_ui(
-                                            !self.update_checking && !self.update_downloading,
-                                            |ui| button(ui, &pal, label, BtnKind::Secondary),
-                                        )
-                                        .inner
-                                        .clicked()
-                                    {
-                                        req_check = true;
-                                    }
-                                }
-                            },
-                        );
-                        if let Some(p) = &self.update_progress {
-                            ui.add_space(6.0);
-                            let frac = p
-                                .total
-                                .filter(|&t| t > 0)
-                                .map(|t| (p.downloaded as f32 / t as f32).clamp(0.0, 1.0))
-                                .unwrap_or(0.0);
-                            let mut bar = egui::ProgressBar::new(frac).desired_width(ui.available_width());
-                            if p.total.is_none() || p.total == Some(0) {
-                                bar = bar.animate(true);
-                            }
-                            ui.add(bar);
-                        }
-                        if let Some(info) = &self.update_available {
-                            let notes = info.notes.trim();
-                            if !notes.is_empty() {
-                                ui.add_space(6.0);
-                                let preview: String = notes.chars().take(240).collect();
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(preview).size(12.0).color(pal.text_hint),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        }
-                        divider(ui, &pal);
-                        let mut auto_check = self.prefs.auto_check_updates;
-                        switch_row(
-                            ui,
-                            &pal,
-                            if zh {
-                                "启动时自动检查更新"
-                            } else {
-                                "Check for updates on startup"
-                            },
-                            Some(if zh {
-                                "启动后静默检查 GitHub Releases，发现新版本时提示"
-                            } else {
-                                "Silently checks GitHub Releases after launch"
-                            }),
-                            &mut auto_check,
-                        );
-                        self.prefs.auto_check_updates = auto_check;
-                    });
-                    if req_check {
-                        let ctx = ui.ctx().clone();
-                        self.start_update_check(&ctx, false);
-                    }
-                    if req_install {
-                        let ctx = ui.ctx().clone();
-                        self.start_update_download(&ctx);
-                    }
-                    if let Some(url) = open_url {
-                        updater::open_release_page(&url);
-                    }
-                });
-            });
-
-        ui.add_space(10.0);
-        card_compact(ui, &pal, |ui| {
-            ui.horizontal(|ui| {
-                if button(
-                    ui,
-                    &pal,
-                    if zh { "导入配置…" } else { "Import…" },
-                    BtnKind::Secondary,
-                )
-                .clicked()
-                {
-                    self.import_export_dialog = Some(ImportExportDialogState::new(false, false));
-                }
-                if button(
-                    ui,
-                    &pal,
-                    if zh { "导出配置…" } else { "Export…" },
-                    BtnKind::Secondary,
-                )
-                .clicked()
-                {
-                    self.import_export_dialog = Some(ImportExportDialogState::new(
-                        true,
-                        self.config.options.export_clipboard,
-                    ));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if button(
-                        ui,
-                        &pal,
-                        if zh { "保存选项" } else { "Save options" },
-                        BtnKind::Primary,
-                    )
-                    .clicked()
-                    {
-                        if try_apply_options(&mut st, zh) {
-                            self.config.options = st.opts.clone();
-                            if self.persist_and_sync() {
-                                self.toast(
-                                    ToastKind::Success,
-                                    if zh {
-                                        "选项已保存".into()
-                                    } else {
-                                        "Options saved".into()
-                                    },
-                                    false,
-                                );
-                            }
-                        }
-                    }
-                    ui.add_space(8.0);
-                    if button(
-                        ui,
-                        &pal,
-                        if zh { "重置" } else { "Reset" },
-                        BtnKind::Secondary,
-                    )
-                    .clicked()
-                    {
-                        st = OptionsDialogState::from_config(&self.config);
-                    }
-                });
-            });
-        });
-
-        if self.prefs != prefs_before {
-            self.mark_ui_state_dirty();
-            self.save_ui_state();
-        }
-        self.options_page = Some(st);
     }
 
     // ------------------------------------------------------------ 模态
@@ -3353,7 +1677,7 @@ impl KeyManagerApp {
         }
 
         if let Some(mut menu) = self.popup_menu.take() {
-            match show_popup_menu(ctx, &mut menu, &pal, zh) {
+            match show_popup_menu(ctx, &mut menu, &pal, &self.prefs.material, zh) {
                 None => self.popup_menu = Some(menu),
                 Some(None) => {}
                 Some(Some(chosen)) => {
@@ -3662,36 +1986,7 @@ impl eframe::App for KeyManagerApp {
         self.handle_main_shortcuts(ctx);
 
         let pal = self.palette;
-        egui::SidePanel::left("sidebar")
-            .exact_width(224.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(pal.sidebar)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
-            )
-            .show(ctx, |ui| {
-                self.render_sidebar(ui);
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(pal.canvas)
-                    .inner_margin(egui::Margin::symmetric(24.0, 18.0)),
-            )
-            .show(ctx, |ui| {
-                self.render_header(ui);
-                match self.page {
-                    Page::Actions => self.render_actions_page(ui),
-                    Page::Exceptions => self.render_exceptions_page(ui),
-                    Page::Modifiers => self.render_modifiers_page(ui),
-                    Page::Clipboard => self.render_clipboard_page(ui, ctx),
-                    Page::Logs => self.render_logs_page(ui),
-                    Page::Options => self.render_options_page(ui),
-                }
-            });
+        self.render_shell(ctx);
 
         self.render_modals(ctx);
 
@@ -3720,6 +2015,7 @@ impl eframe::App for KeyManagerApp {
             self.undo();
         }
 
+        self.handle_window_edges(ctx);
         self.handle_screenshot_lifecycle(ctx);
     }
 
@@ -3758,17 +2054,6 @@ impl eframe::App for KeyManagerApp {
     }
 }
 
-fn toolbar_divider(ui: &mut Ui, pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 24.0), Sense::hover());
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.center().x, rect.top() + 3.0),
-            Pos2::new(rect.center().x, rect.bottom() - 3.0),
-        ],
-        Stroke::new(1.0_f32, pal.divider),
-    );
-}
-
 /// 迭代展平可见行；搜索时仅显示匹配+祖先路径并自动展开。
 fn flatten_visible<'a>(
     items: &'a [ActionNode],
@@ -3796,399 +2081,6 @@ fn flatten_visible<'a>(
         }
     }
     rows
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_tree_row(
-    ui: &mut Ui,
-    node: &ActionNode,
-    depth: usize,
-    selected_id: Option<u64>,
-    cfg: &AppConfig,
-    user_mod_names: &[String],
-    pal: &Palette,
-    zh: bool,
-    drag_id: Option<u64>,
-    pointer_pos: Option<Pos2>,
-) -> (Vec<TreeCommand>, Option<(u64, DropPos)>) {
-    let mut cmds = Vec::new();
-    let mut drop_target = None;
-    let is_selected = selected_id == Some(node.id);
-    let is_separator = node.kind.is_separator();
-    let row_h = if is_separator { 20.0 } else { 38.0 };
-    let width = ui.available_width();
-    let sense = if is_separator {
-        Sense::click()
-    } else {
-        Sense::click_and_drag()
-    };
-    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(width, row_h), sense);
-
-    // 拖拽落点判定（指针在行内时按上/中/下分区）
-    if let (Some(dragging), Some(pos)) = (drag_id, pointer_pos) {
-        if dragging != node.id && row_rect.contains(pos) {
-            let rel = (pos.y - row_rect.top()) / row_rect.height();
-            let pos_kind = if node.kind.is_folder() && (0.3..0.7).contains(&rel) {
-                DropPos::Into
-            } else if rel < 0.5 {
-                DropPos::Before
-            } else {
-                DropPos::After
-            };
-            drop_target = Some((node.id, pos_kind));
-            if ui.is_rect_visible(row_rect) {
-                match pos_kind {
-                    DropPos::Before => {
-                        ui.painter().line_segment(
-                            [row_rect.left_top(), row_rect.right_top()],
-                            Stroke::new(2.0_f32, pal.accent),
-                        );
-                    }
-                    DropPos::After => {
-                        ui.painter().line_segment(
-                            [row_rect.left_bottom(), row_rect.right_bottom()],
-                            Stroke::new(2.0_f32, pal.accent),
-                        );
-                    }
-                    DropPos::Into => {
-                        ui.painter()
-                            .rect_stroke(row_rect, 8.0, Stroke::new(1.5_f32, pal.accent));
-                    }
-                }
-            }
-        }
-    }
-
-    if ui.is_rect_visible(row_rect) {
-        if is_selected {
-            ui.painter().rect_filled(row_rect, 9.0, pal.active_bg);
-        } else if row_resp.hovered() {
-            ui.painter().rect_filled(row_rect, 9.0, pal.hover);
-        }
-        if drag_id == Some(node.id) {
-            ui.painter().rect_filled(row_rect, 9.0, pal.hover);
-        }
-    }
-
-    let indent = 8.0 + depth as f32 * 20.0;
-    if is_separator {
-        let line_y = row_rect.center().y;
-        ui.painter().line_segment(
-            [
-                Pos2::new(row_rect.left() + indent + 44.0, line_y),
-                Pos2::new(row_rect.right() - 14.0, line_y),
-            ],
-            Stroke::new(1.0_f32, pal.divider),
-        );
-    } else {
-        // 展开箭头
-        let mut x = row_rect.left() + indent;
-        if node.kind.is_folder() {
-            let chev_rect =
-                Rect::from_center_size(Pos2::new(x + 10.0, row_rect.center().y), Vec2::splat(20.0));
-            let cresp = ui.interact(chev_rect, ui.id().with(("chev", node.id)), Sense::click());
-            if ui.is_rect_visible(chev_rect) {
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(chev_rect.center(), Vec2::splat(15.0)),
-                    if node.expanded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    pal.text_hint,
-                );
-            }
-            if cresp.clicked() {
-                cmds.push(TreeCommand::ToggleExpand(node.id));
-            }
-        }
-        x += 22.0;
-        // 启用复选
-        let check_rect =
-            Rect::from_center_size(Pos2::new(x + 9.0, row_rect.center().y), Vec2::splat(20.0));
-        let kresp = ui.interact(
-            check_rect,
-            ui.id().with(("enable", node.id)),
-            Sense::click(),
-        );
-        if ui.is_rect_visible(check_rect) {
-            let box_rect = Rect::from_center_size(check_rect.center(), Vec2::splat(16.0));
-            if node.enabled {
-                ui.painter().rect_filled(box_rect, 5.0, pal.accent);
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(box_rect.center(), Vec2::splat(12.0)),
-                    Icon::Check,
-                    Color32::WHITE,
-                );
-            } else {
-                ui.painter().rect(
-                    box_rect,
-                    5.0,
-                    pal.input,
-                    Stroke::new(1.0_f32, pal.control_border),
-                );
-            }
-        }
-        if kresp.clicked() {
-            cmds.push(TreeCommand::ToggleEnabled(node.id, !node.enabled));
-        }
-        x += 26.0;
-        // 图标 + 名称
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    Pos2::new(x, row_rect.top()),
-                    Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
-                ))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        paint_action_icon(&mut child, &node.kind, node.enabled, pal);
-        child.add_space(4.0);
-        let badge_font = FontId::proportional(11.5);
-        let mut right_reserve = 8.0;
-        if row_resp.hovered() || is_selected {
-            right_reserve += 32.0 * 2.0 + 16.0;
-        }
-        if node.trigger.key.is_some() {
-            let trig = node.trigger.display_summary(user_mod_names);
-            let w = ui
-                .painter()
-                .layout_no_wrap(trig, badge_font.clone(), pal.text_muted)
-                .size()
-                .x
-                + 16.0;
-            right_reserve += w + 12.0;
-        }
-        if node.condition.scope != ExceptionScope::Everywhere {
-            let ex_name = cfg.exception_name(&node.condition.scope, zh);
-            let w = ui
-                .painter()
-                .layout_no_wrap(ex_name, badge_font, pal.text_muted)
-                .size()
-                .x
-                + 16.0;
-            right_reserve += w + 12.0;
-        }
-        let max_name_w = (child.available_width() - right_reserve).max(40.0);
-        let name_color = if !node.enabled {
-            pal.icon_disabled
-        } else {
-            pal.text
-        };
-        let mut name_rt = RichText::new(&node.name).size(13.5).color(name_color);
-        if node.kind.is_folder() {
-            name_rt = name_rt.strong();
-        }
-        child.allocate_ui_with_layout(
-            Vec2::new(max_name_w, row_rect.height()),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_max_width(max_name_w);
-                ui.add(egui::Label::new(name_rt).truncate());
-            },
-        );
-        // 右侧：范围徽章 + 触发键胶囊 + 悬停操作
-        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if row_resp.hovered() || is_selected {
-                if icon_button(
-                    ui,
-                    pal,
-                    Icon::Pencil,
-                    true,
-                    false,
-                    if zh { "修改" } else { "Edit" },
-                )
-                .clicked()
-                {
-                    cmds.push(TreeCommand::Edit(node.id));
-                }
-                if icon_button(
-                    ui,
-                    pal,
-                    Icon::Play,
-                    true,
-                    false,
-                    if zh { "测试执行" } else { "Test run" },
-                )
-                .clicked()
-                {
-                    cmds.push(TreeCommand::TestRun(node.id));
-                }
-            }
-            if node.trigger.key.is_some() {
-                key_chip(
-                    ui,
-                    pal,
-                    &node.trigger.display_summary(user_mod_names),
-                    node.enabled,
-                );
-                ui.add_space(6.0);
-            }
-            if node.condition.scope != ExceptionScope::Everywhere {
-                let dangling = matches!(node.condition.scope, ExceptionScope::Exception(id)
-                    if !cfg.exceptions.iter().any(|e| e.id == id));
-                badge(
-                    ui,
-                    pal,
-                    &cfg.exception_name(&node.condition.scope, zh),
-                    if dangling { DANGER } else { pal.text_muted },
-                    if dangling {
-                        pal.danger_soft
-                    } else {
-                        pal.key_bg
-                    },
-                );
-                ui.add_space(6.0);
-            }
-        });
-    }
-
-    if row_resp.clicked() {
-        cmds.push(TreeCommand::Select(node.id));
-    }
-    if row_resp.double_clicked() && !is_separator {
-        cmds.push(TreeCommand::Edit(node.id));
-    }
-    if row_resp.drag_started() && !is_separator {
-        // 拖拽开始由主渲染循环通过 drag 状态跟踪；这里借 Select 通道外
-        // 直接写入 egui 内存标记，mod 主体在下一帧读取。
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::new("km_drag_start"), node.id);
-        });
-        cmds.push(TreeCommand::Select(node.id));
-    }
-
-    row_resp.context_menu(|ui| {
-        if !is_separator {
-            if ui
-                .button(if zh {
-                    "修改动作 (Enter)"
-                } else {
-                    "Edit action (Enter)"
-                })
-                .clicked()
-            {
-                cmds.push(TreeCommand::Edit(node.id));
-                ui.close_menu();
-            }
-            if ui
-                .button(if zh { "立即测试执行" } else { "Test run" })
-                .clicked()
-            {
-                cmds.push(TreeCommand::TestRun(node.id));
-                ui.close_menu();
-            }
-            ui.separator();
-        }
-        if node.kind.is_folder() {
-            if ui
-                .button(if zh {
-                    "在此文件夹内插入动作"
-                } else {
-                    "Insert action inside"
-                })
-                .clicked()
-            {
-                cmds.push(TreeCommand::AddChildAction(node.id));
-                ui.close_menu();
-            }
-            if ui
-                .button(if zh {
-                    "插入子菜单/文件夹"
-                } else {
-                    "Insert sub-folder/menu"
-                })
-                .clicked()
-            {
-                cmds.push(TreeCommand::AddChildFolder(node.id));
-                ui.close_menu();
-            }
-            if ui
-                .button(if zh {
-                    "插入菜单分隔符"
-                } else {
-                    "Insert separator"
-                })
-                .clicked()
-            {
-                cmds.push(TreeCommand::AddChildSeparator(node.id));
-                ui.close_menu();
-            }
-            ui.separator();
-        }
-        if ui
-            .button(if zh {
-                "上移 (Ctrl+↑)"
-            } else {
-                "Move up (Ctrl+Up)"
-            })
-            .clicked()
-        {
-            cmds.push(TreeCommand::MoveUp(node.id));
-            ui.close_menu();
-        }
-        if ui
-            .button(if zh {
-                "下移 (Ctrl+↓)"
-            } else {
-                "Move down (Ctrl+Down)"
-            })
-            .clicked()
-        {
-            cmds.push(TreeCommand::MoveDown(node.id));
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui
-            .button(if zh {
-                "剪切 (Ctrl+X)"
-            } else {
-                "Cut (Ctrl+X)"
-            })
-            .clicked()
-        {
-            cmds.push(TreeCommand::Cut(node.id));
-            ui.close_menu();
-        }
-        if ui
-            .button(if zh {
-                "复制 (Ctrl+C)"
-            } else {
-                "Copy (Ctrl+C)"
-            })
-            .clicked()
-        {
-            cmds.push(TreeCommand::Copy(node.id));
-            ui.close_menu();
-        }
-        if ui
-            .button(if zh {
-                "粘贴 (Ctrl+V)"
-            } else {
-                "Paste (Ctrl+V)"
-            })
-            .clicked()
-        {
-            cmds.push(TreeCommand::PasteInto(if node.kind.is_folder() {
-                Some(node.id)
-            } else {
-                None
-            }));
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui
-            .button(if zh { "删除 (Del)" } else { "Delete (Del)" })
-            .clicked()
-        {
-            cmds.push(TreeCommand::Delete(node.id));
-            ui.close_menu();
-        }
-    });
-
-    (cmds, drop_target)
 }
 
 // ================================================================ 树工具（深度受限递归）

@@ -1,12 +1,12 @@
-//! Din 风格线性图标：全部用 egui Painter 以 1.6px 圆头描边绘制，
-//! 覆盖导航、工具栏与 13 类动作 + 分隔符。图标在 24×24 设计网格上定义，
-//! 绘制时按目标矩形缩放。
+//! 线性图标：路径数据取自 Lucide（ISC License，24×24 网格），运行时解析一次并缓存为折线，
+//! 再用 egui Painter 以统一线宽 + 圆头线帽描边。不引入 SVG 渲染依赖。
 
 use crate::model::ActionKind;
-use egui::{pos2, Color32, Painter, Pos2, Rect, Stroke, Ui, Vec2};
+use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     // 导航
     Actions,
@@ -25,22 +25,34 @@ pub enum Icon {
     Cut,
     Paste,
     Play,
-    Pause,
     Search,
     ChevronRight,
     ChevronDown,
     ChevronUp,
+    ArrowUp,
+    ArrowDown,
     Check,
     Close,
     Import,
     Export,
-    Profile,
     More,
-    Refresh,
     Folder,
     Keyboard,
+    Duplicate,
+    Eraser,
+    Save,
+    Quit,
+    Language,
+    // 状态
+    Info,
+    Success,
+    Warning,
+    Error,
+    // 窗口按钮
+    Minimize,
+    Maximize,
+    Restore,
     // 13 类动作
-    PopupMenu,
     KeyCombo,
     Block,
     Sequence,
@@ -53,14 +65,16 @@ pub enum Icon {
     System,
     Control,
     ExtClipboard,
-    SeparatorLine,
+    // 宏步骤
+    Cursor,
+    Clock,
 }
 
 impl Icon {
     pub fn for_action(kind: &ActionKind) -> Icon {
         match kind {
-            ActionKind::PopupMenu { .. } => Icon::PopupMenu,
-            ActionKind::MenuSeparator => Icon::SeparatorLine,
+            ActionKind::PopupMenu { .. } => Icon::Folder,
+            ActionKind::MenuSeparator => Icon::Separator,
             ActionKind::KeyCombination { .. } => Icon::KeyCombo,
             ActionKind::KeyBlocking { .. } => Icon::Block,
             ActionKind::KeySequence { .. } => Icon::Sequence,
@@ -77,298 +91,501 @@ impl Icon {
     }
 }
 
-/// 在 ui 中分配 `size` 方块并绘制图标。
-pub fn icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        paint_icon(ui.painter(), rect, icon, color);
-    }
-}
-
-/// 在给定矩形内绘制图标（24 网格坐标映射）。
-pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let s = rect.width().min(rect.height()) / 24.0;
-    let origin = pos2(rect.center().x - 12.0 * s, rect.center().y - 12.0 * s);
-    let p = |x: f32, y: f32| pos2(origin.x + x * s, origin.y + y * s);
-    let stroke = Stroke::new((1.6 * s).max(1.0), color);
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        painter.line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
-    };
-    let poly = |pts: &[(f32, f32)]| {
-        let v: Vec<Pos2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
-        painter.add(egui::Shape::line(v, stroke));
-    };
-    let closed = |pts: &[(f32, f32)]| {
-        let mut v: Vec<Pos2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
-        if let Some(first) = v.first().copied() {
-            v.push(first);
-        }
-        painter.add(egui::Shape::line(v, stroke));
-    };
-    let rrect = |x: f32, y: f32, w: f32, h: f32, r: f32| {
-        let rr = Rect::from_min_size(p(x, y), Vec2::new(w * s, h * s));
-        painter.rect_stroke(rr, r * s, stroke);
-    };
-    let circle = |x: f32, y: f32, r: f32| {
-        painter.circle_stroke(p(x, y), r * s, stroke);
-    };
-    let dot = |x: f32, y: f32, r: f32| {
-        painter.circle_filled(p(x, y), r * s, color);
-    };
-    let arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32| {
-        let steps = 24;
-        let pts: Vec<Pos2> = (0..=steps)
-            .map(|i| {
-                let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
-                p(cx + r * a.cos(), cy + r * a.sin())
-            })
-            .collect();
-        painter.add(egui::Shape::line(pts, stroke));
-    };
-
+/// SVG path data（`d` 属性），多个子路径以空格相连。
+#[rustfmt::skip]
+fn path_data(icon: Icon) -> &'static str {
     match icon {
-        Icon::Actions | Icon::Keyboard => {
-            rrect(2.5, 6.0, 19.0, 12.0, 2.5);
-            for (x, y) in [
-                (6.0, 9.5),
-                (10.0, 9.5),
-                (14.0, 9.5),
-                (18.0, 9.5),
-                (6.0, 13.0),
-                (18.0, 13.0),
-            ] {
-                dot(x, y, 0.9);
-            }
-            line((9.0, 15.2), (15.0, 15.2));
+        // lucide: zap
+        Icon::Actions => {
+            "M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z"
         }
+        // lucide: shield-check
         Icon::Shield => {
-            poly(&[(12.0, 3.0), (19.0, 5.5), (19.0, 11.0)]);
-            arc(12.0, 11.0, 7.0, 0.0, std::f32::consts::PI * 0.55);
-            poly(&[(12.0, 3.0), (5.0, 5.5), (5.0, 11.0)]);
-            arc(
-                12.0,
-                11.0,
-                7.0,
-                std::f32::consts::PI,
-                std::f32::consts::PI * 0.45,
-            );
-            poly(&[(9.0, 11.5), (11.2, 13.7), (15.2, 9.3)]);
+            "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z M9 12l2 2 4-4"
         }
-        Icon::ModifierKey | Icon::KeyCombo => {
-            rrect(3.0, 7.0, 18.0, 10.0, 2.5);
-            line((7.0, 10.5), (7.0, 13.5));
-            line((7.0, 10.5), (10.5, 10.5));
-            line((10.5, 10.5), (10.5, 13.5));
-            line((14.0, 13.5), (17.5, 13.5));
+        // lucide: command
+        Icon::ModifierKey => {
+            "M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"
         }
-        Icon::Clipboard | Icon::Paste | Icon::ExtClipboard => {
-            rrect(6.0, 4.5, 12.0, 16.5, 2.0);
-            rrect(9.0, 2.5, 6.0, 4.0, 1.2);
-            line((9.5, 11.0), (14.5, 11.0));
-            line((9.5, 14.5), (14.5, 14.5));
-            line((9.5, 18.0), (12.5, 18.0));
+        // lucide: clipboard-list
+        Icon::Clipboard => {
+            "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-6a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M12 11h4 M12 16h4 M8 11h.01 M8 16h.01"
         }
+        // lucide: scroll-text
         Icon::Logs => {
-            rrect(3.5, 4.0, 17.0, 16.0, 2.5);
-            poly(&[(7.0, 9.0), (10.0, 11.5), (7.0, 14.0)]);
-            line((12.0, 15.5), (17.0, 15.5));
+            "M15 12h-5 M15 8h-5 M19 17V5a2 2 0 0 0-2-2H4 M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"
         }
-        Icon::Sliders | Icon::System => {
-            line((4.0, 7.0), (20.0, 7.0));
-            line((4.0, 12.0), (20.0, 12.0));
-            line((4.0, 17.0), (20.0, 17.0));
-            circle(9.0, 7.0, 2.2);
-            circle(15.0, 12.0, 2.2);
-            circle(7.0, 17.0, 2.2);
+        // lucide: settings-2
+        Icon::Sliders => {
+            "M14 17H5 M19 7h-9 M14 17a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M4 7a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z"
         }
+        // lucide: plus
         Icon::Plus => {
-            line((12.0, 5.0), (12.0, 19.0));
-            line((5.0, 12.0), (19.0, 12.0));
+            "M5 12h14 M12 5v14"
         }
-        Icon::Folder | Icon::FolderPlus | Icon::PopupMenu => {
-            poly(&[
-                (3.0, 19.0),
-                (3.0, 6.5),
-                (9.5, 6.5),
-                (12.0, 9.0),
-                (21.0, 9.0),
-                (21.0, 19.0),
-                (3.0, 19.0),
-            ]);
-            if icon == Icon::FolderPlus {
-                line((12.0, 12.0), (12.0, 16.5));
-                line((9.75, 14.25), (14.25, 14.25));
-            } else if icon == Icon::PopupMenu {
-                line((7.0, 13.0), (17.0, 13.0));
-                line((7.0, 16.0), (13.0, 16.0));
-            }
+        // lucide: folder-plus
+        Icon::FolderPlus => {
+            "M12 10v6 M9 13h6 M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
         }
-        Icon::Separator | Icon::SeparatorLine => {
-            line((4.0, 9.0), (20.0, 9.0));
-            line((4.0, 15.0), (20.0, 15.0));
-            dot(12.0, 12.0, 1.1);
+        // lucide: separator-horizontal
+        Icon::Separator => {
+            "M16 16l-4 4-4-4 M3 12h18 M8 8l4-4 4 4"
         }
+        // lucide: pencil
         Icon::Pencil => {
-            poly(&[
-                (4.0, 20.0),
-                (5.2, 15.8),
-                (16.5, 4.5),
-                (19.5, 7.5),
-                (8.2, 18.8),
-                (4.0, 20.0),
-            ]);
-            line((14.5, 6.5), (17.5, 9.5));
+            "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z M15 5l4 4"
         }
+        // lucide: trash-2
         Icon::Trash => {
-            line((4.0, 6.5), (20.0, 6.5));
-            poly(&[(6.0, 6.5), (7.0, 20.0), (17.0, 20.0), (18.0, 6.5)]);
-            poly(&[(9.5, 6.5), (9.5, 4.0), (14.5, 4.0), (14.5, 6.5)]);
-            line((10.0, 10.0), (10.3, 16.5));
-            line((14.0, 10.0), (13.7, 16.5));
+            "M10 11v6 M14 11v6 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M3 6h18 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
         }
-        Icon::Copy => {
-            rrect(9.0, 9.0, 11.0, 11.0, 2.0);
-            poly(&[
-                (5.0, 15.0),
-                (4.0, 15.0),
-                (4.0, 4.0),
-                (15.0, 4.0),
-                (15.0, 5.0),
-            ]);
+        // lucide: copy
+        Icon::Copy | Icon::Restore => {
+            "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
         }
+        // lucide: scissors
         Icon::Cut => {
-            circle(6.5, 6.5, 2.8);
-            circle(6.5, 17.5, 2.8);
-            line((8.6, 8.4), (20.0, 19.0));
-            line((8.6, 15.6), (20.0, 5.0));
+            "M3 6a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M8.12 8.12 12 12 M20 4 8.12 15.88 M3 18a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M14.8 14.8 20 20"
         }
+        // lucide: clipboard-paste
+        Icon::Paste => {
+            "M12 14h8 M16 4h2a2 2 0 0 1 2 2v2.37 M17 17l3-3-3-3 M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-.37 M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-6a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1z"
+        }
+        // lucide: play
         Icon::Play => {
-            poly(&[(8.0, 5.0), (19.0, 12.0), (8.0, 19.0), (8.0, 5.0)]);
+            "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"
         }
-        Icon::Pause => {
-            line((8.5, 5.0), (8.5, 19.0));
-            line((15.5, 5.0), (15.5, 19.0));
-        }
+        // lucide: search
         Icon::Search => {
-            circle(10.5, 10.5, 6.5);
-            line((15.3, 15.3), (20.5, 20.5));
+            "M21 21l-4.34-4.34 M3 11a8 8 0 1 1 16 0a8 8 0 1 1 -16 0z"
         }
+        // lucide: chevron-right
         Icon::ChevronRight => {
-            poly(&[(9.0, 5.0), (16.0, 12.0), (9.0, 19.0)]);
+            "M9 18l6-6-6-6"
         }
+        // lucide: chevron-down
         Icon::ChevronDown => {
-            poly(&[(5.0, 9.0), (12.0, 16.0), (19.0, 9.0)]);
+            "M6 9l6 6 6-6"
         }
+        // lucide: chevron-up
         Icon::ChevronUp => {
-            poly(&[(5.0, 15.0), (12.0, 8.0), (19.0, 15.0)]);
+            "M18 15l-6-6-6 6"
         }
+        // lucide: arrow-up
+        Icon::ArrowUp => {
+            "M5 12l7-7 7 7 M12 19V5"
+        }
+        // lucide: arrow-down
+        Icon::ArrowDown => {
+            "M12 5v14 M19 12l-7 7-7-7"
+        }
+        // lucide: check
         Icon::Check => {
-            poly(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)]);
+            "M20 6 9 17l-5-5"
         }
+        // lucide: x
         Icon::Close => {
-            line((6.0, 6.0), (18.0, 18.0));
-            line((18.0, 6.0), (6.0, 18.0));
+            "M18 6 6 18 M6 6l12 12"
         }
+        // lucide: folder-input
         Icon::Import => {
-            line((12.0, 3.5), (12.0, 14.0));
-            poly(&[(7.5, 10.0), (12.0, 14.5), (16.5, 10.0)]);
-            poly(&[(4.0, 16.0), (4.0, 20.5), (20.0, 20.5), (20.0, 16.0)]);
+            "M2 13h8 M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1 M7 16l3-3-3-3"
         }
+        // lucide: upload
         Icon::Export => {
-            line((12.0, 14.5), (12.0, 4.0));
-            poly(&[(7.5, 8.0), (12.0, 3.5), (16.5, 8.0)]);
-            poly(&[(4.0, 16.0), (4.0, 20.5), (20.0, 20.5), (20.0, 16.0)]);
+            "M12 3v12 M17 8l-5-5-5 5 M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"
         }
-        Icon::Profile => {
-            circle(12.0, 8.0, 3.8);
-            arc(12.0, 20.5, 6.5, std::f32::consts::PI, std::f32::consts::TAU);
-        }
+        // lucide: ellipsis
         Icon::More => {
-            dot(5.0, 12.0, 1.4);
-            dot(12.0, 12.0, 1.4);
-            dot(19.0, 12.0, 1.4);
+            "M11 12a1 1 0 1 1 2 0a1 1 0 1 1 -2 0z M18 12a1 1 0 1 1 2 0a1 1 0 1 1 -2 0z M4 12a1 1 0 1 1 2 0a1 1 0 1 1 -2 0z"
         }
-        Icon::Refresh => {
-            arc(
-                12.0,
-                12.0,
-                7.5,
-                -std::f32::consts::FRAC_PI_2,
-                std::f32::consts::PI * 1.15,
-            );
-            poly(&[(19.5, 4.0), (19.2, 8.6), (14.8, 7.4)]);
+        // lucide: folder
+        Icon::Folder => {
+            "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
         }
+        // lucide: keyboard
+        Icon::Keyboard | Icon::KeyCombo => {
+            "M10 8h.01 M12 12h.01 M14 8h.01 M16 12h.01 M18 8h.01 M6 8h.01 M7 16h10 M8 12h.01 M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z"
+        }
+        // lucide: copy-plus
+        Icon::Duplicate => {
+            "M15 12L15 18 M12 15L18 15 M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
+        }
+        // lucide: eraser
+        Icon::Eraser => {
+            "M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21 M5.082 11.09l8.828 8.828"
+        }
+        // lucide: save
+        Icon::Save => {
+            "M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7 M7 3v4a1 1 0 0 0 1 1h7"
+        }
+        // lucide: log-out
+        Icon::Quit => {
+            "M16 17l5-5-5-5 M21 12H9 M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"
+        }
+        // lucide: languages
+        Icon::Language => {
+            "M5 8l6 6 M4 14l6-6 2-3 M2 5h12 M7 2h1 M22 22l-5-10-5 10 M14 18h6"
+        }
+        // lucide: info
+        Icon::Info => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M12 16v-4 M12 8h.01"
+        }
+        // lucide: circle-check
+        Icon::Success => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M16 9l-5.5 5.5L8 12"
+        }
+        // lucide: triangle-alert
+        Icon::Warning => {
+            "M21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3 M12 9v4 M12 17h.01"
+        }
+        // lucide: circle-x
+        Icon::Error => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M15 9l-6 6 M9 9l6 6"
+        }
+        // lucide: minus
+        Icon::Minimize => {
+            "M5 12h14"
+        }
+        // lucide: square
+        Icon::Maximize => {
+            "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z"
+        }
+        // lucide: ban
         Icon::Block => {
-            circle(12.0, 12.0, 8.5);
-            line((6.0, 6.0), (18.0, 18.0));
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M4.929 4.929 19.07 19.071"
         }
+        // lucide: list-ordered
         Icon::Sequence => {
-            rrect(3.5, 4.0, 7.0, 7.0, 1.8);
-            rrect(13.5, 13.0, 7.0, 7.0, 1.8);
-            poly(&[(10.5, 7.5), (17.0, 7.5), (17.0, 13.0)]);
-            poly(&[(14.8, 10.8), (17.0, 13.2), (19.2, 10.8)]);
+            "M11 5h10 M11 12h10 M11 19h10 M4 4h1v5 M4 9h2 M6.5 20H3.4c0-1 2.6-1.925 2.6-3.5a1.5 1.5 0 0 0-2.6-1.02"
         }
+        // lucide: type
         Icon::TypeText => {
-            line((5.0, 5.5), (19.0, 5.5));
-            line((12.0, 5.5), (12.0, 18.5));
-            line((8.5, 18.5), (15.5, 18.5));
+            "M12 4v16 M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2 M9 20h6"
         }
+        // lucide: clipboard-type
         Icon::PasteText => {
-            rrect(6.0, 4.5, 12.0, 16.5, 2.0);
-            rrect(9.0, 2.5, 6.0, 4.0, 1.2);
-            line((9.0, 11.0), (15.0, 11.0));
-            line((12.0, 11.0), (12.0, 16.5));
-            line((10.0, 16.5), (14.0, 16.5));
+            "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-6a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 12v-1h6v1 M11 17h2 M12 11v6"
         }
+        // lucide: app-window
         Icon::Launch => {
-            poly(&[(5.0, 19.0), (5.0, 5.0), (12.0, 5.0)]);
-            poly(&[(12.0, 3.5), (20.5, 3.5), (20.5, 12.0)]);
-            line((20.0, 4.0), (11.0, 13.0));
-            poly(&[(19.0, 13.0), (19.0, 19.0), (5.0, 19.0)]);
+            "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z M14 4v4 M18 4v4 M2 8h20"
         }
+        // lucide: globe
         Icon::Web => {
-            circle(12.0, 12.0, 8.8);
-            line((3.2, 12.0), (20.8, 12.0));
-            // 经线椭圆（两段弧近似）
-            let pts: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let a = std::f32::consts::TAU * i as f32 / 24.0;
-                    p(12.0 + 4.2 * a.cos(), 12.0 + 8.8 * a.sin())
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, stroke));
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20 M2 12h20"
         }
+        // lucide: mail
         Icon::Mail => {
-            rrect(3.0, 5.5, 18.0, 13.0, 2.0);
-            poly(&[(3.5, 7.0), (12.0, 13.5), (20.5, 7.0)]);
+            "M22 7l-8.991 5.727a2 2 0 0 1-2.009 0L2 7 M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z"
         }
+        // lucide: scan
         Icon::Screenshot => {
-            poly(&[(8.5, 4.0), (4.0, 4.0), (4.0, 8.5)]);
-            poly(&[(15.5, 4.0), (20.0, 4.0), (20.0, 8.5)]);
-            poly(&[(20.0, 15.5), (20.0, 20.0), (15.5, 20.0)]);
-            poly(&[(8.5, 20.0), (4.0, 20.0), (4.0, 15.5)]);
-            circle(12.0, 12.0, 3.4);
+            "M3 7V5a2 2 0 0 1 2-2h2 M17 3h2a2 2 0 0 1 2 2v2 M21 17v2a2 2 0 0 1-2 2h-2 M7 21H5a2 2 0 0 1-2-2v-2"
         }
+        // lucide: monitor
+        Icon::System => {
+            "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z M8 21L16 21 M12 17L12 21"
+        }
+        // lucide: power
         Icon::Control => {
-            circle(12.0, 12.0, 8.8);
-            line((8.5, 9.0), (8.5, 15.0));
-            line((15.5, 9.0), (15.5, 15.0));
+            "M12 2v10 M18.4 6.6a9 9 0 1 1-12.77.04"
+        }
+        // lucide: layers
+        Icon::ExtClipboard => {
+            "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12 M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"
+        }
+        // lucide: mouse-pointer-2
+        Icon::Cursor => {
+            "M13.97 15.76a3 3 0 0 1 1.8-1.8l5.71-2.08a1 1 0 0 0-.1-1.8l-17-7a1 1 0 0 0-1.3 1.3l7 17a1 1 0 0 0 1.86-.04z"
+        }
+        // lucide: clock
+        Icon::Clock => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M12 6v6l4 2"
         }
     }
-    let _ = closed;
 }
 
-/// 动作树行内的小图标（带启用/禁用色）。
-pub fn paint_action_icon(
-    ui: &mut Ui,
-    kind: &ActionKind,
-    enabled: bool,
-    pal: &super::theme::Palette,
-) {
-    let color = if enabled {
-        pal.text_muted
-    } else {
-        pal.icon_disabled
+#[derive(Debug, Clone)]
+struct SubPath {
+    points: Vec<Pos2>,
+    closed: bool,
+}
+
+fn outline(icon: Icon) -> Arc<Vec<SubPath>> {
+    static CACHE: OnceLock<Mutex<HashMap<Icon, Arc<Vec<SubPath>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(icon)
+        .or_insert_with(|| Arc::new(parse_path(path_data(icon))))
+        .clone()
+}
+
+/// 逐字符扫描 path data：命令字母、数字、弧线标志位。
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Scanner<'_> {
+    fn skip_separators(&mut self) {
+        while self
+            .bytes
+            .get(self.at)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+        {
+            self.at += 1;
+        }
+    }
+
+    fn command(&mut self) -> Option<u8> {
+        self.skip_separators();
+        let b = *self.bytes.get(self.at)?;
+        b.is_ascii_alphabetic().then(|| {
+            self.at += 1;
+            b
+        })
+    }
+
+    fn number(&mut self) -> Option<f32> {
+        self.skip_separators();
+        let start = self.at;
+        let mut seen_dot = false;
+        while let Some(&b) = self.bytes.get(self.at) {
+            let ok = match b {
+                b'0'..=b'9' => true,
+                b'-' | b'+' => self.at == start,
+                b'.' if !seen_dot => {
+                    seen_dot = true;
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                break;
+            }
+            self.at += 1;
+        }
+        std::str::from_utf8(&self.bytes[start..self.at])
+            .ok()?
+            .parse()
+            .ok()
+    }
+
+    /// 弧线标志位是单个 0/1，后面可以不带分隔符。
+    fn flag(&mut self) -> Option<bool> {
+        self.skip_separators();
+        let b = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(b == b'1')
+    }
+
+    fn vec(&mut self) -> Option<Vec2> {
+        Some(vec2(self.number()?, self.number()?))
+    }
+}
+
+fn parse_path(data: &str) -> Vec<SubPath> {
+    let mut sc = Scanner {
+        bytes: data.as_bytes(),
+        at: 0,
     };
-    icon(ui, Icon::for_action(kind), 18.0, color);
+    let mut paths: Vec<SubPath> = Vec::new();
+    let mut cur = Pos2::ZERO;
+    let mut start = Pos2::ZERO;
+    let mut cmd = b'M';
+    loop {
+        if let Some(c) = sc.command() {
+            cmd = c;
+        } else {
+            sc.skip_separators();
+            if sc.at >= sc.bytes.len() {
+                break;
+            }
+        }
+        let base = if cmd.is_ascii_lowercase() {
+            cur.to_vec2()
+        } else {
+            Vec2::ZERO
+        };
+        let step = (|| -> Option<()> {
+            match cmd.to_ascii_uppercase() {
+                b'M' => {
+                    cur = (base + sc.vec()?).to_pos2();
+                    start = cur;
+                    paths.push(SubPath {
+                        points: vec![cur],
+                        closed: false,
+                    });
+                    // 后续隐式坐标按 L/l 处理
+                    cmd = if cmd == b'm' { b'l' } else { b'L' };
+                }
+                b'Z' => {
+                    if let Some(p) = paths.last_mut() {
+                        p.closed = true;
+                        if p.points.len() > 2 && p.points[0].distance(cur) < 0.01 {
+                            p.points.pop();
+                        }
+                    }
+                    cur = start;
+                }
+                other => {
+                    let from = cur;
+                    let mut pts = Vec::new();
+                    match other {
+                        b'L' => pts.push((base + sc.vec()?).to_pos2()),
+                        b'H' => pts.push(pos2(base.x + sc.number()?, cur.y)),
+                        b'V' => pts.push(pos2(cur.x, base.y + sc.number()?)),
+                        b'C' => {
+                            let c1 = (base + sc.vec()?).to_pos2();
+                            let c2 = (base + sc.vec()?).to_pos2();
+                            let to = (base + sc.vec()?).to_pos2();
+                            cubic(from, c1, c2, to, &mut pts);
+                        }
+                        b'A' => {
+                            let r = sc.vec()?;
+                            let _rotation = sc.number()?;
+                            let large = sc.flag()?;
+                            let sweep = sc.flag()?;
+                            let to = (base + sc.vec()?).to_pos2();
+                            arc(from, r, large, sweep, to, &mut pts);
+                        }
+                        _ => return None,
+                    }
+                    cur = *pts.last()?;
+                    paths.last_mut()?.points.extend(pts);
+                }
+            }
+            Some(())
+        })();
+        if step.is_none() {
+            debug_assert!(false, "unsupported icon path near byte {}: {data}", sc.at);
+            break;
+        }
+    }
+    paths
+}
+
+fn cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, out: &mut Vec<Pos2>) {
+    const STEPS: usize = 10;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        out.push(
+            (p0.to_vec2() * (u * u * u)
+                + p1.to_vec2() * (3.0 * u * u * t)
+                + p2.to_vec2() * (3.0 * u * t * t)
+                + p3.to_vec2() * (t * t * t))
+                .to_pos2(),
+        );
+    }
+}
+
+/// SVG 端点参数化弧线 → 圆心参数化后采样（不支持 x 轴旋转，本图标集不使用）。
+fn arc(from: Pos2, r: Vec2, large: bool, sweep: bool, to: Pos2, out: &mut Vec<Pos2>) {
+    use std::f32::consts::TAU;
+    let half = (from - to) / 2.0;
+    let (mut rx, mut ry) = (r.x.abs(), r.y.abs());
+    if rx < 1e-4 || ry < 1e-4 || half.length() < 1e-5 {
+        out.push(to);
+        return;
+    }
+    let lambda = (half.x / rx).powi(2) + (half.y / ry).powi(2);
+    if lambda > 1.0 {
+        rx *= lambda.sqrt();
+        ry *= lambda.sqrt();
+    }
+    let den = (rx * half.y).powi(2) + (ry * half.x).powi(2);
+    let mut k = (((rx * ry).powi(2) - den) / den).max(0.0).sqrt();
+    if large == sweep {
+        k = -k;
+    }
+    let c1 = vec2(k * rx * half.y / ry, -k * ry * half.x / rx);
+    let center = c1 + (from.to_vec2() + to.to_vec2()) / 2.0;
+    let a0 = ((half.y - c1.y) / ry).atan2((half.x - c1.x) / rx);
+    let a1 = ((-half.y - c1.y) / ry).atan2((-half.x - c1.x) / rx);
+    let mut delta = a1 - a0;
+    if sweep && delta < 0.0 {
+        delta += TAU;
+    } else if !sweep && delta > 0.0 {
+        delta -= TAU;
+    }
+    // 大半径多采样，小圆角 4 段即可
+    let steps = ((delta.abs() * rx.max(ry).sqrt() * 2.4).ceil() as usize).clamp(4, 40);
+    for i in 1..steps {
+        let a = a0 + delta * i as f32 / steps as f32;
+        out.push((center + vec2(rx * a.cos(), ry * a.sin())).to_pos2());
+    }
+    out.push(to);
+}
+
+/// 在给定矩形内绘制图标（24 网格坐标映射，线宽统一约 1.5px）。
+pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let size = rect.width().min(rect.height());
+    let s = size / 24.0;
+    let origin = rect.center() - Vec2::splat(12.0 * s);
+    let width = (size * 0.082).clamp(1.2, 2.4);
+    let map = |p: Pos2| origin + p.to_vec2() * s;
+    for sub in outline(icon).iter() {
+        let first = map(sub.points[0]);
+        let last = map(sub.points[sub.points.len() - 1]);
+        if !sub.closed && first.distance(last) < 0.1 && sub.points.len() <= 2 {
+            // 长度趋零的线段 = 圆点
+            painter.circle_filled(first, width * 0.62, color);
+            continue;
+        }
+        let points: Vec<Pos2> = sub.points.iter().map(|&p| map(p)).collect();
+        let stroke = Stroke::new(width, color);
+        if sub.closed {
+            painter.add(Shape::closed_line(points, stroke));
+        } else {
+            painter.add(Shape::line(points, stroke));
+            painter.circle_filled(first, width * 0.5, color);
+            painter.circle_filled(last, width * 0.5, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(icon: Icon) -> Rect {
+        let mut r = Rect::NOTHING;
+        for sub in parse_path(path_data(icon)) {
+            for p in sub.points {
+                r.extend_with(p);
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn every_action_icon_parses_inside_the_grid() {
+        for idx in 0..13 {
+            let icon = Icon::for_action(&ActionKind::default_for_index(idx));
+            let b = bounds(icon);
+            assert!(b.min.x >= 0.9 && b.min.y >= 0.9, "{icon:?} {b:?}");
+            assert!(b.max.x <= 23.1 && b.max.y <= 23.1, "{icon:?} {b:?}");
+            assert!(b.width() > 10.0, "{icon:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn arcs_close_into_circles() {
+        // info：圆 + 两段线；圆半径 10，圆心 12,12
+        let paths = parse_path(path_data(Icon::Info));
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].closed);
+        for p in &paths[0].points {
+            assert!((p.distance(pos2(12.0, 12.0)) - 10.0).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn compact_numbers_and_flags_parse() {
+        let p = parse_path("M10 8h.01 m5-.5.5-3a2 2 0 011-1");
+        assert_eq!(p.len(), 2);
+        assert!((p[1].points[1].x - 15.51).abs() < 1e-3);
+    }
 }
