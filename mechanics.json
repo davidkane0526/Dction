@@ -1,0 +1,242 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "keyboard hook type",
+      "group": "hooks",
+      "value": 13,
+      "unit": "WH_KEYBOARD_LL",
+      "source": "FUN_00428535 / call 0x0042a306"
+    },
+    {
+      "name": "mouse hook type",
+      "group": "hooks",
+      "value": 14,
+      "unit": "WH_MOUSE_LL",
+      "source": "FUN_00428997 / call 0x0042a29b"
+    },
+    {
+      "name": "injected extra info ignore sentinel",
+      "group": "hooks",
+      "value": 65177,
+      "unit": "0xFE99",
+      "source": "FUN_00428535"
+    },
+    {
+      "name": "long press replay extra info sentinel",
+      "group": "hooks",
+      "value": 65176,
+      "unit": "0xFE98",
+      "source": "FUN_00427a2b"
+    },
+    {
+      "name": "direct remap extra info sentinel",
+      "group": "hooks",
+      "value": 65173,
+      "unit": "0xFE95",
+      "source": "FUN_00427a2b"
+    },
+    {
+      "name": "long press min tacts",
+      "group": "triggers",
+      "value": 1,
+      "unit": "tacts",
+      "source": "FUN_004480ab (0x00448886)"
+    },
+    {
+      "name": "long press max tacts",
+      "group": "triggers",
+      "value": 50,
+      "unit": "tacts",
+      "source": "FUN_004480ab (0x00448886)"
+    },
+    {
+      "name": "mouse long press tact duration",
+      "group": "triggers",
+      "value": 100,
+      "unit": "ms",
+      "source": "FUN_00427a2b (tacts * 100)"
+    },
+    {
+      "name": "keyboard long press repeat cap",
+      "group": "triggers",
+      "value": 1000,
+      "unit": "repeats",
+      "source": "FUN_00427a2b (reset to 800)"
+    },
+    {
+      "name": "second press mode",
+      "group": "triggers",
+      "value": "consecutive_next_input",
+      "source": "FUN_00427a2b"
+    },
+    {
+      "name": "mouse wheel delta",
+      "group": "mouse",
+      "value": 120,
+      "unit": "WHEEL_DELTA",
+      "source": "FUN_00429730 (0x78)"
+    },
+    {
+      "name": "macro recorder indicator timer",
+      "group": "timing",
+      "value": 300,
+      "unit": "ms",
+      "source": "FUN_00407c15 (0x00407cb6)"
+    },
+    {
+      "name": "paste and selection delay default",
+      "group": "timing",
+      "value": 300,
+      "unit": "ms",
+      "source": "FUN_00426f98"
+    },
+    {
+      "name": "paste and selection delay max",
+      "group": "timing",
+      "value": 10000,
+      "unit": "ms",
+      "source": "FUN_00445ddf"
+    },
+    {
+      "name": "key sequence inter-press delay default",
+      "group": "timing",
+      "value": 10,
+      "unit": "ms",
+      "source": "FUN_00426f98"
+    },
+    {
+      "name": "type text inter-press delay default",
+      "group": "timing",
+      "value": 10,
+      "unit": "ms",
+      "source": "FUN_00445ddf"
+    },
+    {
+      "name": "inter-press delay max",
+      "group": "timing",
+      "value": 3000,
+      "unit": "ms",
+      "source": "FUN_00445ddf (0xBB8)"
+    },
+    {
+      "name": "sequence step delay max",
+      "group": "timing",
+      "value": 1000000000,
+      "unit": "ms",
+      "source": "function 0x00406a08"
+    },
+    {
+      "name": "sequence cursor coordinate min",
+      "group": "mouse",
+      "value": -16000,
+      "unit": "px",
+      "source": "function 0x00406a38"
+    },
+    {
+      "name": "sequence cursor coordinate max",
+      "group": "mouse",
+      "value": 16000,
+      "unit": "px",
+      "source": "function 0x00406a6b"
+    },
+    {
+      "name": "popup menu offset min",
+      "group": "menu",
+      "value": -32000,
+      "unit": "px",
+      "source": "function 0x0041059c"
+    },
+    {
+      "name": "popup menu offset max",
+      "group": "menu",
+      "value": 32000,
+      "unit": "px",
+      "source": "function 0x0041059c"
+    },
+    {
+      "name": "active window coordinate min",
+      "group": "window",
+      "value": -32000,
+      "unit": "px",
+      "source": "function 0x00415b7e"
+    },
+    {
+      "name": "active window coordinate max",
+      "group": "window",
+      "value": 32000,
+      "unit": "px",
+      "source": "function 0x00415b7e"
+    },
+    {
+      "name": "active window size max",
+      "group": "window",
+      "value": 32000,
+      "unit": "px",
+      "source": "function 0x00415c34"
+    },
+    {
+      "name": "volume and quality min",
+      "group": "system",
+      "value": 0,
+      "unit": "%",
+      "source": "function 0x00415951"
+    },
+    {
+      "name": "volume and quality max",
+      "group": "system",
+      "value": 100,
+      "unit": "%",
+      "source": "function 0x00415951"
+    },
+    {
+      "name": "macro record hotkey vk",
+      "group": "hotkeys",
+      "value": 123,
+      "unit": "VK_F12",
+      "source": "FUN_00426f98 (0x7B)"
+    },
+    {
+      "name": "macro record hotkey scan code",
+      "group": "hotkeys",
+      "value": 88,
+      "unit": "scancode",
+      "source": "FUN_00426f98 (0x58)"
+    },
+    {
+      "name": "user defined modifier slots",
+      "group": "modifiers",
+      "value": 16,
+      "unit": "slots",
+      "source": "FUN_00428535 (0x61F1B4..0x61F2B4)"
+    },
+    {
+      "name": "extended clipboard slots",
+      "group": "clipboard",
+      "value": 10,
+      "unit": "slots",
+      "estimated": true
+    },
+    {
+      "name": "toolbar button width",
+      "group": "layout",
+      "value": 23,
+      "unit": "px",
+      "source": "FUN_0040b5c3"
+    },
+    {
+      "name": "toolbar button height",
+      "group": "layout",
+      "value": 22,
+      "unit": "px",
+      "source": "FUN_0040b5c3"
+    },
+    {
+      "name": "toolbar group gap",
+      "group": "layout",
+      "value": 7,
+      "unit": "px",
+      "source": "FUN_0040b5c3"
+    }
+  ]
+}

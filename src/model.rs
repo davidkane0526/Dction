@@ -1,0 +1,2062 @@
+use crate::keys::{InputKey, ModifierFlags};
+use serde::{Deserialize, Serialize};
+
+/// 鼠标长按单拍时长（毫秒），反编译自 FUN_00427a2b (`tacts * 100`)
+pub const MOUSE_TACT_DURATION_MS: u64 = 100;
+/// 键盘长按重复计数上限与回绕值，反编译自 FUN_00427a2b (`if (1000 < count) count = 800`)
+pub const KB_REPEAT_CAP: u32 = 1000;
+pub const KB_REPEAT_RESET: u32 = 800;
+/// 自定义修饰键槽位数量（FUN_00428535: 0x61F1B4..0x61F2B4，固定 16 槽位）
+pub const USER_MODIFIER_SLOTS: usize = 16;
+/// 扩展剪贴板槽位数量
+pub const EXTENDED_CLIPBOARD_SLOTS: usize = 10;
+/// 当前配置 schema 版本。旧配置无此字段时反序列化为 0，加载时迁移到当前版本。
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// 动作树最大嵌套深度（根节点为第 1 层）。超限视为损坏配置，走隔离流程，
+/// 避免深层嵌套递归（反序列化/Drop）栈溢出。取 48 是为了让合法配置的
+/// JSON 嵌套深度稳妥低于 serde_json 默认 128 层递归上限。
+pub const MAX_ACTION_TREE_DEPTH: usize = 48;
+/// 全部配置文件中动作节点总数上限（防损坏/恶意配置耗尽内存）
+pub const MAX_ACTION_NODES: usize = 100_000;
+/// 配置文件（Profile）数量上限
+pub const MAX_PROFILES: usize = 1_000;
+/// 例外规则数量上限
+pub const MAX_EXCEPTION_RULES: usize = 10_000;
+
+/// 界面语言
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLanguage {
+    Chinese,
+    English,
+}
+
+impl Default for UiLanguage {
+    fn default() -> Self {
+        UiLanguage::Chinese
+    }
+}
+
+/// 三态锁键条件（忽略 / 开启时 / 关闭时）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TriState {
+    #[default]
+    Ignore,
+    On,
+    Off,
+}
+
+/// 全屏模式条件
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScreenModeCondition {
+    #[default]
+    Ignore,
+    Fullscreen,
+    Windowed,
+}
+
+/// 应用范围（全局或引用某个例外规则）
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExceptionScope {
+    #[default]
+    Everywhere,
+    Exception(u64),
+}
+
+/// 例外匹配模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExceptionMode {
+    #[default]
+    OnlyIn,
+    ExceptIn,
+}
+
+/// 例外条目（应用程序路径、文件夹或窗口标题）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExceptionEntry {
+    ExePath(String),
+    AppFolder(String),
+    WindowTitle(String),
+}
+
+/// 命名例外规则（对应 Dialog 317）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExceptionRule {
+    pub id: u64,
+    pub name: String,
+    pub auto_name: bool,
+    pub mode: ExceptionMode,
+    pub entries: Vec<ExceptionEntry>,
+}
+
+impl Default for ExceptionRule {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            auto_name: true,
+            mode: ExceptionMode::default(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl ExceptionRule {
+    pub fn compute_auto_name(&self) -> String {
+        let prefix = match self.mode {
+            ExceptionMode::OnlyIn => "Only in ",
+            ExceptionMode::ExceptIn => "Except ",
+        };
+        if self.entries.is_empty() {
+            return format!("{}(empty)", prefix);
+        }
+        let parts: Vec<String> = self
+            .entries
+            .iter()
+            .take(3)
+            .map(|e| match e {
+                ExceptionEntry::ExePath(p) => std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(p)
+                    .to_string(),
+                ExceptionEntry::AppFolder(p) => format!("[{}]", p),
+                ExceptionEntry::WindowTitle(t) => format!("\"{}\"", t),
+            })
+            .collect();
+        let suffix = if self.entries.len() > 3 { ", ..." } else { "" };
+        format!("{}{}{}", prefix, parts.join(", "), suffix)
+    }
+}
+
+/// 用户自定义修饰键槽位（1..16，对应 Dialog 199）
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserModifier {
+    pub name: String,
+    pub key: Option<InputKey>,
+    pub extended: bool,
+}
+
+/// 触发器规格（对应 Dialog 121 顶部区域）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TriggerSpec {
+    pub key: Option<InputKey>,
+    pub modifiers: ModifierFlags,
+    pub extended: bool,
+    pub second_press: Option<InputKey>,
+    pub long_press: bool,
+    /// 长按拍数 1..=50（对应原版 0x00448886）
+    pub long_press_tacts: u32,
+}
+
+impl Default for TriggerSpec {
+    fn default() -> Self {
+        Self {
+            key: None,
+            modifiers: ModifierFlags::default(),
+            extended: false,
+            second_press: None,
+            long_press: false,
+            long_press_tacts: 2,
+        }
+    }
+}
+
+impl TriggerSpec {
+    pub fn display_summary(&self, user_mod_names: &[String]) -> String {
+        let Some(k) = self.key else {
+            return "(未定义)".to_string();
+        };
+        let mods = self.modifiers.format_with_user_names(user_mod_names);
+        let mut base = if mods.is_empty() {
+            k.display_name()
+        } else {
+            format!("{} + {}", mods, k.display_name())
+        };
+        if let Some(second) = self.second_press {
+            base.push_str(&format!(" -> {}", second.display_name()));
+        }
+        if self.long_press {
+            base.push_str(&format!(" [长按 {}t]", self.long_press_tacts));
+        }
+        base
+    }
+}
+
+/// 生效条件规格（对应 Dialog 121 Apply 区域）
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConditionSpec {
+    pub scope: ExceptionScope,
+    /// 空字符串表示任意键盘布局
+    pub keyboard_layout: String,
+    pub caps_lock: TriState,
+    pub num_lock: TriState,
+    pub scroll_lock: TriState,
+    pub fullscreen: ScreenModeCondition,
+}
+
+/// 弹出菜单显示位置（对应 Dialog 156）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenuPosition {
+    AtCaret { dx: i32, dy: i32 },
+    AtMouse { dx: i32, dy: i32 },
+    Exact { x: i32, y: i32 },
+}
+
+impl Default for MenuPosition {
+    fn default() -> Self {
+        MenuPosition::AtMouse { dx: 0, dy: 0 }
+    }
+}
+
+/// 光标移动模式（对应 Dialog 120）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CursorMoveMode {
+    #[default]
+    Screen,
+    ActiveWindow,
+    RelativeShift,
+}
+
+/// 光标定位四角锚点（对应 Dialog 120）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CornerAnchor {
+    #[default]
+    UpperLeft,
+    UpperRight,
+    LowerLeft,
+    LowerRight,
+}
+
+/// 缺失按键字段的占位值（VK 0 为无效键，校验时会被清理）
+fn default_input_key() -> InputKey {
+    InputKey::VirtualKey(0)
+}
+
+/// 按键序列单步（对应 Dialog 120）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SequenceStep {
+    KeyEvent {
+        #[serde(default = "default_input_key")]
+        key: InputKey,
+        #[serde(default)]
+        pressed: bool,
+        #[serde(default)]
+        extended: bool,
+    },
+    Delay {
+        #[serde(default)]
+        ms: u32,
+    },
+    CursorMove {
+        #[serde(default)]
+        mode: CursorMoveMode,
+        #[serde(default)]
+        anchor: CornerAnchor,
+        #[serde(default)]
+        x: i32,
+        #[serde(default)]
+        y: i32,
+    },
+}
+
+/// 粘贴文本格式（对应 Dialog 200）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PasteFormat {
+    #[default]
+    PlainText,
+    RtfText,
+}
+
+/// 启动程序/打开网页的 12 种 Win32 窗口显示方式（对应 0x1ad87c..0x1ad99c）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowShowMode {
+    #[default]
+    Normal,
+    Hidden,
+    Minimized,
+    Maximized,
+    Inactive,
+    Show,
+    Minimize,
+    ShowMinNoActive,
+    ShowNoActivate,
+    Restore,
+    ShowDefault,
+    ForceMinimize,
+}
+
+impl WindowShowMode {
+    pub const ALL: &'static [WindowShowMode] = &[
+        WindowShowMode::Normal,
+        WindowShowMode::Hidden,
+        WindowShowMode::Minimized,
+        WindowShowMode::Maximized,
+        WindowShowMode::Inactive,
+        WindowShowMode::Show,
+        WindowShowMode::Minimize,
+        WindowShowMode::ShowMinNoActive,
+        WindowShowMode::ShowNoActivate,
+        WindowShowMode::Restore,
+        WindowShowMode::ShowDefault,
+        WindowShowMode::ForceMinimize,
+    ];
+
+    pub fn label(self, zh: bool) -> &'static str {
+        if zh {
+            match self {
+                WindowShowMode::Normal => "正常",
+                WindowShowMode::Hidden => "隐藏",
+                WindowShowMode::Minimized => "最小化",
+                WindowShowMode::Maximized => "最大化",
+                WindowShowMode::Inactive => "非活动",
+                WindowShowMode::Show => "显示",
+                WindowShowMode::Minimize => "最小化窗口",
+                WindowShowMode::ShowMinNoActive => "最小化显示但不激活",
+                WindowShowMode::ShowNoActivate => "显示但不激活",
+                WindowShowMode::Restore => "还原",
+                WindowShowMode::ShowDefault => "显示（默认）",
+                WindowShowMode::ForceMinimize => "强制最小化",
+            }
+        } else {
+            match self {
+                WindowShowMode::Normal => "Normal",
+                WindowShowMode::Hidden => "Hidden",
+                WindowShowMode::Minimized => "Minimized",
+                WindowShowMode::Maximized => "Maximized",
+                WindowShowMode::Inactive => "Inactive",
+                WindowShowMode::Show => "Show",
+                WindowShowMode::Minimize => "Minimize",
+                WindowShowMode::ShowMinNoActive => "Show minimized without activating",
+                WindowShowMode::ShowNoActivate => "Show without activating",
+                WindowShowMode::Restore => "Restore",
+                WindowShowMode::ShowDefault => "Show (default)",
+                WindowShowMode::ForceMinimize => "Force to minimize",
+            }
+        }
+    }
+
+    pub fn to_win32_sw(self) -> i32 {
+        match self {
+            WindowShowMode::Hidden => 0,
+            WindowShowMode::Normal => 1,
+            WindowShowMode::Minimized => 2,
+            WindowShowMode::Maximized => 3,
+            WindowShowMode::Inactive => 4,
+            WindowShowMode::Show => 5,
+            WindowShowMode::Minimize => 6,
+            WindowShowMode::ShowMinNoActive => 7,
+            WindowShowMode::ShowNoActivate => 8,
+            WindowShowMode::Restore => 9,
+            WindowShowMode::ShowDefault => 10,
+            WindowShowMode::ForceMinimize => 11,
+        }
+    }
+}
+
+/// 截图来源（对应 Dialog 158）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScreenshotSource {
+    #[default]
+    FullScreen,
+    ActiveWindow,
+    SelectedRegion,
+}
+
+/// 截图文件格式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImageFormatKind {
+    #[default]
+    Png,
+    Jpeg,
+    Bmp,
+}
+
+impl ImageFormatKind {
+    pub fn ext(self) -> &'static str {
+        match self {
+            ImageFormatKind::Png => "png",
+            ImageFormatKind::Jpeg => "jpg",
+            ImageFormatKind::Bmp => "bmp",
+        }
+    }
+}
+
+/// 活动窗口子操作（对应 Dialog 127）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ActiveWindowOp {
+    #[default]
+    Close,
+    Minimize,
+    Maximize,
+    MinimizeRestore,
+    MinimizeMaximize,
+    Hide,
+    HideShow,
+    Redraw,
+    Move,
+    Resize,
+    MoveAndResize,
+}
+
+/// 电源管理子操作
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PowerOp {
+    #[default]
+    Sleep,
+    LightSleep,
+    Hibernate,
+    LogOut,
+    Restart,
+    ShutDown,
+}
+
+/// 显示器电源子操作
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MonitorOp {
+    #[default]
+    TurnOff,
+    TurnOn,
+}
+
+/// 声音子操作
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SoundOp {
+    #[default]
+    ToggleMute,
+    Mute,
+    Unmute,
+    SetVolume,
+    VolumeDown,
+    VolumeUp,
+}
+
+/// 系统命令种类（对应 Dialog 127）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SysCommandKind {
+    ActiveWindow {
+        #[serde(default)]
+        op: ActiveWindowOp,
+        #[serde(default)]
+        move_enabled: bool,
+        #[serde(default)]
+        left: i32,
+        #[serde(default)]
+        top: i32,
+        #[serde(default)]
+        resize_enabled: bool,
+        #[serde(default)]
+        width: i32,
+        #[serde(default)]
+        height: i32,
+        #[serde(default)]
+        redraw: bool,
+    },
+    MinimizeAllWindows,
+    MinimizeOrRestoreAllWindows,
+    StartScreensaver,
+    Power {
+        #[serde(default)]
+        op: PowerOp,
+        #[serde(default)]
+        force: bool,
+    },
+    Monitor {
+        #[serde(default)]
+        op: MonitorOp,
+    },
+    Sound {
+        #[serde(default)]
+        op: SoundOp,
+        #[serde(default)]
+        volume_percent: u8,
+    },
+}
+
+impl Default for SysCommandKind {
+    fn default() -> Self {
+        SysCommandKind::ActiveWindow {
+            op: ActiveWindowOp::MinimizeRestore,
+            move_enabled: false,
+            left: 100,
+            top: 100,
+            resize_enabled: false,
+            width: 1024,
+            height: 768,
+            redraw: true,
+        }
+    }
+}
+
+/// Key Manager 自身控制子操作（对应 Dialog 114）
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KmControlKind {
+    #[default]
+    PauseToggle,
+    Pause,
+    Unpause,
+    StopAction,
+    PreviousProfile,
+    NextProfile,
+    SelectProfile(String),
+}
+
+/// 扩展剪贴板操作（对应 Dialog 115）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExtClipboardOp {
+    #[default]
+    CopyTo,
+    CutTo,
+    PasteFrom,
+}
+
+/// 13 种动作类型 + 菜单分隔符（完整覆盖原版全部动作类型）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionKind {
+    PopupMenu {
+        #[serde(default)]
+        focus_menu: bool,
+        #[serde(default)]
+        position: MenuPosition,
+    },
+    MenuSeparator,
+    KeyCombination {
+        #[serde(default)]
+        key: Option<InputKey>,
+        #[serde(default)]
+        modifiers: ModifierFlags,
+        #[serde(default)]
+        extended: bool,
+        #[serde(default)]
+        direct_global_remap: bool,
+    },
+    KeyBlocking {
+        #[serde(default)]
+        full_block: bool,
+    },
+    KeySequence {
+        #[serde(default)]
+        steps: Vec<SequenceStep>,
+        #[serde(default)]
+        return_cursor: bool,
+    },
+    TypeText {
+        #[serde(default)]
+        text: String,
+    },
+    PasteText {
+        #[serde(default)]
+        format: PasteFormat,
+        #[serde(default)]
+        text: String,
+    },
+    LaunchProgram {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        params: String,
+        #[serde(default)]
+        show_mode: WindowShowMode,
+    },
+    OpenWebPage {
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        show_mode: WindowShowMode,
+    },
+    CreateEmail {
+        #[serde(default)]
+        to: String,
+        #[serde(default)]
+        cc: String,
+        #[serde(default)]
+        bcc: String,
+        #[serde(default)]
+        subject: String,
+        #[serde(default)]
+        body: String,
+    },
+    MakeScreenshot {
+        #[serde(default)]
+        source: ScreenshotSource,
+        #[serde(default)]
+        include_frame: bool,
+        #[serde(default)]
+        resize_enabled: bool,
+        #[serde(default)]
+        resize_w: u32,
+        #[serde(default)]
+        resize_h: u32,
+        #[serde(default)]
+        keep_aspect: bool,
+        #[serde(default)]
+        save_to_clipboard: bool,
+        #[serde(default)]
+        save_to_file: bool,
+        #[serde(default)]
+        format: ImageFormatKind,
+        #[serde(default)]
+        quality: u8,
+        #[serde(default)]
+        ask_path: bool,
+        #[serde(default)]
+        folder: String,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        include_date: bool,
+        #[serde(default)]
+        include_counter: bool,
+        #[serde(default)]
+        counter: u32,
+        #[serde(default)]
+        suffix: String,
+    },
+    SystemCommand {
+        #[serde(default)]
+        command: SysCommandKind,
+    },
+    KeyManagerControl {
+        #[serde(default)]
+        control: KmControlKind,
+    },
+    ExtendedClipboard {
+        #[serde(default)]
+        op: ExtClipboardOp,
+        #[serde(default)]
+        slot: usize,
+    },
+}
+
+impl Default for ActionKind {
+    /// 缺失/未知动作的惰性默认值：无按键的组合键，永不触发任何效果
+    fn default() -> Self {
+        ActionKind::KeyCombination {
+            key: None,
+            modifiers: ModifierFlags::default(),
+            extended: false,
+            direct_global_remap: false,
+        }
+    }
+}
+
+impl ActionKind {
+    pub fn type_index(&self) -> usize {
+        match self {
+            ActionKind::PopupMenu { .. } => 0,
+            ActionKind::KeyCombination { .. } => 1,
+            ActionKind::KeyBlocking { .. } => 2,
+            ActionKind::KeySequence { .. } => 3,
+            ActionKind::TypeText { .. } => 4,
+            ActionKind::PasteText { .. } => 5,
+            ActionKind::LaunchProgram { .. } => 6,
+            ActionKind::OpenWebPage { .. } => 7,
+            ActionKind::CreateEmail { .. } => 8,
+            ActionKind::MakeScreenshot { .. } => 9,
+            ActionKind::SystemCommand { .. } => 10,
+            ActionKind::KeyManagerControl { .. } => 11,
+            ActionKind::ExtendedClipboard { .. } => 12,
+            ActionKind::MenuSeparator => 99,
+        }
+    }
+
+    pub fn default_for_index(idx: usize) -> Self {
+        match idx {
+            0 => ActionKind::PopupMenu {
+                focus_menu: true,
+                position: MenuPosition::AtMouse { dx: 0, dy: 0 },
+            },
+            1 => ActionKind::KeyCombination {
+                key: None,
+                modifiers: ModifierFlags::default(),
+                extended: false,
+                direct_global_remap: false,
+            },
+            2 => ActionKind::KeyBlocking { full_block: false },
+            3 => ActionKind::KeySequence {
+                steps: Vec::new(),
+                return_cursor: false,
+            },
+            4 => ActionKind::TypeText {
+                text: String::new(),
+            },
+            5 => ActionKind::PasteText {
+                format: PasteFormat::PlainText,
+                text: String::new(),
+            },
+            6 => ActionKind::LaunchProgram {
+                path: String::new(),
+                params: String::new(),
+                show_mode: WindowShowMode::Normal,
+            },
+            7 => ActionKind::OpenWebPage {
+                url: "https://".to_string(),
+                show_mode: WindowShowMode::Normal,
+            },
+            8 => ActionKind::CreateEmail {
+                to: String::new(),
+                cc: String::new(),
+                bcc: String::new(),
+                subject: String::new(),
+                body: String::new(),
+            },
+            9 => ActionKind::MakeScreenshot {
+                source: ScreenshotSource::FullScreen,
+                include_frame: true,
+                resize_enabled: false,
+                resize_w: 1920,
+                resize_h: 1080,
+                keep_aspect: true,
+                save_to_clipboard: true,
+                save_to_file: false,
+                format: ImageFormatKind::Png,
+                quality: 90,
+                ask_path: false,
+                folder: String::new(),
+                prefix: "screenshot_".to_string(),
+                include_date: true,
+                include_counter: true,
+                counter: 1,
+                suffix: String::new(),
+            },
+            10 => ActionKind::SystemCommand {
+                command: SysCommandKind::default(),
+            },
+            11 => ActionKind::KeyManagerControl {
+                control: KmControlKind::PauseToggle,
+            },
+            12 => ActionKind::ExtendedClipboard {
+                op: ExtClipboardOp::CopyTo,
+                slot: 0,
+            },
+            _ => ActionKind::KeyCombination {
+                key: None,
+                modifiers: ModifierFlags::default(),
+                extended: false,
+                direct_global_remap: false,
+            },
+        }
+    }
+
+    pub fn type_name_by_index(idx: usize, zh: bool) -> &'static str {
+        if zh {
+            match idx {
+                0 => "弹出菜单 / 文件夹",
+                1 => "按键或组合键",
+                2 => "屏蔽按键",
+                3 => "按键序列",
+                4 => "模拟输入文本",
+                5 => "粘贴文本",
+                6 => "启动程序或打开文件",
+                7 => "打开网页",
+                8 => "创建电子邮件",
+                9 => "截取屏幕",
+                10 => "系统命令",
+                11 => "控制 Dction",
+                12 => "扩展剪贴板",
+                _ => "动作",
+            }
+        } else {
+            match idx {
+                0 => "Popup menu/Folder",
+                1 => "Key or key combination",
+                2 => "Key blocking",
+                3 => "Key sequence",
+                4 => "Type text",
+                5 => "Paste text",
+                6 => "Launch a program or file",
+                7 => "Open a web page",
+                8 => "Create an email message",
+                9 => "Make a screenshot",
+                10 => "System command",
+                11 => "Dction control",
+                12 => "Extended Clipboard",
+                _ => "Action",
+            }
+        }
+    }
+
+    pub fn is_folder(&self) -> bool {
+        matches!(self, ActionKind::PopupMenu { .. })
+    }
+
+    pub fn is_separator(&self) -> bool {
+        matches!(self, ActionKind::MenuSeparator)
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            ActionKind::PopupMenu { .. } => "MENU",
+            ActionKind::MenuSeparator => "---",
+            ActionKind::KeyCombination { .. } => "KEY",
+            ActionKind::KeyBlocking { .. } => "BLK",
+            ActionKind::KeySequence { .. } => "SEQ",
+            ActionKind::TypeText { .. } => "TYPE",
+            ActionKind::PasteText { .. } => "PASTE",
+            ActionKind::LaunchProgram { .. } => "RUN",
+            ActionKind::OpenWebPage { .. } => "WEB",
+            ActionKind::CreateEmail { .. } => "MAIL",
+            ActionKind::MakeScreenshot { .. } => "SHOT",
+            ActionKind::SystemCommand { .. } => "SYS",
+            ActionKind::KeyManagerControl { .. } => "CTRL",
+            ActionKind::ExtendedClipboard { .. } => "CLIP",
+        }
+    }
+
+    pub fn auto_name(&self, user_mod_names: &[String], zh: bool) -> String {
+        match self {
+            ActionKind::PopupMenu { .. } => {
+                if zh {
+                    "弹出菜单".into()
+                } else {
+                    "Popup menu".into()
+                }
+            }
+            ActionKind::MenuSeparator => "──────────".into(),
+            ActionKind::KeyCombination {
+                key,
+                modifiers,
+                direct_global_remap,
+                ..
+            } => {
+                let k = key
+                    .map(|k| k.display_name())
+                    .unwrap_or_else(|| "(none)".into());
+                let m = modifiers.format_with_user_names(user_mod_names);
+                let combo = if m.is_empty() {
+                    k
+                } else {
+                    format!("{} + {}", m, k)
+                };
+                if *direct_global_remap {
+                    format!("{} [Direct]", combo)
+                } else if zh {
+                    format!("按下 {}", combo)
+                } else {
+                    format!("Press {}", combo)
+                }
+            }
+            ActionKind::KeyBlocking { full_block } => {
+                if *full_block {
+                    if zh {
+                        "完全屏蔽".into()
+                    } else {
+                        "Fully blocked".into()
+                    }
+                } else if zh {
+                    "屏蔽按键".into()
+                } else {
+                    "Blocked".into()
+                }
+            }
+            ActionKind::KeySequence { steps, .. } => {
+                if zh {
+                    format!("按键序列（{} 步）", steps.len())
+                } else {
+                    format!("Key sequence ({} steps)", steps.len())
+                }
+            }
+            ActionKind::TypeText { text } => {
+                let preview: String = text.chars().take(24).collect();
+                let preview = preview.replace('\n', " ");
+                if zh {
+                    format!("输入文本: {}", preview)
+                } else {
+                    format!("Type: {}", preview)
+                }
+            }
+            ActionKind::PasteText { text, .. } => {
+                let preview: String = text.chars().take(24).collect();
+                let preview = preview.replace('\n', " ");
+                if zh {
+                    format!("粘贴文本: {}", preview)
+                } else {
+                    format!("Paste: {}", preview)
+                }
+            }
+            ActionKind::LaunchProgram { path, .. } => {
+                let file = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                if zh {
+                    format!("打开 {}", file)
+                } else {
+                    format!("Open {}", file)
+                }
+            }
+            ActionKind::OpenWebPage { url, .. } => {
+                if zh {
+                    format!("网页 {}", url)
+                } else {
+                    format!("Page {}", url)
+                }
+            }
+            ActionKind::CreateEmail { to, subject, .. } => {
+                if !subject.is_empty() {
+                    format!("Mail: {} ({})", to, subject)
+                } else {
+                    format!("Mail: {}", to)
+                }
+            }
+            ActionKind::MakeScreenshot { source, .. } => match source {
+                ScreenshotSource::FullScreen => {
+                    if zh {
+                        "截取全屏".into()
+                    } else {
+                        "Screenshot: Full screen".into()
+                    }
+                }
+                ScreenshotSource::ActiveWindow => {
+                    if zh {
+                        "截取活动窗口".into()
+                    } else {
+                        "Screenshot: Active window".into()
+                    }
+                }
+                ScreenshotSource::SelectedRegion => {
+                    if zh {
+                        "截取选定区域".into()
+                    } else {
+                        "Screenshot: Region".into()
+                    }
+                }
+            },
+            ActionKind::SystemCommand { command } => match command {
+                SysCommandKind::ActiveWindow { op, .. } => format!("Window: {:?}", op),
+                SysCommandKind::MinimizeAllWindows => {
+                    if zh {
+                        "最小化所有窗口".into()
+                    } else {
+                        "Minimize all windows".into()
+                    }
+                }
+                SysCommandKind::MinimizeOrRestoreAllWindows => {
+                    if zh {
+                        "最小化/还原所有窗口".into()
+                    } else {
+                        "Minimize/Restore all windows".into()
+                    }
+                }
+                SysCommandKind::StartScreensaver => {
+                    if zh {
+                        "启动屏幕保护程序".into()
+                    } else {
+                        "Start screensaver".into()
+                    }
+                }
+                SysCommandKind::Power { op, .. } => format!("Power: {:?}", op),
+                SysCommandKind::Monitor { op } => format!("Monitor: {:?}", op),
+                SysCommandKind::Sound { op, volume_percent } => match op {
+                    SoundOp::SetVolume => format!("Sound: Set volume {}%", volume_percent),
+                    _ => format!("Sound: {:?}", op),
+                },
+            },
+            ActionKind::KeyManagerControl { control } => match control {
+                KmControlKind::PauseToggle => {
+                    if zh {
+                        "暂停/恢复 Dction".into()
+                    } else {
+                        "Pause/Resume".into()
+                    }
+                }
+                KmControlKind::Pause => {
+                    if zh {
+                        "暂停 Dction".into()
+                    } else {
+                        "Pause".into()
+                    }
+                }
+                KmControlKind::Unpause => {
+                    if zh {
+                        "恢复 Dction".into()
+                    } else {
+                        "Resume".into()
+                    }
+                }
+                KmControlKind::StopAction => {
+                    if zh {
+                        "中止当前动作".into()
+                    } else {
+                        "Stop current action".into()
+                    }
+                }
+                KmControlKind::PreviousProfile => {
+                    if zh {
+                        "上一个配置文件".into()
+                    } else {
+                        "Previous profile".into()
+                    }
+                }
+                KmControlKind::NextProfile => {
+                    if zh {
+                        "下一个配置文件".into()
+                    } else {
+                        "Next profile".into()
+                    }
+                }
+                KmControlKind::SelectProfile(p) => format!("Profile: {}", p),
+            },
+            ActionKind::ExtendedClipboard { op, slot } => {
+                let op_s = match (op, zh) {
+                    (ExtClipboardOp::CopyTo, true) => "复制到",
+                    (ExtClipboardOp::CutTo, true) => "剪切到",
+                    (ExtClipboardOp::PasteFrom, true) => "粘贴自",
+                    (ExtClipboardOp::CopyTo, false) => "Copy to",
+                    (ExtClipboardOp::CutTo, false) => "Cut to",
+                    (ExtClipboardOp::PasteFrom, false) => "Paste from",
+                };
+                format!("{} #{}", op_s, slot + 1)
+            }
+        }
+    }
+}
+
+/// 动作树节点（文件夹/弹出菜单、普通动作或菜单分隔符）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionNode {
+    pub id: u64,
+    pub enabled: bool,
+    pub name: String,
+    pub auto_name: bool,
+    pub trigger: TriggerSpec,
+    pub condition: ConditionSpec,
+    pub kind: ActionKind,
+    pub children: Vec<ActionNode>,
+    pub expanded: bool,
+}
+
+impl Default for ActionNode {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            // 缺失字段时默认禁用，避免未知动作被意外启用
+            enabled: false,
+            name: String::new(),
+            auto_name: true,
+            trigger: TriggerSpec::default(),
+            condition: ConditionSpec::default(),
+            kind: ActionKind::default(),
+            children: Vec::new(),
+            expanded: false,
+        }
+    }
+}
+
+/// 迭代统计 (文件夹数, 动作数)，不递归，深层嵌套不栈溢出。
+/// 非文件夹节点若带有 children（异常数据），其子节点也计入统计，
+/// 使其存在对用户可见；数据本身保留不丢弃（引擎不应执行非文件夹的
+/// 子节点，UI 应能呈现/清理这类节点）。
+fn count_stats_iter<'a>(roots: impl Iterator<Item = &'a ActionNode>) -> (usize, usize) {
+    let mut folders = 0usize;
+    let mut actions = 0usize;
+    let mut stack: Vec<&ActionNode> = roots.collect();
+    while let Some(node) = stack.pop() {
+        if node.kind.is_folder() {
+            folders += 1;
+        } else if !node.kind.is_separator() {
+            actions += 1;
+        }
+        stack.extend(node.children.iter());
+    }
+    (folders, actions)
+}
+
+impl ActionNode {
+    pub fn count_stats(&self) -> (usize, usize) {
+        count_stats_iter(std::iter::once(self))
+    }
+}
+
+/// 配置文件（Profile）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub id: u64,
+    pub name: String,
+    pub items: Vec<ActionNode>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            items: Vec::new(),
+        }
+    }
+}
+
+impl Profile {
+    pub fn count_stats(&self) -> (usize, usize) {
+        count_stats_iter(self.items.iter())
+    }
+}
+
+/// 全局选项（完整对应原版 Dialog 164 与 settings.dat）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppOptions {
+    /// 启动时随 Windows 自启
+    pub launch_on_startup: bool,
+    /// 在任务栏显示图标
+    pub show_in_taskbar: bool,
+    /// 恢复修饰键原始状态（Alt/Ctrl/Shift/Win）
+    pub restore_modifiers: bool,
+    /// 重映射内部程序模拟的键盘按键
+    pub remap_programmatic_keys: bool,
+    /// 重映射内部程序模拟的鼠标按键
+    pub remap_programmatic_mouse: bool,
+    /// 粘贴文本与获取选中文本后恢复原剪贴板内容
+    pub restore_clipboard: bool,
+    /// 粘贴/获取选中文本延时（默认 300ms，范围 0..=10000）
+    pub paste_delay_ms: u32,
+    /// 按键序列步间默认延时（默认 10ms，范围 0..=3000）
+    pub key_sequence_delay_ms: u32,
+    /// 模拟输入文本字间默认延时（默认 10ms，范围 0..=3000）
+    pub type_text_delay_ms: u32,
+    /// 开始录制按键序列热键（默认 F12 / VK=123）
+    pub record_start_vk: u16,
+    /// 停止录制按键序列热键（默认 F12 / VK=123）
+    pub record_stop_vk: u16,
+    /// 导出备份时是否默认包含扩展剪贴板内容（默认 false，更安全；
+    /// 扩展剪贴板在主配置中为明文存储，导出前应由用户显式确认）
+    pub export_clipboard: bool,
+}
+
+impl Default for AppOptions {
+    fn default() -> Self {
+        Self {
+            launch_on_startup: false,
+            show_in_taskbar: true,
+            restore_modifiers: true,
+            remap_programmatic_keys: false,
+            remap_programmatic_mouse: false,
+            restore_clipboard: true,
+            paste_delay_ms: 300,
+            key_sequence_delay_ms: 10,
+            type_text_delay_ms: 10,
+            record_start_vk: 0x7B, // VK_F12 (123)
+            record_stop_vk: 0x7B,  // VK_F12 (123)
+            export_clipboard: false,
+        }
+    }
+}
+
+/// 顶层应用配置（可序列化到磁盘与导入/导出）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// 配置 schema 版本；旧配置缺失此字段时为 0，加载时迁移。
+    /// 高于 CURRENT_SCHEMA_VERSION 表示由更新版本程序写入。
+    #[serde(default)]
+    pub schema_version: u32,
+    pub next_id: u64,
+    pub language: UiLanguage,
+    pub paused: bool,
+    pub active_profile_idx: usize,
+    pub profiles: Vec<Profile>,
+    pub exceptions: Vec<ExceptionRule>,
+    pub user_modifiers: Vec<UserModifier>,
+    pub user_modifiers_auto_name: bool,
+    pub options: AppOptions,
+    pub extended_clipboard: Vec<String>,
+}
+
+impl Default for AppConfig {
+    /// 空的默认配置：一个空 Profile、无示例动作、无例外规则。
+    /// 配置损坏且备份也不可用时返回此配置（绝不回退到带示例的配置）。
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            next_id: 2,
+            language: UiLanguage::default(),
+            paused: false,
+            active_profile_idx: 0,
+            profiles: vec![Profile {
+                id: 1,
+                name: "Default profile".into(),
+                items: Vec::new(),
+            }],
+            exceptions: Vec::new(),
+            user_modifiers: vec![UserModifier::default(); USER_MODIFIER_SLOTS],
+            user_modifiers_auto_name: true,
+            options: AppOptions::default(),
+            extended_clipboard: vec![String::new(); EXTENDED_CLIPBOARD_SLOTS],
+        }
+    }
+}
+
+/// VK 码是否合法（1..=0xFE；0 与 0xFF 为无效/保留）
+fn is_valid_vk(vk: u16) -> bool {
+    (1..=0xFE).contains(&vk)
+}
+
+/// 若按键为无效 VK 则清除为 None
+fn sanitize_key(key: &mut Option<InputKey>) {
+    if let Some(InputKey::VirtualKey(vk)) = *key {
+        if !is_valid_vk(vk) {
+            *key = None;
+        }
+    }
+}
+
+const MAX_COORD: i32 = 100_000;
+const MAX_MENU_OFFSET: i32 = 10_000;
+const MAX_WINDOW_SIZE: i32 = 100_000;
+const MAX_SCREENSHOT_DIM: u32 = 16_384;
+/// 按键序列单步延时上限（MECHANICS: 0x3B9ACA00）
+const MAX_SEQUENCE_STEP_DELAY_MS: u32 = 1_000_000_000;
+
+/// 对单个动作种类的参数做范围 clamp
+fn clamp_action_kind(kind: &mut ActionKind) {
+    match kind {
+        ActionKind::PopupMenu { position, .. } => match position {
+            MenuPosition::AtCaret { dx, dy } | MenuPosition::AtMouse { dx, dy } => {
+                *dx = (*dx).clamp(-MAX_MENU_OFFSET, MAX_MENU_OFFSET);
+                *dy = (*dy).clamp(-MAX_MENU_OFFSET, MAX_MENU_OFFSET);
+            }
+            MenuPosition::Exact { x, y } => {
+                *x = (*x).clamp(-MAX_COORD, MAX_COORD);
+                *y = (*y).clamp(-MAX_COORD, MAX_COORD);
+            }
+        },
+        ActionKind::KeyCombination { key, .. } => sanitize_key(key),
+        ActionKind::KeySequence { steps, .. } => {
+            // 移除按键为无效 VK 的步（缺字段占位 VK 0 等），其余步保留
+            steps.retain(|step| {
+                !matches!(
+                    step,
+                    SequenceStep::KeyEvent {
+                        key: InputKey::VirtualKey(vk),
+                        ..
+                    } if !is_valid_vk(*vk)
+                )
+            });
+            for step in steps.iter_mut() {
+                match step {
+                    SequenceStep::Delay { ms } => {
+                        *ms = (*ms).min(MAX_SEQUENCE_STEP_DELAY_MS);
+                    }
+                    SequenceStep::CursorMove { x, y, .. } => {
+                        *x = (*x).clamp(-MAX_COORD, MAX_COORD);
+                        *y = (*y).clamp(-MAX_COORD, MAX_COORD);
+                    }
+                    SequenceStep::KeyEvent { .. } => {}
+                }
+            }
+        }
+        ActionKind::MakeScreenshot {
+            resize_w,
+            resize_h,
+            quality,
+            ..
+        } => {
+            *resize_w = (*resize_w).clamp(1, MAX_SCREENSHOT_DIM);
+            *resize_h = (*resize_h).clamp(1, MAX_SCREENSHOT_DIM);
+            *quality = (*quality).min(100);
+        }
+        ActionKind::SystemCommand { command } => match command {
+            SysCommandKind::ActiveWindow {
+                left,
+                top,
+                width,
+                height,
+                ..
+            } => {
+                *left = (*left).clamp(-MAX_COORD, MAX_COORD);
+                *top = (*top).clamp(-MAX_COORD, MAX_COORD);
+                *width = (*width).clamp(1, MAX_WINDOW_SIZE);
+                *height = (*height).clamp(1, MAX_WINDOW_SIZE);
+            }
+            SysCommandKind::Sound { volume_percent, .. } => {
+                *volume_percent = (*volume_percent).min(100);
+            }
+            _ => {}
+        },
+        ActionKind::ExtendedClipboard { slot, .. } => {
+            *slot = (*slot).min(EXTENDED_CLIPBOARD_SLOTS - 1);
+        }
+        _ => {}
+    }
+}
+
+impl AppConfig {
+    /// 分配新 ID。正常情况下单调递增且不与已有 ID 重复
+    /// （前提是配置经过 validate_and_clamp，next_id 大于全部已有 ID）。
+    /// next_id 耗尽（u64::MAX）时回绕查找最小未用 ID，不 panic、不重复；
+    /// 调用方应把返回的 ID 立即写入配置，后续分配才能避开它。
+    pub fn alloc_id(&mut self) -> u64 {
+        if self.next_id == 0 {
+            // 损坏/未初始化的 next_id：抬升到已有最大 ID 之后
+            self.next_id = self.max_id_in_use().saturating_add(1).max(1);
+        }
+        if self.next_id < u64::MAX {
+            let id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+        // ID 空间耗尽（实际不可达）：找最小未用正 ID
+        let used = self.all_ids();
+        let mut candidate = 1u64;
+        while used.contains(&candidate) {
+            match candidate.checked_add(1) {
+                Some(next) => candidate = next,
+                // 全部 u64 都被占用在内存上不可能发生
+                None => return u64::MAX,
+            }
+        }
+        candidate
+    }
+
+    /// 全部已用 ID（例外规则 + Profile + 动作节点），迭代遍历
+    fn all_ids(&self) -> std::collections::HashSet<u64> {
+        let mut ids = std::collections::HashSet::new();
+        for rule in &self.exceptions {
+            ids.insert(rule.id);
+        }
+        for profile in &self.profiles {
+            ids.insert(profile.id);
+            let mut stack: Vec<&ActionNode> = profile.items.iter().collect();
+            while let Some(node) = stack.pop() {
+                ids.insert(node.id);
+                stack.extend(node.children.iter());
+            }
+        }
+        ids
+    }
+
+    /// 当前配置中最大的已用 ID（无任何 ID 时为 0）
+    pub fn max_id_in_use(&self) -> u64 {
+        self.all_ids().into_iter().max().unwrap_or(0)
+    }
+
+    /// 当前活动 Profile。profiles 为空时返回静态空 Profile，绝不 panic；
+    /// 正常加载/导入后 validate_and_clamp 会保证至少有一个 Profile。
+    pub fn active_profile(&self) -> &Profile {
+        static EMPTY_PROFILE: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
+        if self.profiles.is_empty() {
+            return EMPTY_PROFILE.get_or_init(Profile::default);
+        }
+        let idx = self.active_profile_idx.min(self.profiles.len() - 1);
+        &self.profiles[idx]
+    }
+
+    pub fn active_profile_mut(&mut self) -> &mut Profile {
+        if self.profiles.is_empty() {
+            let id = self.alloc_id();
+            self.profiles.push(Profile {
+                id,
+                name: "Default profile".into(),
+                items: Vec::new(),
+            });
+        }
+        let idx = self.active_profile_idx.min(self.profiles.len() - 1);
+        self.active_profile_idx = idx;
+        &mut self.profiles[idx]
+    }
+
+    pub fn user_mod_names(&self) -> Vec<String> {
+        self.user_modifiers
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                if !m.name.trim().is_empty() {
+                    m.name.clone()
+                } else if let Some(k) = m.key {
+                    k.display_name()
+                } else {
+                    format!("Mod{}", i + 1)
+                }
+            })
+            .collect()
+    }
+
+    pub fn exception_name(&self, scope: &ExceptionScope, zh: bool) -> String {
+        match scope {
+            ExceptionScope::Everywhere => {
+                if zh {
+                    "所有程序".into()
+                } else {
+                    "Everywhere".into()
+                }
+            }
+            ExceptionScope::Exception(id) => match self.exceptions.iter().find(|e| e.id == *id) {
+                Some(rule) => {
+                    if rule.name.trim().is_empty() {
+                        rule.compute_auto_name()
+                    } else {
+                        rule.name.clone()
+                    }
+                }
+                // 悬空引用：明确标记失效，绝不伪装成「所有程序」（审计 P2 fail-open）。
+                // 引擎对悬空引用必须 fail-closed（不匹配任何程序），见报告说明。
+                None => {
+                    if zh {
+                        "（已失效的例外规则）".into()
+                    } else {
+                        "(missing exception rule)".into()
+                    }
+                }
+            },
+        }
+    }
+
+    /// 指向不存在例外规则的动作节点数量（悬空引用），迭代遍历
+    pub fn dangling_exception_refs(&self) -> usize {
+        let rule_ids: std::collections::HashSet<u64> =
+            self.exceptions.iter().map(|e| e.id).collect();
+        let mut count = 0usize;
+        for profile in &self.profiles {
+            let mut stack: Vec<&ActionNode> = profile.items.iter().collect();
+            while let Some(node) = stack.pop() {
+                if let ExceptionScope::Exception(id) = node.condition.scope {
+                    if !rule_ids.contains(&id) {
+                        count += 1;
+                    }
+                }
+                stack.extend(node.children.iter());
+            }
+        }
+        count
+    }
+
+    /// 检查动作树深度/节点数等结构上限。超限返回 Err，
+    /// 调用方（存储层）应走损坏隔离/拒绝导入流程，而不是继续使用。
+    pub fn check_tree_limits(&self) -> Result<(), String> {
+        if self.profiles.len() > MAX_PROFILES {
+            return Err(format!(
+                "配置文件数量 {} 超过上限 {}",
+                self.profiles.len(),
+                MAX_PROFILES
+            ));
+        }
+        if self.exceptions.len() > MAX_EXCEPTION_RULES {
+            return Err(format!(
+                "例外规则数量 {} 超过上限 {}",
+                self.exceptions.len(),
+                MAX_EXCEPTION_RULES
+            ));
+        }
+        let mut total_nodes = 0usize;
+        for profile in &self.profiles {
+            let mut stack: Vec<(&ActionNode, usize)> =
+                profile.items.iter().map(|n| (n, 1usize)).collect();
+            while let Some((node, depth)) = stack.pop() {
+                if depth > MAX_ACTION_TREE_DEPTH {
+                    return Err(format!(
+                        "动作树嵌套深度超过上限 {} 层",
+                        MAX_ACTION_TREE_DEPTH
+                    ));
+                }
+                total_nodes += 1;
+                if total_nodes > MAX_ACTION_NODES {
+                    return Err(format!("动作节点总数超过上限 {}", MAX_ACTION_NODES));
+                }
+                stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+            }
+        }
+        Ok(())
+    }
+
+    /// 修复重复/无效（0）ID：首个出现的 ID 保留，后续重复者重新分配
+    /// 未用 ID。例外规则先处理，因此动作对例外规则的引用始终指向
+    /// 首个同 ID 规则，与 find() 的既有语义一致。返回重新分配的数量。
+    /// 同时保证 next_id 大于全部已用 ID。
+    pub fn repair_duplicate_ids(&mut self) -> usize {
+        let used = self.all_ids();
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut candidate = 1u64;
+        let mut repaired = 0usize;
+
+        fn fresh_id(
+            used: &std::collections::HashSet<u64>,
+            seen: &std::collections::HashSet<u64>,
+            candidate: &mut u64,
+        ) -> u64 {
+            while used.contains(candidate) || seen.contains(candidate) {
+                match candidate.checked_add(1) {
+                    Some(next) => *candidate = next,
+                    None => break,
+                }
+            }
+            *candidate
+        }
+
+        for rule in self.exceptions.iter_mut() {
+            if rule.id == 0 || seen.contains(&rule.id) {
+                rule.id = fresh_id(&used, &seen, &mut candidate);
+                repaired += 1;
+            }
+            seen.insert(rule.id);
+        }
+        for profile in self.profiles.iter_mut() {
+            if profile.id == 0 || seen.contains(&profile.id) {
+                profile.id = fresh_id(&used, &seen, &mut candidate);
+                repaired += 1;
+            }
+            seen.insert(profile.id);
+            let mut stack: Vec<&mut ActionNode> = profile.items.iter_mut().collect();
+            while let Some(node) = stack.pop() {
+                if node.id == 0 || seen.contains(&node.id) {
+                    node.id = fresh_id(&used, &seen, &mut candidate);
+                    repaired += 1;
+                }
+                seen.insert(node.id);
+                stack.extend(node.children.iter_mut());
+            }
+        }
+
+        let max_id = seen.into_iter().max().unwrap_or(0);
+        let floor = max_id.saturating_add(1).max(1);
+        if self.next_id < floor {
+            self.next_id = floor;
+        }
+        repaired
+    }
+
+    /// 校验并 clamp 全部字段到 MECHANICS 规定的范围，并做结构规范化：
+    /// - schema_version 旧版迁移到当前版本（未来版本保持原值，由存储层警告）
+    /// - profiles 为空时补一个空 Profile（保留语言/选项/例外/剪贴板等其余字段）
+    /// - user_modifiers 固定 16 槽、extended_clipboard 固定 10 槽（补齐且截断）
+    /// - 重复/无效 ID 修复、next_id 抬升、active_profile_idx clamp
+    /// - 长按拍数 1..=50、粘贴延时 0..=10000、序列/输入延时 0..=3000、
+    ///   音量/画质 0..=100、坐标/尺寸/菜单偏移边界、扩展剪贴板 slot 合法、
+    ///   触发键/组合键/自定义修饰键 VK 合法范围（无效清除）
+    ///
+    /// 加载与导入后都应调用。注意它可能重新分配重复 ID，
+    /// 不应在编辑会话中途调用后还假设旧节点 ID 不变。
+    pub fn validate_and_clamp(&mut self) {
+        if self.schema_version < CURRENT_SCHEMA_VERSION {
+            self.schema_version = CURRENT_SCHEMA_VERSION;
+        }
+
+        // 全局选项范围
+        self.options.paste_delay_ms = self.options.paste_delay_ms.min(10_000);
+        self.options.key_sequence_delay_ms = self.options.key_sequence_delay_ms.min(3_000);
+        self.options.type_text_delay_ms = self.options.type_text_delay_ms.min(3_000);
+        if !is_valid_vk(self.options.record_start_vk) {
+            self.options.record_start_vk = 0x7B; // VK_F12
+        }
+        if !is_valid_vk(self.options.record_stop_vk) {
+            self.options.record_stop_vk = 0x7B; // VK_F12
+        }
+
+        // 固定槽位数量
+        self.user_modifiers
+            .resize_with(USER_MODIFIER_SLOTS, UserModifier::default);
+        self.user_modifiers.truncate(USER_MODIFIER_SLOTS);
+        for modifier in self.user_modifiers.iter_mut() {
+            sanitize_key(&mut modifier.key);
+        }
+        self.extended_clipboard
+            .resize_with(EXTENDED_CLIPBOARD_SLOTS, String::new);
+        self.extended_clipboard.truncate(EXTENDED_CLIPBOARD_SLOTS);
+
+        // profiles 为空时只补空 Profile，不丢弃其余设置
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile {
+                id: 0, // 由 repair_duplicate_ids 分配
+                name: "Default profile".into(),
+                items: Vec::new(),
+            });
+        }
+
+        self.repair_duplicate_ids();
+
+        if self.active_profile_idx >= self.profiles.len() {
+            self.active_profile_idx = self.profiles.len() - 1;
+        }
+
+        // 动作节点逐项 clamp（迭代遍历，深层嵌套不栈溢出）
+        let mut stack: Vec<&mut ActionNode> = Vec::new();
+        for profile in self.profiles.iter_mut() {
+            stack.extend(profile.items.iter_mut());
+        }
+        while let Some(node) = stack.pop() {
+            node.trigger.long_press_tacts = node.trigger.long_press_tacts.clamp(1, 50);
+            sanitize_key(&mut node.trigger.key);
+            sanitize_key(&mut node.trigger.second_press);
+            clamp_action_kind(&mut node.kind);
+            stack.extend(node.children.iter_mut());
+        }
+    }
+
+    /// 创建包含典型示例动作的默认配置（首次运行使用）。
+    /// 示例动作全部默认禁用、Caps Lock 修饰键默认不绑定，须由用户手动启用，
+    /// 避免首次运行/配置恢复时意外劫持热键。
+    pub fn default_with_samples() -> Self {
+        let mut user_modifiers = vec![UserModifier::default(); USER_MODIFIER_SLOTS];
+        // Caps Lock 自定义修饰键示例默认不绑定（不启用），需要时由用户自行绑定，
+        // 避免首次运行就劫持 Caps Lock。
+        user_modifiers[0] = UserModifier {
+            name: "CapsMod".into(),
+            key: None,
+            extended: false,
+        };
+
+        let sample_exception = ExceptionRule {
+            id: 100,
+            name: "Only in notepad.exe".into(),
+            auto_name: true,
+            mode: ExceptionMode::OnlyIn,
+            entries: vec![ExceptionEntry::ExePath("notepad.exe".into())],
+        };
+
+        let items = vec![
+            ActionNode {
+                id: 1,
+                enabled: false,
+                name: "常用快捷菜单 (&Quick Menu)".into(),
+                auto_name: false,
+                trigger: TriggerSpec {
+                    key: Some(InputKey::MouseMiddle),
+                    modifiers: ModifierFlags {
+                        l_ctrl: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                condition: ConditionSpec::default(),
+                kind: ActionKind::PopupMenu {
+                    focus_menu: true,
+                    position: MenuPosition::AtMouse { dx: 8, dy: 8 },
+                },
+                expanded: true,
+                children: vec![
+                    ActionNode {
+                        id: 2,
+                        enabled: false,
+                        name: "插入当前日期时间 (&D)".into(),
+                        auto_name: false,
+                        trigger: TriggerSpec::default(),
+                        condition: ConditionSpec::default(),
+                        kind: ActionKind::TypeText {
+                            text: "%km_YYYY-%km_0M-%km_0D %km_0H:%km_0m:%km_0s".into(),
+                        },
+                        children: vec![],
+                        expanded: false,
+                    },
+                    ActionNode {
+                        id: 3,
+                        enabled: false,
+                        name: "选中文本转大写 (&U)".into(),
+                        auto_name: false,
+                        trigger: TriggerSpec::default(),
+                        condition: ConditionSpec::default(),
+                        kind: ActionKind::PasteText {
+                            format: PasteFormat::PlainText,
+                            text: "%km_seltext_uc".into(),
+                        },
+                        children: vec![],
+                        expanded: false,
+                    },
+                    ActionNode {
+                        id: 4,
+                        enabled: false,
+                        name: "──────────".into(),
+                        auto_name: true,
+                        trigger: TriggerSpec::default(),
+                        condition: ConditionSpec::default(),
+                        kind: ActionKind::MenuSeparator,
+                        children: vec![],
+                        expanded: false,
+                    },
+                    ActionNode {
+                        id: 5,
+                        enabled: false,
+                        name: "截取活动窗口到剪贴板 (&S)".into(),
+                        auto_name: false,
+                        trigger: TriggerSpec::default(),
+                        condition: ConditionSpec::default(),
+                        kind: ActionKind::MakeScreenshot {
+                            source: ScreenshotSource::ActiveWindow,
+                            include_frame: true,
+                            resize_enabled: false,
+                            resize_w: 1920,
+                            resize_h: 1080,
+                            keep_aspect: true,
+                            save_to_clipboard: true,
+                            save_to_file: false,
+                            format: ImageFormatKind::Png,
+                            quality: 90,
+                            ask_path: false,
+                            folder: String::new(),
+                            prefix: "shot_".into(),
+                            include_date: true,
+                            include_counter: true,
+                            counter: 1,
+                            suffix: String::new(),
+                        },
+                        children: vec![],
+                        expanded: false,
+                    },
+                ],
+            },
+            ActionNode {
+                id: 6,
+                enabled: false,
+                name: "侧键 X1 -> 浏览器后退 / 复制".into(),
+                auto_name: false,
+                trigger: TriggerSpec {
+                    key: Some(InputKey::MouseX1),
+                    modifiers: ModifierFlags {
+                        l_ctrl: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                condition: ConditionSpec::default(),
+                kind: ActionKind::KeyCombination {
+                    key: Some(InputKey::VirtualKey(0x43)), // C
+                    modifiers: ModifierFlags {
+                        l_ctrl: true,
+                        ..Default::default()
+                    },
+                    extended: false,
+                    direct_global_remap: false,
+                },
+                children: vec![],
+                expanded: false,
+            },
+            ActionNode {
+                id: 7,
+                enabled: false,
+                name: "长按 F9 -> 静音切换".into(),
+                auto_name: false,
+                trigger: TriggerSpec {
+                    key: Some(InputKey::VirtualKey(0x78)), // F9
+                    long_press: true,
+                    long_press_tacts: 2,
+                    ..Default::default()
+                },
+                condition: ConditionSpec::default(),
+                kind: ActionKind::SystemCommand {
+                    command: SysCommandKind::Sound {
+                        op: SoundOp::ToggleMute,
+                        volume_percent: 50,
+                    },
+                },
+                children: vec![],
+                expanded: false,
+            },
+            ActionNode {
+                id: 8,
+                enabled: false,
+                name: "扩展剪贴板 #1 复制".into(),
+                auto_name: false,
+                trigger: TriggerSpec {
+                    key: Some(InputKey::VirtualKey(0x31)), // 1
+                    modifiers: ModifierFlags {
+                        l_ctrl: true,
+                        l_alt: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                condition: ConditionSpec::default(),
+                kind: ActionKind::ExtendedClipboard {
+                    op: ExtClipboardOp::CopyTo,
+                    slot: 0,
+                },
+                children: vec![],
+                expanded: false,
+            },
+            ActionNode {
+                id: 9,
+                enabled: false,
+                name: "暂停 / 恢复 Dction".into(),
+                auto_name: false,
+                trigger: TriggerSpec {
+                    key: Some(InputKey::VirtualKey(0x13)), // Pause
+                    modifiers: ModifierFlags {
+                        l_ctrl: true,
+                        l_shift: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                condition: ConditionSpec::default(),
+                kind: ActionKind::KeyManagerControl {
+                    control: KmControlKind::PauseToggle,
+                },
+                children: vec![],
+                expanded: false,
+            },
+            ActionNode {
+                id: 10,
+                enabled: false,
+                name: "禁用 Insert 键误触".into(),
+                auto_name: false,
+                trigger: TriggerSpec {
+                    key: Some(InputKey::VirtualKey(0x2D)), // Insert
+                    ..Default::default()
+                },
+                condition: ConditionSpec {
+                    scope: ExceptionScope::Exception(100),
+                    ..Default::default()
+                },
+                kind: ActionKind::KeyBlocking { full_block: false },
+                children: vec![],
+                expanded: false,
+            },
+        ];
+
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            next_id: 200,
+            language: UiLanguage::Chinese,
+            paused: false,
+            active_profile_idx: 0,
+            profiles: vec![
+                Profile {
+                    id: 101,
+                    name: "默认配置 (Default)".into(),
+                    items,
+                },
+                Profile {
+                    id: 102,
+                    name: "办公与写作".into(),
+                    items: vec![],
+                },
+            ],
+            exceptions: vec![sample_exception],
+            user_modifiers,
+            user_modifiers_auto_name: true,
+            options: AppOptions::default(),
+            extended_clipboard: vec![String::new(); EXTENDED_CLIPBOARD_SLOTS],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: u64, kind: ActionKind) -> ActionNode {
+        ActionNode {
+            id,
+            kind,
+            ..ActionNode::default()
+        }
+    }
+
+    #[test]
+    fn samples_all_disabled_and_caps_unbound() {
+        let cfg = AppConfig::default_with_samples();
+        assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(cfg.user_modifiers[0].key.is_none());
+        let mut stack: Vec<&ActionNode> =
+            cfg.profiles.iter().flat_map(|p| p.items.iter()).collect();
+        let mut seen = 0;
+        while let Some(n) = stack.pop() {
+            assert!(!n.enabled, "sample node {} must be disabled", n.id);
+            seen += 1;
+            stack.extend(n.children.iter());
+        }
+        assert!(seen >= 10);
+    }
+
+    #[test]
+    fn active_profile_empty_does_not_panic() {
+        let mut cfg = AppConfig::default();
+        cfg.profiles.clear();
+        assert!(cfg.active_profile().items.is_empty());
+        // validate 补空 profile 且保留其余字段
+        cfg.language = UiLanguage::English;
+        cfg.options.paste_delay_ms = 123;
+        cfg.extended_clipboard[0] = "keep".into();
+        cfg.validate_and_clamp();
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.language, UiLanguage::English);
+        assert_eq!(cfg.options.paste_delay_ms, 123);
+        assert_eq!(cfg.extended_clipboard[0], "keep");
+    }
+
+    #[test]
+    fn alloc_id_overflow_wraps_to_unused() {
+        let mut cfg = AppConfig::default(); // profile id 1
+        cfg.next_id = u64::MAX;
+        let id = cfg.alloc_id();
+        assert_ne!(id, 1);
+        assert_ne!(id, u64::MAX);
+        // 写入后再次分配不重复
+        cfg.profiles[0]
+            .items
+            .push(node(id, ActionKind::MenuSeparator));
+        let id2 = cfg.alloc_id();
+        assert_ne!(id2, id);
+        assert_ne!(id2, 1);
+        // 0 起点被修正（先把 id2 写入配置，分配结果应大于它）
+        cfg.profiles[0]
+            .items
+            .push(node(id2, ActionKind::MenuSeparator));
+        cfg.next_id = 0;
+        assert!(cfg.alloc_id() > id2);
+    }
+
+    #[test]
+    fn validate_clamps_ranges() {
+        let mut cfg = AppConfig::default();
+        cfg.options.paste_delay_ms = 999_999;
+        cfg.options.key_sequence_delay_ms = 999_999;
+        cfg.options.type_text_delay_ms = 999_999;
+        cfg.options.record_start_vk = 0;
+        cfg.user_modifiers = vec![UserModifier::default(); 20];
+        cfg.extended_clipboard = vec!["x".to_string(); 3];
+        let mut folder = node(
+            10,
+            ActionKind::PopupMenu {
+                focus_menu: true,
+                position: MenuPosition::AtMouse {
+                    dx: 999_999,
+                    dy: -999_999,
+                },
+            },
+        );
+        folder.trigger.long_press_tacts = 999;
+        folder.trigger.key = Some(InputKey::VirtualKey(0xFF));
+        let mut sound = node(
+            11,
+            ActionKind::SystemCommand {
+                command: SysCommandKind::Sound {
+                    op: SoundOp::SetVolume,
+                    volume_percent: 200,
+                },
+            },
+        );
+        sound.trigger.long_press_tacts = 0;
+        let clip = node(
+            12,
+            ActionKind::ExtendedClipboard {
+                op: ExtClipboardOp::CopyTo,
+                slot: 99,
+            },
+        );
+        folder.children = vec![sound, clip];
+        cfg.profiles[0].items = vec![folder];
+        cfg.active_profile_idx = 99;
+        cfg.validate_and_clamp();
+
+        assert_eq!(cfg.options.paste_delay_ms, 10_000);
+        assert_eq!(cfg.options.key_sequence_delay_ms, 3_000);
+        assert_eq!(cfg.options.type_text_delay_ms, 3_000);
+        assert_eq!(cfg.options.record_start_vk, 0x7B);
+        assert_eq!(cfg.user_modifiers.len(), USER_MODIFIER_SLOTS);
+        assert_eq!(cfg.extended_clipboard.len(), EXTENDED_CLIPBOARD_SLOTS);
+        assert_eq!(cfg.active_profile_idx, 0);
+        let folder = &cfg.profiles[0].items[0];
+        assert_eq!(folder.trigger.long_press_tacts, 50);
+        assert!(folder.trigger.key.is_none());
+        match &folder.kind {
+            ActionKind::PopupMenu { position, .. } => {
+                assert_eq!(
+                    *position,
+                    MenuPosition::AtMouse {
+                        dx: 10_000,
+                        dy: -10_000
+                    }
+                );
+            }
+            _ => panic!("expected popup menu"),
+        }
+        assert_eq!(folder.children[0].trigger.long_press_tacts, 1);
+        match &folder.children[0].kind {
+            ActionKind::SystemCommand {
+                command: SysCommandKind::Sound { volume_percent, .. },
+            } => assert_eq!(*volume_percent, 100),
+            _ => panic!("expected sound command"),
+        }
+        match &folder.children[1].kind {
+            ActionKind::ExtendedClipboard { slot, .. } => {
+                assert_eq!(*slot, EXTENDED_CLIPBOARD_SLOTS - 1)
+            }
+            _ => panic!("expected extended clipboard"),
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_repaired_and_exception_ref_kept() {
+        let mut cfg = AppConfig::default();
+        cfg.exceptions = vec![
+            ExceptionRule {
+                id: 5,
+                name: "first".into(),
+                ..ExceptionRule::default()
+            },
+            ExceptionRule {
+                id: 5,
+                name: "second".into(),
+                ..ExceptionRule::default()
+            },
+        ];
+        let mut n = node(5, ActionKind::MenuSeparator);
+        n.condition.scope = ExceptionScope::Exception(5);
+        cfg.profiles[0].items = vec![n, node(5, ActionKind::MenuSeparator)];
+        let repaired = cfg.repair_duplicate_ids();
+        assert!(repaired >= 3);
+        let ids = cfg.all_ids();
+        // profile(1) + 2 rules + 2 nodes 全唯一
+        assert_eq!(ids.len(), 5);
+        assert_eq!(cfg.exceptions[0].id, 5);
+        assert_eq!(
+            cfg.exception_name(&ExceptionScope::Exception(5), true),
+            "first"
+        );
+        assert!(cfg.next_id > cfg.max_id_in_use());
+    }
+
+    #[test]
+    fn dangling_exception_name_is_explicit() {
+        let cfg = AppConfig::default();
+        assert_eq!(
+            cfg.exception_name(&ExceptionScope::Exception(999), true),
+            "（已失效的例外规则）"
+        );
+        assert_eq!(
+            cfg.exception_name(&ExceptionScope::Everywhere, true),
+            "所有程序"
+        );
+    }
+
+    #[test]
+    fn deep_tree_iterative_stats_and_limits() {
+        // 深度 200 的文件夹链：迭代统计/校验不栈溢出，深度检查报错
+        let mut current = node(1, ActionKind::TypeText { text: "x".into() });
+        for i in 0..200u64 {
+            let mut folder = node(
+                100 + i,
+                ActionKind::PopupMenu {
+                    focus_menu: true,
+                    position: MenuPosition::default(),
+                },
+            );
+            folder.children = vec![current];
+            current = folder;
+        }
+        assert_eq!(current.count_stats(), (200, 1));
+        let mut cfg = AppConfig::default();
+        cfg.profiles[0].items = vec![current];
+        assert!(cfg.check_tree_limits().is_err());
+        cfg.validate_and_clamp(); // 迭代实现，不应栈溢出
+        assert_eq!(cfg.profiles[0].count_stats(), (200, 1));
+    }
+
+    #[test]
+    fn old_config_missing_fields_deserializes() {
+        let json = r#"{"profiles":[{"id":7,"name":"P","items":[]}]}"#;
+        let mut cfg: AppConfig = serde_json::from_str(json).expect("old config must parse");
+        assert_eq!(cfg.schema_version, 0);
+        cfg.validate_and_clamp();
+        assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(cfg.options.paste_delay_ms, 300);
+        assert!(!cfg.options.export_clipboard);
+        assert_eq!(cfg.user_modifiers.len(), USER_MODIFIER_SLOTS);
+        assert_eq!(cfg.extended_clipboard.len(), EXTENDED_CLIPBOARD_SLOTS);
+        assert!(cfg.next_id > 7);
+    }
+}

@@ -1,0 +1,6 @@
+/target/
+/dist/
+*.log
+*.old.exe
+*.new.exe
+*.update.ps1
