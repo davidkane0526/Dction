@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::app::{App, Confirm, Tone};
+use super::apps::Pic;
 use super::dialogs::RuleState;
 use super::gfx::font;
 use super::icons::Icon;
@@ -137,7 +138,7 @@ impl App {
                 };
                 let on = r.id == st.rule.id;
                 if ui
-                    .list_item(("rule", r.id), row(i), None, &r.name, &sub, on)
+                    .list_item(("rule", r.id), row(i), Some(Pic::of_rule(r)), &r.name, &sub, on)
                     .clicked
                     && !on
                 {
@@ -149,7 +150,7 @@ impl App {
                     tr(zh, "新规则", "New rule"),
                     tr(zh, "尚未保存", "Not saved yet"),
                 );
-                ui.list_item("draft", row(n), None, t, s, true);
+                ui.list_item("draft", row(n), Some(Icon::Plus.into()), t, s, true);
             }
             (n + usize::from(saved.is_none())) as f32 * 54.0
         });
@@ -184,6 +185,7 @@ impl App {
             }
             h + 16.0
         });
+        st.picker(ui, zh, &mut pick);
         if let Some(p) = pick {
             self.pick(p);
         }

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
+use super::access::Role;
 use super::actions::{Act, New};
+use super::apps::Pic;
 use super::app::{App, Confirm, Dialog, Tone};
 use super::dialogs::{ProfileState, RuleState};
 use super::editor::{Ctx, Editor};
@@ -16,7 +18,7 @@ use super::state::Page;
 use super::text::TextOpt;
 use super::tr;
 use super::tree::{find_node, node_has_parent, replace_node};
-use super::ui::{id, vk, Look, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
+use super::ui::{id, vk, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use super::validate::{takes_left_click, validate_action};
 use super::widgets::Note;
 use crate::model::{
@@ -112,11 +114,20 @@ struct Column {
     foot: Pos2,
 }
 
-fn column(ui: &mut Ui, r: Rect, title: &str, count: usize) -> Column {
+fn column(ui: &mut Ui, r: Rect, title: &str, icon: Option<Icon>, count: usize, level: usize) -> Column {
     let pal = ui.pal;
-    ui.fill(r, 12.0, pal.card);
-    ui.stroke(r, 12.0, 1.0, pal.border);
-    let head = pos2(r.min.x + 16.0, r.min.y + HEAD / 2.0);
+    let key = ui.key("column");
+    ui.region(key, Role::Group, title, r);
+    ui.fill(r, 12.0, pal.layers[level]);
+    // 透出材质时靠深浅就分得清，不再描边
+    if !pal.translucent {
+        ui.stroke(r, 12.0, 1.0, pal.border);
+    }
+    let mut head = pos2(r.min.x + 16.0, r.min.y + HEAD / 2.0);
+    if let Some(i) = icon {
+        ui.icon(i, head + vec2(8.0, 0.0), 16.0, pal.text_hint);
+        head.x += 24.0;
+    }
     let w = ui.text(head, title, font(13.0), pal.text_muted, r.width() - 32.0);
     if count > 0 {
         let c = pal.text_hint;
@@ -159,7 +170,7 @@ impl App {
             pos2(full.max.x - 12.0, full.max.y - 12.0),
         );
         let w = area.width() - GAP * 3.0;
-        let apps = (w * 0.16).clamp(148.0, 220.0);
+        let apps = (w * 0.17).clamp(164.0, 230.0);
         let steps = (w * 0.2).clamp(188.0, 270.0);
         let config = (w * 0.34).clamp(340.0, 470.0);
         let list = w - apps - steps - config;
@@ -198,7 +209,17 @@ impl App {
             (Filter::Gesture, tr(zh, "鼠标手势", "Gestures")),
         ];
         let at = pos2(left + 14.0, cy);
-        if ui.segmented_left("filter", at, &mut self.actions.filter, &kinds) {
+        let icons = [Icon::Layers, Icon::Keyboard, Icon::Mouse, Icon::Gesture];
+        // 窗口窄时先省掉图标，给搜索框留地方
+        let room = full.max.x - at.x - 480.0;
+        let icons = if ui.segments_width(&kinds, &icons) > room {
+            &[][..]
+        } else {
+            &icons[..]
+        };
+        let segments = at.x + ui.segments_width(&kinds, icons);
+        ui.name_next(tr(zh, "只看哪一种触发器", "Trigger type"));
+        if ui.segmented_left("filter", at, &mut self.actions.filter, &kinds, icons) {
             ui.redo();
         }
 
@@ -242,13 +263,12 @@ impl App {
             }
         }
         right.x -= 10.0;
-        self.search_box(ui, right, 220.0, acts);
+        self.search_box(ui, right, segments + 12.0, acts);
     }
 
-    fn search_box(&mut self, ui: &mut Ui, right: Pos2, w: f32, acts: &mut Vec<Act>) {
+    fn search_box(&mut self, ui: &mut Ui, right: Pos2, left: f32, acts: &mut Vec<Act>) {
         let zh = self.zh();
-        let segs = 520.0_f32.min(ui.size.x * 0.52);
-        let w = w.min(right.x - segs).max(110.0);
+        let w = (right.x - left).clamp(110.0, 220.0);
         let r = Rect::from_min_size(pos2(right.x - w, right.y - 16.0), vec2(w, CTRL_H));
         let filled = !self.actions.search.is_empty();
         let clear = Rect::from_center_size(pos2(r.max.x - 16.0, r.center().y), Vec2::splat(24.0));
@@ -294,6 +314,7 @@ impl App {
         let options: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
         let mut sel = self.config.active_profile_idx;
         let r = Rect::from_min_size(pos2(left.x, left.y - 16.0), vec2(160.0, CTRL_H));
+        ui.name_next(tr(zh, "配置", "Profile"));
         if ui.select("profile", r, &mut sel, &options) {
             self.config.active_profile_idx = sel;
             self.select_first();
@@ -347,7 +368,7 @@ impl App {
 
     fn apps(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
         let zh = self.zh();
-        let col = column(ui, r, tr(zh, "应用", "Apps"), 0);
+        let col = column(ui, r, tr(zh, "应用", "Apps"), Some(Icon::Apps), 0, 0);
         let filter = self.actions.filter;
         let items = &self.config.active_profile().items;
         let count = |app: Option<u64>| {
@@ -394,12 +415,9 @@ impl App {
                 } else {
                     n
                 };
-                let icon = if app.is_some() {
-                    Icon::Launch
-                } else {
-                    Icon::Web
-                };
-                let resp = ui.list_item(("app", app), r, Some(icon), name, &sub, now == *app);
+                let rule = app.and_then(|i| self.config.exceptions.iter().find(|e| e.id == i));
+                let pic = rule.map_or(Pic::Glyph(Icon::Apps), Pic::of_rule);
+                let resp = ui.list_item(("app", app), r, Some(pic), name, &sub, now == *app);
                 if resp.pressed || resp.right {
                     acts.push(Act::App(*app));
                 }
@@ -487,7 +505,7 @@ impl App {
         } else {
             tr(zh, "触发器", "Triggers")
         };
-        let col = column(ui, r, title, n);
+        let col = column(ui, r, title, Some(Icon::Actions), n, 1);
         self.list(ui, col.body, acts);
 
         let sel = self
@@ -566,7 +584,7 @@ impl App {
     fn steps(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
         let zh = self.zh();
         let n = self.inspect.as_ref().map_or(0, |i| i.base.extra.len() + 1);
-        let col = column(ui, r, tr(zh, "依次执行的动作", "Actions, in order"), n);
+        let col = column(ui, r, tr(zh, "依次执行的动作", "Actions, in order"), Some(Icon::Steps), n, 1);
         let mods = self.config.user_mod_names();
         let Some(ins) = &self.inspect else {
             let t = tr(zh, "先选一个触发器", "Select a trigger");
@@ -589,11 +607,12 @@ impl App {
                 let on = step.is_none_or(|s| !s.disabled);
                 let sw =
                     Rect::from_center_size(pos2(r.max.x - 30.0, r.center().y), vec2(42.0, 24.0));
-                let resp = if step.is_some() && ui.pointer_in(sw) {
-                    Default::default()
-                } else {
-                    ui.interact(id(("step", owner, k)), r, false)
-                };
+                let inner = step.is_some() && ui.pointer_in(sw);
+                let resp = ui.interact_unless(inner, id(("step", owner, k)), r);
+                ui.acc.set(resp.id, |n| {
+                    n.role = Role::ListItem;
+                    n.selected = Some(k == now && on_action);
+                });
                 if resp.pressed {
                     acts.push(Act::Step(k));
                 }
@@ -604,12 +623,12 @@ impl App {
                 }
                 let cy = r.center().y;
                 let fg = if on { pal.text } else { pal.text_hint };
-                ui.icon(
-                    Icon::for_action(kind),
-                    pos2(r.min.x + 20.0, cy),
-                    18.0,
-                    pal.text_muted,
-                );
+                let glyph = Icon::for_action(kind);
+                let pic = match kind {
+                    ActionKind::LaunchProgram { path, .. } if !path.trim().is_empty() => Pic::App(path, glyph),
+                    _ => Pic::Glyph(glyph),
+                };
+                ui.pic(pic, pos2(r.min.x + 20.0, cy), 22.0, pal.text_muted);
                 let x = r.min.x + 40.0;
                 let right = if step.is_some() {
                     sw.min.x - 8.0
@@ -744,16 +763,19 @@ impl App {
     fn inspector(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
         let zh = self.zh();
         let Some(mut ins) = self.inspect.take() else {
-            column(ui, r, tr(zh, "配置", "Settings"), 0);
+            column(ui, r, tr(zh, "配置", "Settings"), Some(Icon::Sliders), 0, 2);
             return;
         };
-        let col = column(ui, r, "", 0);
+        let col = column(ui, r, "", None, 0, 2);
+        let name = tr(zh, "配置", "Settings");
+        ui.acc.set(ui.key("column"), |n| n.name = name.to_owned());
+        ui.name_next(name);
         let tabs = [
             (Tab::Trigger, tr(zh, "触发器", "Trigger")),
             (Tab::Action, tr(zh, "动作", "Action")),
         ];
         let before = ins.tab;
-        ui.segmented_left("tab", col.head - vec2(4.0, 0.0), &mut ins.tab, &tabs);
+        ui.segmented_left("tab", col.head - vec2(4.0, 0.0), &mut ins.tab, &tabs, &[Icon::Keyboard, Icon::Actions]);
         if ins.tab != before {
             ins.ed.stop_capture(&self.engine);
             ui.redo();
@@ -962,6 +984,7 @@ fn app_name(name: &str) -> &str {
         .strip_prefix("Only in ")
         .or(name.strip_prefix("Except "))
         .unwrap_or(name);
+    let s = s.strip_suffix(".exe").unwrap_or(s);
     if s.is_empty() {
         name
     } else {

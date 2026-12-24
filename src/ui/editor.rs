@@ -448,7 +448,7 @@ impl Ctx<'_> {
                 );
                 let icon = Icon::for_action(&ActionKind::default_for_index(i));
                 let name = ActionKind::type_name_by_index(i, zh);
-                if ui.list_item(i, r, Some(icon), name, "", cur == i).clicked {
+                if ui.list_item(i, r, Some(icon.into()), name, "", cur == i).clicked {
                     to = Some(i);
                 }
                 if ed.drafts.contains_key(&i) {

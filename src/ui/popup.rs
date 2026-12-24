@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ecolor::Color32;
@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::access::{Host, Role};
 use super::gfx::{font, strong, Gfx};
 use super::icons::Icon;
 use super::material::{MaterialPrefs, MaterialSession, SurfaceRole};
@@ -37,6 +38,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 没有分配给任何按键的键码。
 const VK_NONE: u16 = 0xE8;
 const TIMER: usize = 1;
+/// 辅助工具排了新操作。
+const WM_REMOTE: u32 = WM_APP + 1;
 const WIDTH: f32 = 304.0;
 const ROW: f32 = 32.0;
 const SEPARATOR: f32 = 9.0;
@@ -224,6 +227,12 @@ impl Menu {
                     continue;
                 }
                 let resp = ui.interact(id(("popup", n.id)), r, false);
+                ui.acc.set(resp.id, |a| {
+                    a.role = Role::MenuItem;
+                    a.name = clean_menu_name(&n.name).to_string();
+                    a.expanded = n.kind.is_folder().then_some(open);
+                    a.expander = Some(a.id);
+                });
                 if resp.hovered && moved {
                     selected = Some(n.id);
                     if n.kind.is_folder() {
@@ -334,6 +343,7 @@ struct Win {
     /// 打开时鼠标键就按着的，松开之前不算“点到别处”。
     armed: bool,
     on_pick: fn(ActionNode),
+    host: Option<Arc<Host>>,
 }
 
 thread_local! {
@@ -431,6 +441,7 @@ fn create(menu: PendingPopupMenu, style: Style, on_pick: fn(ActionNode)) -> Opti
             tracking: false,
             armed: false,
             on_pick,
+            host: None,
         })
     });
     paint();
@@ -499,6 +510,9 @@ pub fn close() {
     let Some(mut w) = WIN.with(|w| w.try_borrow_mut().ok()?.take()) else {
         return;
     };
+    if let Some(h) = w.host.take() {
+        h.close();
+    }
     unsafe {
         ShowWindow(w.hwnd, SW_HIDE);
         w.session.detach();
@@ -553,6 +567,9 @@ impl Win {
             }
             if self.menu.height() == h {
                 self.present(size);
+                if let Some(h) = &self.host {
+                    h.publish(self.ui.tree());
+                }
                 break;
             }
         }
@@ -638,8 +655,37 @@ impl Win {
     }
 }
 
+/// 把菜单项交给来问的程序。
+fn answer(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let (host, fresh) = with(|w| {
+        let fresh = w.host.is_none();
+        let notify = |h: isize| unsafe {
+            PostMessageW(h as HWND, WM_REMOTE, 0, 0);
+        };
+        w.ui.acc.on = true;
+        let host = w.host.get_or_insert_with(|| Host::new(hwnd as isize, notify)).clone();
+        (host, fresh)
+    })?;
+    if fresh {
+        paint();
+    }
+    Some(host.answer(wp, lp))
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_GETOBJECT if Host::wanted(lp) => {
+            if let Some(r) = answer(hwnd, wp, lp) {
+                return r;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_REMOTE => {
+            with(|w| {
+                let ops = w.host.as_ref().map(|h| h.take()).unwrap_or_default();
+                w.ui.input.remote.extend(ops);
+            });
+        }
         WM_MOUSEMOVE => {
             with(|w| {
                 if !std::mem::replace(&mut w.tracking, true) {
@@ -823,6 +869,28 @@ mod tests {
         let y = |row: f32| PAD + HEADER + ROW * row;
         testing::click(&mut u, pos2(80.0, y(1.5)), &mut f);
         testing::click(&mut u, pos2(80.0, y(0.5)), &mut f);
+        assert_eq!(ran(done), Some(1));
+    }
+
+    #[test]
+    fn tree_lists_items_and_runs_them() {
+        let mut m = sample(false);
+        let mut u = testing::ui();
+        u.acc.on = true;
+        let mut done = None;
+        let mut f = |u: &mut Ui| {
+            if let Some(d) = m.show(u, false) {
+                done = Some(d);
+            }
+        };
+        u.frame((800, 600), 1.0, &mut f).unwrap();
+        let t = u.tree();
+        let items: Vec<_> = t.nodes.iter().filter(|n| n.role == Role::MenuItem).collect();
+        assert!(items.iter().all(|n| !n.name.is_empty()));
+        assert!(items.iter().any(|n| n.expanded == Some(false)), "子菜单能展开");
+        let first = items[0].id;
+        u.input.remote.push((first, super::super::access::Remote::Press));
+        u.frame((800, 600), 1.0, &mut f).unwrap();
         assert_eq!(ran(done), Some(1));
     }
 

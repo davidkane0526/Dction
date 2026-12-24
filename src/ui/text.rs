@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use emath::{pos2, vec2, Pos2, Rect};
 
+use super::access::{Remote, Role};
 use super::gfx::font;
 use super::icons::Icon;
 use super::tr;
@@ -259,6 +260,22 @@ impl Ui {
 
     pub fn text_box(&mut self, key: &str, r: Rect, value: &mut String, opt: TextOpt) -> TextResp {
         let key = self.key(("text", key));
+        let mark = self.acc.mark();
+        let name = self.named(opt.hint);
+        let out = self.text_box_in(key, r, value, opt);
+        self.acc.drop_text(mark);
+        if !self.acc.has(key, mark) {
+            self.ghost(key, Role::Edit, r, "");
+        }
+        self.acc.set(key, |n| {
+            n.role = Role::Edit;
+            n.name = name;
+            n.value = Some(value.clone());
+        });
+        out
+    }
+
+    fn text_box_in(&mut self, key: Id, r: Rect, value: &mut String, opt: TextOpt) -> TextResp {
         if !opt.enabled {
             self.fill(r, CTRL_RADIUS, self.pal.field.gamma_multiply(0.6));
         } else {
@@ -351,6 +368,15 @@ impl Ui {
             self.want_focus = None;
             self.focus = Some(key);
             self.focus_ring = false;
+        }
+        if let Some(Remote::Text(s)) = self.take_remote(key, |r| matches!(r, Remote::Text(_))) {
+            *value = s
+                .chars()
+                .filter(|c| (opt.accept)(*c) && (opt.multi || !c.is_control()))
+                .collect();
+            self.take_field(key);
+            self.carets.remove(&key);
+            out.changed = true;
         }
         let by_key = self.focus == Some(key);
         let resp = self.interact(key, hit, true);

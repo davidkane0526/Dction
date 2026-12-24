@@ -5,12 +5,14 @@ use std::hash::Hash;
 use ecolor::Color32;
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
+use super::access::{Remote, Role};
+use super::apps::Pic;
 use super::gfx::{font, strong};
 use super::icons::Icon;
 use super::text::{Field, TextOpt};
 use super::theme::mix;
 use super::tr;
-use super::ui::{id, vk, Look, MenuItem, Resp, Ui, CTRL_H, CTRL_RADIUS, SMALL_RADIUS};
+use super::ui::{id, vk, Id, Look, MenuItem, Resp, Ui, CTRL_H, CTRL_RADIUS, SMALL_RADIUS};
 use super::validate::{split_keys, KeyPart};
 use crate::keys::{all_selectable_keys, InputKey};
 
@@ -59,7 +61,13 @@ impl Ui {
         let r = Rect::from_min_size(pos2(right.x - w, right.y - CTRL_H / 2.0), vec2(w, CTRL_H));
         right.x -= w + 12.0;
         let before = *value;
+        let name = self.named(key);
         let key = self.key(("number", key));
+        if let Some(Remote::Text(s)) = self.take_remote(key, |r| matches!(r, Remote::Text(_))) {
+            let s = s.trim().trim_end_matches(unit.trim()).trim();
+            *value = s.parse().map_or(*value, |v: i64| v.clamp(lo, hi));
+            self.take_field(key);
+        }
 
         // 上下步进先于整框登记，点在它们上面时不进入编辑
         let mut steps = Vec::new();
@@ -70,6 +78,8 @@ impl Ui {
             let at = pos2(r.max.x - 26.0, r.min.y + 2.0 + 14.0 * i as f32);
             let b = Rect::from_min_size(at, vec2(24.0, 14.0));
             let s = self.interact(id((key, i)), b, false);
+            let t = if d > 0 { tr(self.zh, "增加", "Increase") } else { tr(self.zh, "减少", "Decrease") };
+            self.acc.set(s.id, |n| n.name = t.to_owned());
             if s.clicked {
                 *value = (*value + d).clamp(lo, hi);
                 self.take_field(key);
@@ -115,6 +125,7 @@ impl Ui {
                 self.pal.text,
                 w - 40.0,
             );
+            self.describe_edit(key, name, &value.to_string());
             return *value != before;
         };
         let (mut text, orig) = f.draft.take().unwrap_or((value.to_string(), *value));
@@ -131,9 +142,12 @@ impl Ui {
             accept: |c| c.is_ascii_digit() || c == '-',
             ..Default::default()
         };
+        let mark = self.acc.mark();
         let out = self.with_clip(body, |ui| {
             ui.text_core(key, body, inner, 0.0, &mut text, &opt)
         });
+        self.acc.drop_text(mark);
+        self.describe_edit(key, name, &text);
         // 数字框不需要输入法
         self.ime_at = None;
         if out.changed {
@@ -204,6 +218,11 @@ impl Ui {
     ) -> Resp {
         let resp = self.interact(self.key(("key", key)), r, true);
         self.paint_field(r, resp.id, resp.hovered, listening.is_some());
+        let name = self.named(hint);
+        self.acc.set(resp.id, |n| {
+            n.name = name;
+            n.value = Some(listening.unwrap_or(summary).to_owned());
+        });
         let left = pos2(r.min.x + 12.0, r.center().y);
         let w = r.width() - 24.0;
         if let Some(l) = listening {
@@ -227,6 +246,11 @@ impl Ui {
         if resp.clicked {
             *on = !*on;
         }
+        self.acc.set(resp.id, |n| {
+            n.role = Role::CheckBox;
+            n.name = label.to_owned();
+            n.toggled = Some(*on);
+        });
         let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), Vec2::splat(18.0));
         let h = self.hover(&resp);
         let t = self.anim_bool(id((resp.id, "on")), *on);
@@ -264,6 +288,11 @@ impl Ui {
     ) -> bool {
         let resp = self.interact(self.key(("radio", label)), r, true);
         let on = *value == option;
+        self.acc.set(resp.id, |n| {
+            n.role = Role::Radio;
+            n.name = label.to_owned();
+            n.selected = Some(on || resp.clicked);
+        });
         let h = self.hover(&resp);
         let pal = self.pal;
         self.fill(r, CTRL_RADIUS, mix(Color32::TRANSPARENT, pal.hover, h));
@@ -300,6 +329,11 @@ impl Ui {
     pub fn chip(&mut self, key: &str, at: Pos2, label: &str, on: bool) -> bool {
         let r = Rect::from_min_size(at, vec2(self.chip_width(label), 28.0));
         let resp = self.interact(self.key(("chip", key)), r, true);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::CheckBox;
+            n.name = label.to_owned();
+            n.toggled = Some(on);
+        });
         let h = self.hover(&resp);
         let pal = self.pal;
         let fg = if on {
@@ -346,6 +380,7 @@ impl Ui {
 
     /// 字段上方的小标题，返回高度（含与控件的间距）。
     pub fn label(&mut self, at: Pos2, s: &str) -> f32 {
+        self.name_next(s);
         self.paragraph(at, s, font(13.0), self.pal.text_muted, 600.0) + 6.0
     }
 
@@ -412,6 +447,7 @@ impl Ui {
     pub fn tool(&mut self, key: &str, r: Rect, ic: Icon, enabled: bool, tip: &str) -> bool {
         if !enabled {
             self.icon(ic, r.center(), 18.0, self.pal.disabled);
+            self.ghost(self.key(("icon", key)), Role::Button, r, tip);
             return false;
         }
         self.icon_button(key, r, ic, false, tip).clicked
@@ -419,6 +455,14 @@ impl Ui {
 }
 
 impl Ui {
+    fn describe_edit(&mut self, key: Id, name: String, value: &str) {
+        self.acc.set(key, |n| {
+            n.role = Role::Edit;
+            n.name = name;
+            n.value = Some(value.to_owned());
+        });
+    }
+
     // ------------------------------------------------------------ 成组排布
 
     /// 页眉：标题与说明，返回正文起点的 y。右侧 `reserve` 留给按钮。
@@ -469,6 +513,13 @@ impl Ui {
     pub fn drop_button(&mut self, key: &str, r: Rect, label: &str) -> Resp {
         let resp = self.interact(self.key(("drop", key)), r, true);
         let open = self.is_open(resp.id);
+        let name = self.named(label);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::Combo;
+            n.name = name;
+            n.value = Some(label.to_owned());
+            n.expanded = Some(open);
+        });
         self.paint_field(r, resp.id, resp.hovered || open, false);
         let cy = r.center().y;
         let c = self.pal.text;
@@ -541,6 +592,7 @@ impl Ui {
         unit: &str,
     ) -> bool {
         left.x += self.text(*left, label, font(12.0), self.pal.text_muted, 120.0) + 8.0;
+        self.name_next(label);
         self.int(label, left, value, range, unit)
     }
 
@@ -561,12 +613,18 @@ impl Ui {
         &mut self,
         key: impl Hash,
         r: Rect,
-        ic: Option<Icon>,
+        pic: Option<Pic>,
         text: &str,
         sub: &str,
         on: bool,
     ) -> Resp {
         let resp = self.interact(self.key(("item", key)), r, true);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::ListItem;
+            n.name = text.to_owned();
+            n.help = sub.to_owned();
+            n.selected = Some(on);
+        });
         let h = self.hover(&resp);
         let pal = self.pal;
         let bg = if on {
@@ -577,10 +635,12 @@ impl Ui {
         self.fill(r, CTRL_RADIUS, bg);
         let mut x = r.min.x + 12.0;
         let cy = r.center().y;
-        if let Some(ic) = ic {
+        if let Some(p) = pic {
             let c = if on { pal.accent } else { pal.text_muted };
-            self.icon(ic, pos2(x + 8.0, cy), 16.0, c);
-            x += 28.0;
+            // 两行的项放得下大一些的图标
+            let size = if sub.is_empty() { 20.0 } else { 24.0 };
+            self.pic(p, pos2(x + size / 2.0 - 2.0, cy), size, c);
+            x += size + 8.0;
         }
         let w = r.max.x - 12.0 - x;
         let dy = if sub.is_empty() { 0.0 } else { 9.0 };

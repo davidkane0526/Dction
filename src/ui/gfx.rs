@@ -114,6 +114,7 @@ struct Key {
 
 /// 排好版的文字。
 pub struct Text {
+    pub text: String,
     layout: IDWriteTextLayout,
     pub w: f32,
     pub h: f32,
@@ -452,6 +453,43 @@ impl Gfx {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
+    /// 预乘 BGRA 像素做成可以画的位图，`n` 见方。
+    pub fn bitmap(&self, n: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+        if n == 0 || px.len() < (n * n * 4) as usize {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: n,
+            height: n,
+        };
+        unsafe { self.rt.CreateBitmap(size, Some(px.as_ptr().cast()), n * 4, &props) }.ok()
+    }
+
+    /// 左上角对齐到物理像素，原尺寸的位图不会糊。
+    pub fn image(&self, b: &ID2D1Bitmap, center: Pos2, size: f32) {
+        let r = Rect::from_min_size(
+            pos2(self.px(center.x - size / 2.0), self.px(center.y - size / 2.0)),
+            vec2(size, size),
+        );
+        unsafe {
+            self.rt.DrawBitmap(
+                b,
+                Some(&rect(r)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            )
+        };
+    }
+
     fn icon_geometry(&mut self, icon: Icon) -> Option<ID2D1PathGeometry> {
         if let Some(g) = self.icons.get(&icon) {
             return Some(g.clone());
@@ -571,6 +609,7 @@ impl Gfx {
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m).ok()?;
             Rc::new(Text {
+                text: text.to_owned(),
                 w: m.widthIncludingTrailingWhitespace.min(width.max(1.0)),
                 h: m.height,
                 elided: !wrap && m.width >= width - 0.5,

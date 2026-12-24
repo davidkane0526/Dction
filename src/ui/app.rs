@@ -305,6 +305,10 @@ impl App {
                 let i = self.config.alloc_id();
                 self.dialog = Some(Dialog::Rule(RuleState::new(i)));
             }
+            "apps" => {
+                let i = self.config.alloc_id();
+                self.dialog = Some(Dialog::Rule(RuleState::new(i).with_apps()));
+            }
             "import" => self.open_transfer(false),
             "export" => self.open_transfer(true),
             "about" => self.dialog = Some(Dialog::About),
@@ -1222,6 +1226,7 @@ mod tests {
     use super::super::board::Tab;
     use super::super::theme::ThemeMode;
     use super::super::ui::{testing, vk, KeyPress};
+    use super::super::access::{Remote, Role};
     use super::*;
     use crate::model::{ActionNode, ExceptionScope};
 
@@ -1319,6 +1324,111 @@ mod tests {
                 assert_eq!(a.bar, 0.0, "{p}");
             }
         }
+    }
+
+    /// 打开收集，画一帧，拿到控件树。
+    fn tree(a: &mut App, u: &mut Ui) -> super::super::access::Tree {
+        u.acc.on = true;
+        draw(a, u);
+        u.tree()
+    }
+
+    /// 像辅助工具那样按名字操作一个控件。
+    fn remote(a: &mut App, u: &mut Ui, role: Role, name: &str, op: Remote) {
+        let t = tree(a, u);
+        let n = t.nodes.iter().find(|n| n.role == role && n.name == name);
+        let id = n.unwrap_or_else(|| panic!("没有 {role:?} {name}")).id;
+        u.input.remote.push((id, op));
+        draw(a, u);
+    }
+
+    #[test]
+    fn every_control_has_a_name() {
+        for zh in [true, false] {
+            for p in ["actions", "exceptions", "modifiers", "clipboard", "snap", "logs", "options"] {
+                let (mut a, mut u) = (app(p), testing::ui());
+                a.config.language = if zh {
+                    UiLanguage::Chinese
+                } else {
+                    UiLanguage::English
+                };
+                let t = tree(&mut a, &mut u);
+                assert!(t.nodes.len() > 10, "{p}");
+                for n in &t.nodes {
+                    let ok = n.role == Role::Group || !n.name.trim().is_empty();
+                    assert!(ok, "{p}: {n:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn controls_answer_remote_requests() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        let before = ids(&a);
+        remote(&mut a, &mut u, Role::Edit, "搜索", Remote::Text("zzz".into()));
+        let t = tree(&mut a, &mut u);
+        let n = t.nodes.iter().find(|n| n.role == Role::Edit && n.name == "搜索");
+        assert_eq!(n.unwrap().value.as_deref(), Some("zzz"));
+        assert!(!t.nodes.iter().any(|n| n.role == Role::TreeItem));
+        remote(&mut a, &mut u, Role::Edit, "搜索", Remote::Text(String::new()));
+        let t = tree(&mut a, &mut u);
+        let rows: Vec<_> = t.nodes.iter().filter(|n| n.role == Role::TreeItem).collect();
+        let last = rows.last().unwrap().id;
+        u.input.remote.push((last, Remote::Press));
+        draw(&mut a, &mut u);
+        assert_eq!(a.actions.selected, Some(14));
+        // 选中不能被当成拖动
+        assert_eq!(ids(&a), before);
+        remote(&mut a, &mut u, Role::Button, "设置", Remote::Press);
+        assert_eq!(a.page.as_key(), "options");
+    }
+
+    #[test]
+    fn requests_behind_a_dialog_are_ignored() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        let t = tree(&mut a, &mut u);
+        let id = t.nodes.iter().find(|n| n.name == "设置").unwrap().id;
+        a.dialog = Some(Dialog::About);
+        draw(&mut a, &mut u);
+        u.input.remote.push((id, Remote::Press));
+        draw(&mut a, &mut u);
+        assert_eq!(a.page.as_key(), "actions");
+    }
+
+    #[test]
+    fn app_picker_searches_and_toggles() {
+        use super::super::apps::AppInfo;
+        let info = |name: &str, running| AppInfo {
+            name: name.into(),
+            path: format!("C:\\{name}.exe"),
+            entry: ExceptionEntry::ExePath(format!("C:\\{name}.exe")),
+            running,
+        };
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        let list = vec![info("Alpha", true), info("Beta", false)];
+        a.dialog = Some(Dialog::Rule(RuleState::new(90).with_list(list)));
+        let entries = |a: &App| match &a.dialog {
+            Some(Dialog::Rule(st)) => st.rule.entries.len(),
+            _ => panic!("对话框关了"),
+        };
+        let t = tree(&mut a, &mut u);
+        for name in ["正在运行", "已安装"] {
+            assert!(t.nodes.iter().any(|n| n.name == name), "{name}");
+        }
+        remote(&mut a, &mut u, Role::ListItem, "Alpha", Remote::Press);
+        assert_eq!(entries(&a), 1);
+        remote(&mut a, &mut u, Role::ListItem, "Alpha", Remote::Press);
+        assert_eq!(entries(&a), 0);
+        remote(&mut a, &mut u, Role::Edit, "搜索软件", Remote::Text("bet".into()));
+        let t = tree(&mut a, &mut u);
+        assert!(!t.nodes.iter().any(|n| n.name == "Alpha"));
+        // 回车选中第一个结果
+        press(&mut a, &mut u, vk::RETURN, false);
+        assert_eq!(entries(&a), 1);
     }
 
     #[test]

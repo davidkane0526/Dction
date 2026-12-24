@@ -73,6 +73,28 @@ pub enum Icon {
     // 宏步骤
     Cursor,
     Clock,
+    // 应用与选项
+    Apps,
+    Window,
+    Theme,
+    Layers,
+    Droplet,
+    Gem,
+    Ruler,
+    Blend,
+    Contrast,
+    Edge,
+    Rocket,
+    Taskbar,
+    Tray,
+    Record,
+    Stop,
+    Archive,
+    Beta,
+    Refresh,
+    Steps,
+    Browse,
+    Keep,
 }
 
 impl Icon {
@@ -100,6 +122,90 @@ impl Icon {
 #[rustfmt::skip]
 fn path_data(icon: Icon) -> &'static str {
     match icon {
+        // lucide: layout-grid
+        Icon::Apps => {
+            "M4 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z M15 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z M15 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z M4 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z"
+        }
+        // lucide: app-window
+        Icon::Window => {
+            "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z M14 4v4 M18 4v4 M2 8h20"
+        }
+        // lucide: sun-moon
+        Icon::Theme => {
+            "M12 2v2 M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715 M16 12a4 4 0 0 0-4-4 M19 5l-1.256 1.256 M20 12h2"
+        }
+        // lucide: layers
+        Icon::Layers => {
+            "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12 M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"
+        }
+        // lucide: droplet
+        Icon::Droplet => {
+            "M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5S5 13 5 15a7 7 0 0 0 7 7"
+        }
+        // lucide: gem
+        Icon::Gem => {
+            "M10.5 3 8 9l4 13 4-13-2.5-6 M17 3a2 2 0 0 1 1.6.8l3 4a2 2 0 0 1 .013 2.382l-7.99 10.986a2 2 0 0 1-3.247 0l-7.99-10.986A2 2 0 0 1 2.4 7.8l2.998-3.997A2 2 0 0 1 7 3z M2 9h20"
+        }
+        // lucide: ruler
+        Icon::Ruler => {
+            "M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0Z M14.5 12.5l2-2 M11.5 9.5l2-2 M8.5 6.5l2-2 M17.5 15.5l2-2"
+        }
+        // lucide: blend
+        Icon::Blend => {
+            "M8 9a7 7 0 1 1 14 0a7 7 0 1 1 -14 0z M2 15a7 7 0 1 1 14 0a7 7 0 1 1 -14 0z"
+        }
+        // lucide: contrast
+        Icon::Contrast => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M12 18a6 6 0 0 0 0-12z"
+        }
+        // lucide: square-dashed
+        Icon::Edge => {
+            "M5 3a2 2 0 0 0-2 2 M19 3a2 2 0 0 1 2 2 M21 19a2 2 0 0 1-2 2 M5 21a2 2 0 0 1-2-2 M9 3h1 M9 21h1 M14 3h1 M14 21h1 M3 9v1 M21 9v1 M3 14v1 M21 14v1"
+        }
+        // lucide: rocket
+        Icon::Rocket => {
+            "M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5 M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09 M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"
+        }
+        // lucide: panel-bottom
+        Icon::Taskbar => {
+            "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z M3 15h18"
+        }
+        // lucide: square-chevron-up
+        Icon::Tray => {
+            "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z M8 14l4-4 4 4"
+        }
+        // lucide: circle-dot
+        Icon::Record => {
+            "M11 12a1 1 0 1 1 2 0a1 1 0 1 1 -2 0z M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z"
+        }
+        // lucide: circle-stop
+        Icon::Stop => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M10 9h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z"
+        }
+        // lucide: archive
+        Icon::Archive => {
+            "M3 3h18a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-18a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1z M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8 M10 12h4"
+        }
+        // lucide: flask-conical
+        Icon::Beta => {
+            "M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2 M6.453 15h11.094 M8.5 2h7"
+        }
+        // lucide: refresh-cw
+        Icon::Refresh => {
+            "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8 M21 3v5h-5 M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16 M8 16H3v5"
+        }
+        // lucide: list-ordered
+        Icon::Steps => {
+            "M11 5h10 M11 12h10 M11 19h10 M4 4h1v5 M4 9h2 M6.5 20H3.4c0-1 2.6-1.925 2.6-3.5a1.5 1.5 0 0 0-2.6-1.02"
+        }
+        // lucide: folder-search
+        Icon::Browse => {
+            "M10.7 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v4.1 M21 21l-1.9-1.9 M14 17a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z"
+        }
+        // lucide: hourglass
+        Icon::Keep => {
+            "M5 22h14 M5 2h14 M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22 M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"
+        }
         // lucide: zap
         Icon::Actions => {
             "M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z"
@@ -409,6 +515,8 @@ fn parse_path(data: &str) -> Vec<SubPath> {
     let mut cur = Pos2::ZERO;
     let mut start = Pos2::ZERO;
     let mut cmd = b'M';
+    // 上一段曲线的后一个控制点，供 S 命令取对称点
+    let mut ctrl: Option<Pos2> = None;
     loop {
         if let Some(c) = sc.command() {
             cmd = c;
@@ -447,6 +555,7 @@ fn parse_path(data: &str) -> Vec<SubPath> {
                 other => {
                     let from = cur;
                     let mut pts = Vec::new();
+                    let before = ctrl.take();
                     match other {
                         b'L' => pts.push((base + sc.vec()?).to_pos2()),
                         b'H' => pts.push(pos2(base.x + sc.number()?, cur.y)),
@@ -456,6 +565,14 @@ fn parse_path(data: &str) -> Vec<SubPath> {
                             let c2 = (base + sc.vec()?).to_pos2();
                             let to = (base + sc.vec()?).to_pos2();
                             cubic(from, c1, c2, to, &mut pts);
+                            ctrl = Some(c2);
+                        }
+                        b'S' => {
+                            let c1 = before.map_or(from, |c| from + (from - c));
+                            let c2 = (base + sc.vec()?).to_pos2();
+                            let to = (base + sc.vec()?).to_pos2();
+                            cubic(from, c1, c2, to, &mut pts);
+                            ctrl = Some(c2);
                         }
                         b'A' => {
                             let r = sc.vec()?;
@@ -577,6 +694,38 @@ mod tests {
     fn every_action_icon_parses_inside_the_grid() {
         for idx in 0..13 {
             let icon = Icon::for_action(&ActionKind::default_for_index(idx));
+            let b = bounds(icon);
+            assert!(b.min.x >= 0.9 && b.min.y >= 0.9, "{icon:?} {b:?}");
+            assert!(b.max.x <= 23.1 && b.max.y <= 23.1, "{icon:?} {b:?}");
+            assert!(b.width() > 10.0, "{icon:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn app_and_option_icons_parse_inside_the_grid() {
+        for icon in [
+            Icon::Apps,
+            Icon::Window,
+            Icon::Theme,
+            Icon::Layers,
+            Icon::Droplet,
+            Icon::Gem,
+            Icon::Ruler,
+            Icon::Blend,
+            Icon::Contrast,
+            Icon::Edge,
+            Icon::Rocket,
+            Icon::Taskbar,
+            Icon::Tray,
+            Icon::Record,
+            Icon::Stop,
+            Icon::Archive,
+            Icon::Beta,
+            Icon::Refresh,
+            Icon::Steps,
+            Icon::Browse,
+            Icon::Keep,
+        ] {
             let b = bounds(icon);
             assert!(b.min.x >= 0.9 && b.min.y >= 0.9, "{icon:?} {b:?}");
             assert!(b.max.x <= 23.1 && b.max.y <= 23.1, "{icon:?} {b:?}");

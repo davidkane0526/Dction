@@ -160,6 +160,8 @@ pub struct Palette {
     pub canvas: Color32,
     /// 面板上的分组底。
     pub card: Color32,
+    /// 并排几列的底，从次要到主要。材质透得出来，层级靠叠色深浅区分。
+    pub layers: [Color32; 3],
     /// 对话框、菜单、Toast（始终不透明）。
     pub elevated: Color32,
     /// 次要按钮 / 分段控件滑块 / 键帽的凸起面。
@@ -215,7 +217,12 @@ impl Palette {
                 card: if translucent {
                     alpha(0xFFFFFF, 0.05)
                 } else {
-                    rgb(0x272729)
+                    rgb(0x252527)
+                },
+                layers: if translucent {
+                    [0.025, 0.055, 0.09].map(|a| alpha(0xFFFFFF, a))
+                } else {
+                    [0x202022, 0x252527, 0x2A2A2C].map(rgb)
                 },
                 elevated: rgb(0x2A2A2C),
                 raised: rgb(0x3B3B3E),
@@ -250,9 +257,14 @@ impl Palette {
                 translucent,
                 canvas: alpha(0xF3F3F4, canvas_a),
                 card: if translucent {
-                    alpha(0xFFFFFF, 0.72)
+                    alpha(0xFFFFFF, 0.44)
                 } else {
                     rgb(0xFFFFFF)
+                },
+                layers: if translucent {
+                    [0.20, 0.36, 0.54].map(|a| alpha(0xFFFFFF, a))
+                } else {
+                    [0xF8F8F9, 0xFCFCFD, 0xFFFFFF].map(rgb)
                 },
                 elevated: rgb(0xFFFFFF),
                 raised: rgb(0xFFFFFF),
@@ -331,7 +343,8 @@ mod tests {
     fn text_contrast_meets_aa() {
         for dark in [false, true] {
             let p = Palette::resolve_with_opacity(dark, false, 65);
-            for bg in [p.canvas, p.card, p.elevated] {
+            let [a, b, c] = p.layers;
+            for bg in [p.canvas, p.card, p.elevated, a, b, c] {
                 for surface in [bg, over(p.selected, bg), over(p.field, bg)] {
                     for fg in [
                         p.text,

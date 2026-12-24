@@ -34,8 +34,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::access::{self, Host};
 use super::app::{App, Cmd, Pick, Wake, CAPTION_H, CAPTION_W, TITLEBAR_H};
 use super::gfx::Gfx;
 use super::material::{native_host, MaterialKind, MaterialSession};
@@ -53,7 +56,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_HIDDEN: u32 = WM_APP + 2;
 const WM_FRAME: u32 = WM_APP + 3;
+/// 控件树那边排了新操作。
+const WM_REMOTE: u32 = WM_APP + 4;
 const TIMER: usize = 1;
+/// 桌面上的窗口次序变过，稍后检查玻璃还在不在背后。
+const HEAL_TIMER: usize = 2;
+const HEAL_DELAY: u32 = 10;
+/// 重新挂载材质的最短间隔，一直失败时不至于反复闪。
+const REATTACH_GAP: Duration = Duration::from_secs(3);
 const DEFAULT_SIZE: [f32; 2] = [1200.0, 760.0];
 const MIN_SIZE: [f32; 2] = [980.0, 600.0];
 const EDGE: f32 = 5.0;
@@ -76,6 +86,12 @@ struct Win {
     /// `WM_CHAR` 送来的前半个代理对。
     high: Option<u16>,
     ime: ime::Ime,
+    /// 盯着窗口次序的系统事件，只在窗口开着且用玻璃时挂着。
+    watch: Vec<HWINEVENTHOOK>,
+    reattached: Option<Instant>,
+    /// 有辅助工具来问过之后才有。
+    host: Option<Arc<Host>>,
+    changes: Option<access::Changes>,
 }
 
 thread_local! {
@@ -85,6 +101,7 @@ thread_local! {
 /// 供其他线程唤醒主窗口。
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
+static HEALING: AtomicBool = AtomicBool::new(false);
 
 /// 借用窗口状态；正在被借用（消息重入）时返回 `None`。
 fn with<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
@@ -140,6 +157,10 @@ pub fn run(config: AppConfig, state: UiStateFile, launch: LaunchOptions) -> Resu
             last_click: None,
             high: None,
             ime: ime::Ime::default(),
+            watch: Vec::new(),
+            reattached: None,
+            host: None,
+            changes: None,
         })
     });
     // 显示之前先挂好材质并画完一帧
@@ -373,6 +394,74 @@ impl Win {
         }
     }
 
+    /// 玻璃是另一个窗口，要紧贴在本窗口背后。别的窗口插到两者之间时本窗口收不到任何消息，
+    /// 玻璃就被挡住，直到再次激活才恢复。所以一有窗口次序变化就来核对一次。
+    fn heal(&mut self) {
+        let window = self.hwnd as usize;
+        let glass = native_host(window);
+        let shown = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
+        self.watch_order(glass != 0 && shown);
+        if glass == 0 || !shown {
+            return;
+        }
+        let g = glass as HWND;
+        let behind = || unsafe {
+            IsWindowVisible(g) != 0 && GetWindow(self.hwnd, GW_HWNDNEXT) == g
+        };
+        if unsafe { IsWindow(g) } == 0 {
+            return self.reattach();
+        }
+        if !behind() {
+            self.session.sync();
+        }
+        match first_frame::lost(window, glass) {
+            Some(first_frame::Lost::Own) => first_frame::show_glass(glass),
+            Some(first_frame::Lost::Shell) => self.reattach(),
+            None if unsafe { IsWindowVisible(g) } == 0 => self.reattach(),
+            None => {}
+        }
+    }
+
+    /// 玻璃已经没用了，拆掉重新挂。
+    fn reattach(&mut self) {
+        let now = Instant::now();
+        if self.reattached.is_some_and(|t| now - t < REATTACH_GAP) {
+            return;
+        }
+        self.reattached = Some(now);
+        self.session.detach();
+        invalidate(self.hwnd);
+    }
+
+    fn watch_order(&mut self, on: bool) {
+        if on != self.watch.is_empty() {
+            return;
+        }
+        unsafe {
+            for h in self.watch.drain(..) {
+                UnhookWinEvent(h);
+            }
+            if !on {
+                return;
+            }
+            let own = GetCurrentProcessId();
+            for (from, to, pid) in [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+                (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, 0),
+                (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, 0),
+                (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, 0),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, 0),
+                // 玻璃自己被隐藏或销毁
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, own),
+            ] {
+                let h = SetWinEventHook(from, to, null_mut(), Some(on_order), pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h.is_null() {
+                    self.watch.push(h);
+                }
+            }
+        }
+    }
+
     fn draw(&mut self) {
         let mut rc = RECT {
             left: 0,
@@ -391,7 +480,11 @@ impl Win {
         let mut again = self.refresh_material();
         if self.ui.is_none() {
             match Gfx::new() {
-                Ok(g) => self.ui = Some(Ui::new(g, self.pal)),
+                Ok(g) => {
+                    let mut ui = Ui::new(g, self.pal);
+                    ui.icons.wake = Some(self.app.wake.clone());
+                    self.ui = Some(ui);
+                }
                 Err(e) => {
                     eprintln!("Dction: Direct2D unavailable: {e}");
                     return;
@@ -402,6 +495,7 @@ impl Win {
         let rounded = self.layered && !self.app.maximized;
         let Some(ui) = &mut self.ui else { return };
         ui.pal = self.pal;
+        ui.acc.on = self.host.is_some();
         let prefs = self.app.prefs;
         let app = &mut self.app;
         let next = ui.frame(size, scale, |ui| {
@@ -426,6 +520,9 @@ impl Win {
             ui.g.round_corners(RADIUS * scale);
         }
         present(self.hwnd, &ui.g, self.layered);
+        if let Some(h) = &self.host {
+            self.changes = Some(h.publish(ui.tree()));
+        }
         self.ime.follow(self.hwnd, ui.ime_rect(), scale);
         if ui.input.mouse.is_some() {
             set_cursor(ui.cursor);
@@ -434,6 +531,7 @@ impl Win {
             self.synced = size;
             self.session.sync();
         }
+        self.heal();
         if self.app.prefs != prefs {
             again = Some(Duration::ZERO);
         }
@@ -483,6 +581,26 @@ impl Win {
             f(&mut ui.input);
             invalidate(self.hwnd);
         }
+    }
+}
+
+/// 桌面上的窗口次序或可见性变了。只记一笔，由定时器合并处理。
+unsafe extern "system" fn on_order(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // 控件内部的次序变化也会报上来，只看桌面这一层
+    if event == EVENT_OBJECT_REORDER && hwnd != GetDesktopWindow() || object > 0 {
+        return;
+    }
+    let main = WAKE_HWND.load(Ordering::Acquire);
+    if main != 0 && !HEALING.swap(true, Ordering::AcqRel) {
+        SetTimer(main as HWND, HEAL_TIMER, HEAL_DELAY, None);
     }
 }
 
@@ -631,6 +749,26 @@ fn frame() {
     if let Some(work) = cmds {
         perform(work);
     }
+    // 通知可能让别的程序马上回来问，要等状态不再被借用
+    if let Some((h, c, hwnd)) = with(|w| Some((w.host.clone()?, w.changes.take()?, w.hwnd))).flatten() {
+        h.raise(c, unsafe { GetForegroundWindow() } == hwnd);
+    }
+}
+
+/// 把控件树交给来问的程序。
+fn answer(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let (host, fresh) = with(|w| {
+        let fresh = w.host.is_none();
+        let notify = |h: isize| unsafe {
+            PostMessageW(h as HWND, WM_REMOTE, 0, 0);
+        };
+        let host = w.host.get_or_insert_with(|| Host::new(hwnd as isize, notify)).clone();
+        (host, fresh)
+    })?;
+    if fresh && unsafe { IsWindowVisible(hwnd) } != 0 {
+        frame();
+    }
+    Some(host.answer(wp, lp))
 }
 
 /// 绘制时攒下、要等状态不再被借用才能做的事。
@@ -729,6 +867,10 @@ impl Win {
     /// 窗口已隐藏：释放绘制层、材质与排版缓存，只留引擎和托盘。
     fn release(&mut self) {
         self.ui = None;
+        if let Some(h) = &self.host {
+            h.publish(access::Tree::default());
+        }
+        self.watch_order(false);
         self.session.detach();
         first_frame::detached(self.hwnd as usize);
         self.synced = (0, 0);
@@ -856,6 +998,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             min_max(hwnd, lp);
             return 0;
         }
+        WM_GETOBJECT if main && Host::wanted(lp) => {
+            if let Some(r) = answer(hwnd, wp, lp) {
+                return r;
+            }
+        }
         WM_NCHITTEST => {
             let (x, y) = point(lp);
             let r = client_on_screen(hwnd);
@@ -878,6 +1025,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return 0;
         }
+        WM_REMOTE => {
+            with(|w| {
+                let Some(ops) = w.host.as_ref().map(|h| h.take()) else { return };
+                if !ops.is_empty() {
+                    w.input(|i| i.remote.extend(ops));
+                }
+            });
+            return 0;
+        }
         WM_WAKE | WM_TIMER if msg == WM_WAKE || wp == TIMER => {
             if msg == WM_TIMER {
                 KillTimer(hwnd, TIMER);
@@ -894,6 +1050,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     perform(work);
                 }
             }
+            return 0;
+        }
+        WM_TIMER if wp == HEAL_TIMER => {
+            KillTimer(hwnd, HEAL_TIMER);
+            HEALING.store(false, Ordering::Release);
+            with(Win::heal);
             return 0;
         }
         WM_SIZE => {
@@ -940,6 +1102,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
             set_motion_enabled(system_animations_enabled());
             invalidate(hwnd);
+        }
+        WM_DISPLAYCHANGE => {
+            with(Win::heal);
+            invalidate(hwnd);
+        }
+        // 睡眠醒来或系统合成器重启后，原来的玻璃不再更新
+        WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => {
+            with(Win::reattach);
+        }
+        WM_DWMCOMPOSITIONCHANGED => {
+            with(Win::reattach);
         }
         WM_ACTIVATE => {
             if (wp & 0xFFFF) as u32 == WA_INACTIVE {
@@ -1104,6 +1277,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 0;
         }
         WM_DESTROY => {
+            if let Some(h) = with(|w| w.host.take()).flatten() {
+                h.close();
+            }
             with(|w| {
                 w.session.detach();
                 w.app.shutdown();

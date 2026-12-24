@@ -5,7 +5,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::{app_mark, App, Confirm, Dialog, Pick, Tone};
+use super::app::{app_mark, App, Confirm, Dialog, Pick, Tone, Wake};
+use super::access::Role;
+use super::apps::{self, AppInfo, Pic};
 use super::gfx::{font, strong};
 use super::icons::Icon;
 use super::options::OptionsState;
@@ -47,12 +49,43 @@ impl ProfileState {
 
 // ---------------------------------------------------------------- 例外规则
 
+/// “添加程序”：列出在运行和已安装的软件，点一下加进规则，再点一下拿掉。
+struct AppPicker {
+    search: String,
+    list: Vec<AppInfo>,
+    /// 名单还在后台整理。
+    rx: Option<Receiver<Vec<AppInfo>>>,
+    fresh: bool,
+}
+
+impl AppPicker {
+    fn open(wake: Option<Wake>) -> Self {
+        Self {
+            search: String::new(),
+            list: Vec::new(),
+            rx: Some(apps::list(wake)),
+            fresh: true,
+        }
+    }
+
+    fn poll(&mut self) {
+        loop {
+            match self.rx.as_ref().map(Receiver::try_recv) {
+                Some(Ok(v)) => self.list = v,
+                Some(Err(TryRecvError::Disconnected)) => self.rx = None,
+                _ => return,
+            }
+        }
+    }
+}
+
 pub struct RuleState {
     pub is_new: bool,
     pub rule: ExceptionRule,
     title: String,
     windows: Vec<RunningWindowInfo>,
     picking: bool,
+    apps: Option<AppPicker>,
     pub status: Option<(Note, String)>,
 }
 
@@ -74,10 +107,28 @@ impl RuleState {
             title: String::new(),
             windows: Vec::new(),
             picking: false,
+            apps: None,
             status: None,
         };
         st.name_from_entries();
         st
+    }
+
+    /// 直接打开选程序的对话框。
+    pub fn with_apps(mut self) -> Self {
+        self.apps = Some(AppPicker::open(None));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_list(mut self, list: Vec<AppInfo>) -> Self {
+        self.apps = Some(AppPicker {
+            search: String::new(),
+            list,
+            rx: None,
+            fresh: true,
+        });
+        self
     }
 
     pub fn add(&mut self, entry: ExceptionEntry, zh: bool) {
@@ -157,7 +208,7 @@ impl RuleState {
             ),
         ];
         let c = pos2(at.x, y + CTRL_H / 2.0);
-        if ui.segmented_left("mode", c, &mut self.rule.mode, &modes) {
+        if ui.segmented_left("mode", c, &mut self.rule.mode, &modes, &[]) {
             ui.redo();
         }
         y += CTRL_H + 16.0;
@@ -172,8 +223,9 @@ impl RuleState {
 
         let mut left = pos2(at.x, y + CTRL_H / 2.0);
         let t = tr(zh, "添加程序", "Add application");
-        if ui.button_left(&mut left, t, Look::Secondary, Some(Icon::Launch)) {
-            *pick = Some(Pick::RuleExe);
+        if ui.button_left(&mut left, t, Look::Secondary, Some(Icon::Apps)) {
+            self.apps = Some(AppPicker::open(ui.icons.wake.clone()));
+            ui.redo();
         }
         let t = tr(zh, "添加文件夹", "Add folder");
         if ui.button_left(&mut left, t, Look::Secondary, Some(Icon::Folder)) {
@@ -254,20 +306,19 @@ impl RuleState {
         }
         let view = card.shrink(4.0);
         let mut gone = None;
+        let outer = ui.region(super::ui::id("entries"), Role::Group, tr(zh, "条目", "Entries"), card);
         ui.scroll_box("entries", view, |ui, top| {
             for (i, e) in self.rule.entries.iter().enumerate() {
-                let (icon, text, kind) = match e {
-                    ExceptionEntry::ExePath(p) => (Icon::Launch, p, tr(zh, "程序", "Application")),
-                    ExceptionEntry::AppFolder(f) => (Icon::Folder, f, tr(zh, "文件夹", "Folder")),
-                    ExceptionEntry::WindowTitle(t) => {
-                        (Icon::TypeText, t, tr(zh, "窗口标题", "Window title"))
-                    }
+                let (text, kind) = match e {
+                    ExceptionEntry::ExePath(p) => (p, tr(zh, "程序", "Application")),
+                    ExceptionEntry::AppFolder(f) => (f, tr(zh, "文件夹", "Folder")),
+                    ExceptionEntry::WindowTitle(t) => (t, tr(zh, "窗口标题", "Window title")),
                 };
                 let r =
                     Rect::from_min_size(top + vec2(0.0, i as f32 * H), vec2(view.width() - 8.0, H));
                 let cy = r.center().y;
                 let row = r.with_max_x(r.max.x - 36.0);
-                ui.icon(icon, pos2(r.min.x + 20.0, cy), 16.0, ui.pal.text_muted);
+                ui.pic(Pic::of_entry(e), pos2(r.min.x + 20.0, cy), 20.0, ui.pal.text_muted);
                 ui.text(
                     pos2(r.min.x + 40.0, cy),
                     text,
@@ -276,6 +327,7 @@ impl RuleState {
                     row.width() - 48.0,
                 );
                 let hover = ui.interact(super::ui::id(("entry", i)), row, false);
+                ui.acc.set(hover.id, |n| n.role = Role::ListItem);
                 ui.tooltip(&hover, row, &format!("{kind}\n{text}"));
                 let b = Rect::from_min_size(pos2(r.max.x - 34.0, cy - 16.0), Vec2::splat(CTRL_H));
                 if ui
@@ -293,12 +345,112 @@ impl RuleState {
             }
             n as f32 * H
         });
+        ui.acc.leave(outer);
         if let Some(i) = gone {
             self.rule.entries.remove(i);
             self.status = None;
             ui.redo();
         }
         h
+    }
+
+    /// 选程序的对话框，叠在规则上面。
+    pub fn picker(&mut self, ui: &mut Ui, zh: bool, pick: &mut Option<Pick>) {
+        const H: f32 = 48.0;
+        const HEAD: f32 = 30.0;
+        let Some(mut p) = self.apps.take() else { return };
+        p.poll();
+        let room = (ui.size.y - 260.0).clamp(H * 3.0, 420.0);
+        let (mut done, mut toggle) = (false, None);
+        let title = tr(zh, "添加程序", "Add applications");
+        let close = ui.dialog("apps", 560.0, (title, ""), tr(zh, "关闭", "Close"), |ui, at, w| {
+            if std::mem::take(&mut p.fresh) {
+                ui.focus_text("find");
+            }
+            let opt = TextOpt {
+                hint: tr(zh, "搜索软件", "Search apps"),
+                icon: Some(Icon::Search),
+                ..Default::default()
+            };
+            let r = Rect::from_min_size(at, vec2(w, CTRL_H));
+            let out = ui.text_box("find", r, &mut p.search, opt);
+            if out.changed {
+                ui.scroll_home("apps");
+                ui.redo();
+            }
+            let hits: Vec<&AppInfo> = p.list.iter().filter(|a| a.matches(&p.search)).collect();
+            if out.submitted {
+                toggle = hits.first().map(|a| a.entry.clone());
+            }
+            let view = Rect::from_min_size(at + vec2(-4.0, CTRL_H + 8.0), vec2(w + 8.0, room));
+            if hits.is_empty() {
+                let t = if p.rx.is_some() {
+                    tr(zh, "正在查找…", "Looking for apps…")
+                } else {
+                    tr(zh, "没有找到，可以点“浏览文件”自己选", "Nothing found. Use “Browse files” instead")
+                };
+                ui.text_center(view.center(), t, font(13.0), ui.pal.text_hint);
+            }
+            ui.scroll_box("apps", view, |ui, top| {
+                let mut y = top.y;
+                let mut last = None;
+                for a in &hits {
+                    if last != Some(a.running) {
+                        last = Some(a.running);
+                        let t = if a.running {
+                            tr(zh, "正在运行", "Running")
+                        } else {
+                            tr(zh, "已安装", "Installed")
+                        };
+                        let at = pos2(top.x + 8.0, y + HEAD / 2.0);
+                        ui.text(at, t, font(12.0), ui.pal.text_muted, w);
+                        y += HEAD;
+                    }
+                    let r = Rect::from_min_size(pos2(top.x, y), vec2(view.width() - 14.0, H));
+                    y += H;
+                    if !view.intersects(r) && !ui.acc.on {
+                        continue;
+                    }
+                    let on = self.rule.entries.iter().any(|e| entry_eq(e, &a.entry));
+                    let row = r.with_max_x(r.max.x - 36.0);
+                    let pic = Pic::App(&a.path, Icon::Window);
+                    if ui.list_item(("app", &a.path), row, Some(pic), &a.name, &a.path, on).clicked {
+                        toggle = Some(a.entry.clone());
+                    }
+                    let (icon, c) = if on {
+                        (Icon::Check, ui.pal.accent)
+                    } else {
+                        (Icon::Plus, ui.pal.text_hint)
+                    };
+                    ui.icon(icon, pos2(r.max.x - 18.0, r.center().y), 16.0, c);
+                }
+                y - top.y
+            });
+            let y = view.max.y + 16.0;
+            let mut left = pos2(at.x, y + CTRL_H / 2.0);
+            let t = tr(zh, "浏览文件", "Browse files");
+            if ui.button_left(&mut left, t, Look::Secondary, Some(Icon::Browse)) {
+                *pick = Some(Pick::RuleExe);
+            }
+            let mut right = pos2(at.x + w, y + CTRL_H / 2.0);
+            done = ui.button(&mut right, tr(zh, "完成", "Done"), Look::Primary, None);
+            y + CTRL_H - at.y
+        });
+        if let Some(e) = toggle {
+            let had = self.rule.entries.len();
+            self.rule.entries.retain(|x| !entry_eq(x, &e));
+            if self.rule.entries.len() == had {
+                self.add(e, zh);
+            }
+            self.status = None;
+            self.name_from_entries();
+            ui.redo();
+        }
+        if close || done || pick.is_some() {
+            ui.redo();
+        } else {
+            self.apps = Some(p);
+        }
     }
 
     fn running(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
@@ -323,7 +475,9 @@ impl RuleState {
                         add = Some(ExceptionEntry::ExePath(win.exe_path.clone()));
                     }
                 });
-                let (x, tw) = (r.min.x + 12.0, right.x - r.min.x - 20.0);
+                let p = Pic::App(&win.exe_path, Icon::Window);
+                ui.pic(p, pos2(r.min.x + 22.0, cy), 24.0, ui.pal.text_muted);
+                let (x, tw) = (r.min.x + 44.0, right.x - r.min.x - 52.0);
                 ui.text(pos2(x, cy - 9.0), &win.title, font(13.0), ui.pal.text, tw);
                 ui.text(
                     pos2(x, cy + 9.0),
@@ -611,6 +765,7 @@ impl App {
                 h + 16.0 + CTRL_H
             },
         );
+        st.picker(ui, zh, &mut pick);
         if let Some(p) = pick {
             self.pick(p);
         }
@@ -673,7 +828,7 @@ impl App {
                         tr(zh, "从 Key Manager 迁移", "Migrate from Key Manager"),
                     ),
                 ];
-                if ui.segmented_left("mode", pos2(at.x, y + CTRL_H / 2.0), &mut mode, &modes) && !busy {
+                if ui.segmented_left("mode", pos2(at.x, y + CTRL_H / 2.0), &mut mode, &modes, &[]) && !busy {
                     st.mode = mode;
                     st.status = None;
                     ui.redo();

@@ -14,6 +14,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
+        DWM_CLOAKED_SHELL,
     };
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -31,6 +32,15 @@ mod imp {
     const LIMIT: Duration = Duration::from_millis(800);
     /// 取消隐去后最多等几帧。
     const MAX_FLUSHES: u32 = 6;
+
+    /// 玻璃不见了，但窗口还在。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Lost {
+        /// 系统把它隐去了，例如切换虚拟桌面之后没有跟过来。
+        Shell,
+        /// 自己隐去后没能取消。
+        Own,
+    }
 
     struct Entry {
         window: usize,
@@ -227,7 +237,30 @@ mod imp {
         }
     }
 
+    /// 玻璃被隐去的原因；等待期间是有意隐去的，不算。
+    pub fn lost(window: usize, glass: usize) -> Option<Lost> {
+        if is_waiting(window) {
+            return None;
+        }
+        match cloak_state(glass) {
+            0 => None,
+            s if s & DWM_CLOAKED_SHELL != 0 => {
+                (cloak_state(window) & DWM_CLOAKED_SHELL == 0).then_some(Lost::Shell)
+            }
+            _ => Some(Lost::Own),
+        }
+    }
+
+    /// 让意外隐去的玻璃重新出现。
+    pub fn show_glass(glass: usize) {
+        cloak(glass, false);
+    }
+
     fn is_cloaked(window: usize) -> bool {
+        cloak_state(window) != 0
+    }
+
+    fn cloak_state(window: usize) -> u32 {
         let mut state = 0u32;
         let hr = unsafe {
             DwmGetWindowAttribute(
@@ -237,7 +270,11 @@ mod imp {
                 4,
             )
         };
-        hr >= 0 && state != 0
+        if hr >= 0 {
+            state
+        } else {
+            0
+        }
     }
 
     fn cloak(window: usize, on: bool) -> bool {

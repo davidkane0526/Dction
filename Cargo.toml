@@ -17,8 +17,9 @@ rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.20"
-# 只用于 Direct2D / DirectWrite 的 COM 接口，其余 Win32 调用走 windows-sys。
+# 只用于 COM 接口：Direct2D / DirectWrite、程序图标、UI Automation；其余 Win32 调用走 windows-sys。
 windows = { version = "0.58", features = [
+    "implement",
     "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -26,7 +27,16 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
 ] }
+# `windows` 的 `implement` 宏展开后直接引用它，版本要一致。
+windows-core = "0.58"
 # 把主窗口告诉系统的文件对话框，让它盖在主窗口上。
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
@@ -49,6 +59,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_Security",
     "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
 ] }
 
 [profile.release]

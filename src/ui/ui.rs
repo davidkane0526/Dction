@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use ecolor::Color32;
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
+use super::access::{Builder, Remote, Role, Tree};
+use super::apps::{Icons, Pic};
 use super::gfx::{font, strong, Font, Gfx, Text};
 use super::icons::Icon;
 use super::text::Field;
@@ -92,11 +94,13 @@ pub struct Input {
     pub wheel: f32,
     pub keys: Vec<KeyPress>,
     pub compose: Option<Compose>,
+    /// 辅助工具要求的操作。
+    pub remote: Vec<(Id, Remote)>,
 }
 
 impl Input {
     fn has_events(&self) -> bool {
-        self.pressed || self.released || self.right || !self.keys.is_empty()
+        self.pressed || self.released || self.right || !self.keys.is_empty() || !self.remote.is_empty()
     }
     fn clear_events(&mut self) {
         self.pressed = false;
@@ -104,6 +108,7 @@ impl Input {
         self.right = false;
         self.wheel = 0.0;
         self.keys.clear();
+        self.remote.clear();
     }
     pub fn type_text(&mut self, s: &str) {
         self.keys.extend(s.chars().map(|c| KeyPress {
@@ -299,6 +304,10 @@ pub struct Ui {
     tip: Option<(Id, Instant)>,
     tip_draw: Option<(Rect, String)>,
     tip_seen: bool,
+    pub icons: Icons,
+    pub(super) acc: Builder,
+    /// 最近一个行标题或字段标题，作为后面控件的名字。
+    label: String,
 }
 
 /// 一帧结束后窗口该何时再画。
@@ -357,6 +366,9 @@ impl Ui {
             tip: None,
             tip_draw: None,
             tip_seen: false,
+            icons: Icons::default(),
+            acc: Builder::default(),
+            label: String::new(),
         }
     }
 
@@ -372,6 +384,7 @@ impl Ui {
         self.size = vec2(w as f32 / scale, h as f32 / scale);
         self.moved = self.input.mouse != self.last_mouse;
         self.last_mouse = self.input.mouse;
+        self.icons.collect(&self.g);
         let mut passes = 0;
         loop {
             passes += 1;
@@ -403,6 +416,11 @@ impl Ui {
         self.cursor = Cursor::Arrow;
         self.tip_seen = false;
         self.tip_draw = None;
+        self.acc.reset();
+        self.label.clear();
+        if self.input.remote.iter().any(|(_, r)| *r == Remote::Close) {
+            self.close_popup();
+        }
         if self.input.pressed {
             self.focus = None;
             self.focus_ring = false;
@@ -507,7 +525,9 @@ impl Ui {
     pub fn scoped<R>(&mut self, key: impl Hash, f: impl FnOnce(&mut Self) -> R) -> R {
         let inner = self.key(key);
         let outer = std::mem::replace(&mut self.scope, inner);
+        let region = self.acc.current();
         let out = f(self);
+        self.acc.leave(region);
         self.scope = outer;
         out
     }
@@ -517,6 +537,60 @@ impl Ui {
     pub fn close_popup(&mut self) {
         self.popup = None;
         self.popup_rect = None;
+    }
+
+    // ------------------------------------------------------------ 控件树
+
+    /// 刚画完的一帧对应的控件树。
+    pub fn tree(&mut self) -> Tree {
+        self.acc.finish(self.focus, self.modals, self.g.scale)
+    }
+
+    pub(super) fn listening(&self) -> bool {
+        self.acc.on && !self.mute
+    }
+
+    /// 开始一个有名字的区域，之后的控件都算在里面。返回值交给 `acc.leave`。
+    pub(super) fn region(&mut self, key: Id, role: Role, name: &str, r: Rect) -> Id {
+        self.label.clear();
+        if self.listening() {
+            let (clip, layer) = (self.clip_rect(), self.layer);
+            self.acc.add(key, role, r, clip, layer).name = name.to_owned();
+        }
+        self.acc.enter(key)
+    }
+
+    /// 登记一个不可用、只画出来的控件。
+    pub(super) fn ghost(&mut self, key: Id, role: Role, r: Rect, name: &str) {
+        if self.listening() {
+            let (clip, layer) = (self.clip_rect(), self.layer);
+            let n = self.acc.add(key, role, r, clip, layer);
+            n.name = name.to_owned();
+            n.enabled = false;
+        }
+    }
+
+    /// 后面的控件叫什么，直到下一个标题或区域。
+    pub fn name_next(&mut self, s: &str) {
+        if self.listening() {
+            s.clone_into(&mut self.label);
+        }
+    }
+
+    /// 控件的名字：前面的标题，没有就用 `or`。
+    pub(super) fn named(&self, or: &str) -> String {
+        if self.label.is_empty() {
+            or.to_owned()
+        } else {
+            self.label.clone()
+        }
+    }
+
+    /// 取走发给这个控件的操作；被弹出菜单或对话框挡着的不响应。
+    pub(super) fn take_remote(&mut self, key: Id, f: impl Fn(&Remote) -> bool) -> Option<Remote> {
+        let i = self.input.remote.iter().position(|(k, r)| *k == key && f(r))?;
+        let open = self.layer == POPUP || (self.layer >= self.modals && self.popup.is_none());
+        open.then(|| self.input.remote.remove(i).1)
     }
 
     // ------------------------------------------------------------ 动画
@@ -617,9 +691,31 @@ impl Ui {
         self.draw(&t, at, c);
         t.h
     }
-    pub(super) fn draw(&self, t: &Rc<Text>, at: Pos2, c: Color32) {
-        if self.visible(Rect::from_min_size(at, vec2(t.w, t.h))) {
+    pub(super) fn draw(&mut self, t: &Rc<Text>, at: Pos2, c: Color32) {
+        let r = Rect::from_min_size(at, vec2(t.w, t.h));
+        if self.listening() && !t.text.trim().is_empty() {
+            let (clip, layer) = (self.clip_rect(), self.layer);
+            t.text.clone_into(&mut self.acc.add(0, Role::Text, r, clip, layer).name);
+        }
+        if self.visible(r) {
             self.g.draw(t, at, c);
+        }
+    }
+
+    /// 线性图标或程序图标，画在 `c` 处。
+    pub fn pic(&mut self, p: Pic, c: Pos2, size: f32, col: Color32) {
+        let (path, glyph) = match p {
+            Pic::Glyph(i) => return self.icon(i, c, size * 0.8, col),
+            Pic::App(path, glyph) => (path, glyph),
+        };
+        if !self.visible(Rect::from_center_size(c, Vec2::splat(size))) {
+            return;
+        }
+        match self.icons.get(&self.g, path, size) {
+            Some(Some(b)) => self.g.image(&b, c, size),
+            Some(None) => self.icon(glyph, c, size * 0.8, col),
+            // 还在读，先空着
+            None => {}
         }
     }
 
@@ -725,6 +821,23 @@ impl Ui {
         if focused && self.reveal {
             self.reveal_rect(r);
         }
+        let mut pressed = pressed;
+        if !self.input.remote.is_empty() {
+            if self.take_remote(key, |r| *r == Remote::Press).is_some() {
+                (pressed, clicked) = (true, true);
+            }
+            if self.take_remote(key, |r| *r == Remote::Focus).is_some() && focusable {
+                self.focus = Some(key);
+                self.focus_ring = true;
+            }
+            if self.take_remote(key, |r| *r == Remote::Reveal).is_some() {
+                self.reveal_rect(r);
+            }
+        }
+        if self.listening() {
+            let (clip, layer) = (self.clip_rect(), self.layer);
+            self.acc.add(key, Role::Button, r, clip, layer).focusable = focusable;
+        }
         Resp {
             id: key,
             rect_center: r.center(),
@@ -736,6 +849,16 @@ impl Ui {
             double,
             right: over && self.input.right && self.active.is_none(),
         }
+    }
+
+    /// 指针落在里面另一个控件上时，这一块仍算存在，只是不响应鼠标。
+    pub fn interact_unless(&mut self, inner: bool, key: Id, r: Rect) -> Resp {
+        let mouse = if inner { self.input.mouse.take() } else { None };
+        let resp = self.interact(key, r, false);
+        if inner {
+            self.input.mouse = mouse;
+        }
+        resp
     }
 
     fn reveal_rect(&mut self, r: Rect) {
@@ -902,6 +1025,7 @@ impl Ui {
         self.fill(r, 10.0, self.pal.elevated);
         self.stroke(r, 10.0, 1.0, self.pal.border);
         let start = view.min.y - self.g.px(p.scroll);
+        let outer = self.region(id((p.owner, "menu")), Role::Menu, "", r);
         self.with_clip(view, |ui| {
             let mut y = start;
             for i in 0..p.items.len() {
@@ -910,7 +1034,7 @@ impl Ui {
                     vec2(r.width() - POPUP_PAD * 2.0, p.items[i].height()),
                 );
                 y = row.max.y;
-                if !view.intersects(row) {
+                if !view.intersects(row) && !ui.acc.on {
                     continue;
                 }
                 if ui.popup_row(&mut p, i, row) {
@@ -918,6 +1042,7 @@ impl Ui {
                 }
             }
         });
+        self.acc.leave(outer);
         if max > 0.0 {
             let bar = view.height() * view.height() / total;
             let y = view.min.y + (view.height() - bar) * p.scroll / max;
@@ -947,6 +1072,12 @@ impl Ui {
             return false;
         }
         let resp = self.interact(id((p.owner, "item", i)), row, false);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::MenuItem;
+            n.name.clone_from(&item.text);
+            n.enabled = item.enabled;
+            n.selected = p.checked.map(|c| c == i);
+        });
         // 指针没动时不改当前项，否则键盘移动会被停着的鼠标抢回去
         if resp.hovered && self.moved {
             p.hover = item.selectable().then_some(i);
@@ -1006,6 +1137,7 @@ impl Ui {
     pub fn button_in(&mut self, r: Rect, label: &str, look: Look, ic: Option<Icon>) -> bool {
         if look == Look::Disabled {
             self.fill(r, CTRL_RADIUS, self.pal.field);
+            self.ghost(self.key(("button", label)), Role::Button, r, label);
             self.text_center(r.center(), label, font(14.0), self.pal.disabled);
             return false;
         }
@@ -1055,6 +1187,7 @@ impl Ui {
 
     pub fn icon_button(&mut self, key: &str, r: Rect, ic: Icon, toggled: bool, tip: &str) -> Resp {
         let resp = self.interact(self.key(("icon", key)), r, true);
+        self.acc.set(resp.id, |n| n.name = (if tip.is_empty() { key } else { tip }).to_owned());
         let on = toggled || self.is_open(resp.id);
         let h = self.hover(&resp);
         let bg = if resp.held || on {
@@ -1073,6 +1206,7 @@ impl Ui {
     /// 标题栏按钮。
     pub fn caption(&mut self, r: Rect, ic: Icon, tip: &str, close: bool) -> bool {
         let resp = self.interact(self.key(("caption", tip)), r, false);
+        self.acc.set(resp.id, |n| n.name = tip.to_owned());
         let h = self.hover(&resp);
         let (bg, to) = if close {
             (self.pal.danger_fill, Color32::WHITE)
@@ -1094,6 +1228,11 @@ impl Ui {
         count: Option<&str>,
     ) -> bool {
         let resp = self.interact(self.key(("nav", label)), r, true);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::ListItem;
+            n.name = label.to_owned();
+            n.selected = Some(selected);
+        });
         let h = self.hover(&resp);
         let t = self.anim_bool(id((resp.id, "sel")), selected);
         let pal = self.pal;
@@ -1127,7 +1266,13 @@ impl Ui {
 
     /// 右端贴在 `right` 的开关；返回是否改变。
     pub fn switch(&mut self, key: &str, right: Pos2, on: &mut bool, tip: &str) -> bool {
-        self.switch_with(self.key(("switch", key)), right, on, tip, true)
+        let i = self.key(("switch", key));
+        let changed = self.switch_with(i, right, on, tip, true);
+        if tip.is_empty() {
+            let name = self.named(key);
+            self.acc.set(i, |n| n.name = name);
+        }
+        changed
     }
 
     /// 不进入 Tab 序列的开关。
@@ -1141,6 +1286,11 @@ impl Ui {
         if resp.clicked {
             *on = !*on;
         }
+        self.acc.set(key, |n| {
+            n.role = Role::CheckBox;
+            n.name = tip.to_owned();
+            n.toggled = Some(*on);
+        });
         let t = self.anim_bool(id((resp.id, "on")), *on);
         let h = self.hover(&resp);
         let pal = self.pal;
@@ -1158,10 +1308,16 @@ impl Ui {
         resp.clicked
     }
 
-    fn segment_widths<T>(&mut self, options: &[(T, &str)]) -> Vec<f32> {
+    /// 分段选择的总宽。
+    pub fn segments_width<T>(&mut self, options: &[(T, &str)], icons: &[Icon]) -> f32 {
+        self.segment_widths(options, icons).iter().sum::<f32>() + 4.0
+    }
+
+    fn segment_widths<T>(&mut self, options: &[(T, &str)], icons: &[Icon]) -> Vec<f32> {
+        let extra = if icons.is_empty() { 24.0 } else { 42.0 };
         options
             .iter()
-            .map(|(_, l)| (self.g.text_width(l, font(13.0)) + 24.0).ceil())
+            .map(|(_, l)| (self.g.text_width(l, font(13.0)) + extra).ceil())
             .collect()
     }
 
@@ -1172,9 +1328,10 @@ impl Ui {
         left: Pos2,
         value: &mut T,
         options: &[(T, &str)],
+        icons: &[Icon],
     ) -> bool {
-        let total = self.segment_widths(options).iter().sum::<f32>() + 4.0;
-        self.segmented(key, left + vec2(total, 0.0), value, options)
+        let total = self.segments_width(options, icons);
+        self.segmented_icons(key, left + vec2(total, 0.0), value, options, icons)
     }
 
     pub fn segmented<T: PartialEq + Copy>(
@@ -1184,7 +1341,19 @@ impl Ui {
         value: &mut T,
         options: &[(T, &str)],
     ) -> bool {
-        let widths = self.segment_widths(options);
+        self.segmented_icons(key, right, value, options, &[])
+    }
+
+    /// `icons` 与选项一一对应，或者为空。
+    pub fn segmented_icons<T: PartialEq + Copy>(
+        &mut self,
+        key: &str,
+        right: Pos2,
+        value: &mut T,
+        options: &[(T, &str)],
+        icons: &[Icon],
+    ) -> bool {
+        let widths = self.segment_widths(options, icons);
         let total = widths.iter().sum::<f32>() + 4.0;
         let r = Rect::from_min_size(
             pos2(right.x - total, right.y - CTRL_H / 2.0),
@@ -1201,6 +1370,8 @@ impl Ui {
             x += w;
         }
         let group = self.key(("seg", key));
+        let name = self.named("");
+        let outer = self.region(group, Role::Group, &name, r);
         let mut changed = false;
         let resps: Vec<Resp> = segs
             .iter()
@@ -1213,7 +1384,15 @@ impl Ui {
                 changed = true;
             }
         }
+        self.acc.leave(outer);
         let sel = options.iter().position(|(v, _)| v == value);
+        for (i, q) in resps.iter().enumerate() {
+            self.acc.set(q.id, |n| {
+                n.role = Role::Radio;
+                n.name = options[i].1.to_owned();
+                n.selected = Some(sel == Some(i));
+            });
+        }
         if let Some(i) = sel {
             let l = self.anim(id((group, "l")), segs[i].min.x - r.min.x);
             let w = self.anim(id((group, "w")), widths[i]);
@@ -1227,7 +1406,12 @@ impl Ui {
                 let h = self.hover(q);
                 mix(self.pal.text_muted, self.pal.text, h)
             };
-            self.text_center(segs[i].center(), options[i].1, font(13.0), fg);
+            let mut c = segs[i].center();
+            if let Some(ic) = icons.get(i) {
+                self.icon(*ic, pos2(segs[i].min.x + 18.0, c.y), 15.0, fg);
+                c.x += 9.0;
+            }
+            self.text_center(c, options[i].1, font(13.0), fg);
             self.ring(q, segs[i], SMALL_RADIUS);
         }
         changed
@@ -1238,6 +1422,9 @@ impl Ui {
         let resp = self.interact(self.key(("slider", key)), r, true);
         let (x0, x1) = (r.min.x + 8.0, r.max.x - 8.0);
         let mut new = *value;
+        if let Some(Remote::Number(v)) = self.take_remote(resp.id, |r| matches!(r, Remote::Number(_))) {
+            new = v as f32;
+        }
         if self.active == Some(resp.id) {
             if let Some(m) = self.input.mouse {
                 new = lo + ((m.x - x0) / (x1 - x0)).clamp(0.0, 1.0) * (hi - lo);
@@ -1260,6 +1447,12 @@ impl Ui {
         new = new.clamp(lo, hi);
         let changed = new != *value;
         *value = new;
+        let name = self.named(key);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::Slider;
+            n.name = name;
+            n.range = Some((new as f64, lo as f64, hi as f64));
+        });
 
         let pal = self.pal;
         let cy = r.center().y;
@@ -1320,6 +1513,13 @@ impl Ui {
         let resp = self.interact(self.key(("drop", key)), r, true);
         let sel = options.iter().position(|(v, _)| v == value);
         let open = self.is_open(resp.id);
+        let name = self.named(key);
+        self.acc.set(resp.id, |n| {
+            n.role = Role::Combo;
+            n.name = name;
+            n.value = Some(sel.map_or("", |i| options[i].1).to_owned());
+            n.expanded = Some(open);
+        });
         let mut pick = self.menu(
             &resp,
             r,
@@ -1363,6 +1563,11 @@ impl Ui {
     }
 
     pub fn progress(&mut self, r: Rect, fraction: f32) {
+        if self.listening() {
+            let (key, clip, layer) = (self.key("progress"), self.clip_rect(), self.layer);
+            let n = self.acc.add(key, Role::Progress, r, clip, layer);
+            n.range = Some((fraction.clamp(0.0, 1.0) as f64 * 100.0, 0.0, 100.0));
+        }
         self.fill(r, r.height() / 2.0, self.pal.selected);
         let w = r.width() * fraction.clamp(0.0, 1.0);
         self.fill(r.with_max_x(r.min.x + w), r.height() / 2.0, self.pal.accent_fill);
@@ -1399,6 +1604,7 @@ impl Ui {
         let mut bar = Resp::default();
         if max > 0.0 {
             bar = self.interact(id((key, "bar")), track.expand2(vec2(4.0, 0.0)), false);
+            self.acc.forget(bar.id);
             if let (true, Some(m)) = (self.active == Some(bar.id), self.input.mouse) {
                 let top = thumb_y(s.pos);
                 let grab = *s.grab.get_or_insert(if (top..top + thumb_h).contains(&m.y) {
@@ -1538,6 +1744,7 @@ impl Ui {
         self.fill(full, 0.0, Color32::from_black_alpha(if pal.dark { 120 } else { 72 }));
         let y = ((self.size.y - known) / 2.0).max(16.0);
         let r = Rect::from_min_size(pos2((self.size.x - w) / 2.0, y).round(), vec2(w, known));
+        let outer = self.region(self.key("dialog"), Role::Window, title, r);
         self.shadow(r, 12.0);
         self.fill(r, 12.0, pal.elevated);
         self.stroke(r, 12.0, 1.0, pal.border);
@@ -1559,6 +1766,7 @@ impl Ui {
         if top && self.popup.is_none() {
             close |= self.input.take(vk::ESCAPE);
         }
+        self.acc.leave(outer);
         (self.layer, self.scope, self.pal) = (layer, scope, pal);
         close
     }
@@ -1595,8 +1803,10 @@ impl Ui {
         let card = Rect::from_min_size(pos2(at.x, top), vec2(w, known));
         self.fill(card, 12.0, self.pal.card);
         self.stroke(card, 12.0, 1.0, self.pal.border);
+        let outer = self.region(key, Role::Group, title, card);
         let mut rows = Rows::new(pos2(at.x + 18.0, top + 4.0), w - 36.0);
         f(self, &mut rows);
+        self.acc.leave(outer);
         let real = rows.y + 4.0 - top;
         self.remember(key, real);
         top + real + 24.0
@@ -1604,6 +1814,8 @@ impl Ui {
 
     /// 标题与说明在左、控件在右的一行；返回控件区右端中点。
     pub fn row(&mut self, rows: &mut Rows, title: &str, desc: &str, reserve: f32) -> Pos2 {
+        self.name_next(title);
+        let indent = if rows.icon.is_some() { 32.0 } else { 0.0 };
         if !std::mem::take(&mut rows.first) {
             if !self.mute {
                 self.g
@@ -1616,8 +1828,8 @@ impl Ui {
         let tw = if stack {
             rows.w
         } else {
-            (rows.w - reserve - 16.0).max(96.0)
-        };
+            (rows.w - reserve - 16.0).max(96.0 + indent)
+        } - indent;
         let t = self.g.layout(title, font(14.0), tw, true);
         let d = if desc.is_empty() {
             None
@@ -1636,11 +1848,16 @@ impl Ui {
         } else {
             rows.y + (h - text_h) / 2.0
         };
+        let x = rows.x + indent;
+        if let Some(i) = rows.icon.take() {
+            let c = self.pal.text_muted;
+            self.icon(i, pos2(rows.x + 9.0, y + text_h / 2.0), 18.0, c);
+        }
         if let Some(t) = t {
-            self.draw(&t, pos2(rows.x, y), self.pal.text);
+            self.draw(&t, pos2(x, y), self.pal.text);
         }
         if let Some(d) = d {
-            self.draw(&d, pos2(rows.x, y + th + 3.0), self.pal.text_hint);
+            self.draw(&d, pos2(x, y + th + 3.0), self.pal.text_hint);
         }
         let cy = if stack {
             rows.y + h - 12.0 - CTRL_H / 2.0
@@ -1668,6 +1885,7 @@ impl Ui {
     ) -> (bool, bool) {
         self.layer = TOAST;
         self.covers_next.push(r);
+        let outer = self.region(id(("toast", key)), Role::Group, "", r);
         self.shadow(r, 10.0);
         self.fill(r, 10.0, self.pal.elevated);
         self.stroke(r, 10.0, 1.0, self.pal.border);
@@ -1681,6 +1899,7 @@ impl Ui {
             let mut right = pos2(r.max.x - 44.0, r.center().y);
             acted = self.scoped(("toast", key), |ui| ui.button(&mut right, a, Look::Ghost, None));
         }
+        self.acc.leave(outer);
         self.layer = 0;
         (hit.clicked, acted)
     }
@@ -1696,6 +1915,8 @@ pub struct Rows {
     pub y: f32,
     pub w: f32,
     first: bool,
+    /// 下一行标题前的图标。
+    icon: Option<Icon>,
 }
 
 impl Rows {
@@ -1705,7 +1926,13 @@ impl Rows {
             y: at.y,
             w,
             first: true,
+            icon: None,
         }
+    }
+    /// 给下一行配图标。
+    pub fn icon(&mut self, i: Icon) -> &mut Self {
+        self.icon = Some(i);
+        self
     }
     pub fn at(&self) -> Pos2 {
         pos2(self.x, self.y)

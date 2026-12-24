@@ -280,6 +280,7 @@ impl Ctx<'_> {
                             tr(zh, "从槽位粘贴", "Paste from slot"),
                         ),
                     ],
+                    &[Icon::Copy, Icon::Cut, Icon::Paste],
                 );
                 rows.y += CTRL_H + 14.0;
                 rows.y += ui.label(rows.at(), tr(zh, "槽位", "Slot"));
@@ -1100,7 +1101,7 @@ impl Ctx<'_> {
             (2, tr(zh, "等待", "Wait")),
         ];
         let at = pos2(rows.x, rows.y + CTRL_H / 2.0);
-        if ui.segmented_left("adding", at, &mut s.adding, &kinds) {
+        if ui.segmented_left("adding", at, &mut s.adding, &kinds, &[Icon::Keyboard, Icon::Cursor, Icon::Clock]) {
             ui.redo();
         }
         // 添加按钮固定在这一行右端，不随下面的内容移动

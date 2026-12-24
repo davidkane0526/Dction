@@ -139,7 +139,7 @@ impl App {
         let status = self.material_status.clone();
         let prefs = &mut self.prefs;
         ui.group(tr(zh, "外观", "Appearance"), at, w, |ui, rows| {
-            let right = ui.row(rows, tr(zh, "主题", "Theme"), "", 232.0);
+            let right = ui.row(rows.icon(Icon::Theme), tr(zh, "主题", "Theme"), "", 232.0);
             ui.segmented(
                 "theme",
                 right,
@@ -155,7 +155,7 @@ impl App {
                 .map(|k| (*k, k.display_name(zh)))
                 .collect();
             let title = tr(zh, "窗口材质", "Window material");
-            let right = ui.row(rows, title, &status, 200.0);
+            let right = ui.row(rows.icon(Icon::Layers), title, &status, 200.0);
             let m = &mut prefs.material;
             ui.dropdown("material", right, 192.0, &mut m.kind, &kinds);
 
@@ -169,7 +169,7 @@ impl App {
                         "Lower values let more of the material through",
                     ),
                 );
-                slider_row(ui, rows, text, &mut v, (30.0, 100.0, 1.0), |v| {
+                slider_row(ui, rows.icon(Icon::Droplet), text, &mut v, (30.0, 100.0, 1.0), |v| {
                     format!("{v:.0}%")
                 });
                 m.opacity = v as u8;
@@ -178,7 +178,7 @@ impl App {
             if m.kind.supports_glass_style_and_tone() {
                 let native = cfg!(has_dkmaterial_static);
                 ui.switch_row(
-                    rows,
+                    rows.icon(Icon::Gem),
                     tr(zh, "折射玻璃着色", "Refractive glass shading"),
                     tr(
                         zh,
@@ -189,10 +189,10 @@ impl App {
                 );
                 if m.style_new && native {
                     let text = (tr(zh, "玻璃厚度", "Glass thickness"), "");
-                    slider_row(ui, rows, text, &mut m.thickness, (0.0, 1.0, 0.01), pct);
+                    slider_row(ui, rows.icon(Icon::Ruler), text, &mut m.thickness, (0.0, 1.0, 0.01), pct);
                 } else {
                     let text = (tr(zh, "模糊强度", "Blur"), "");
-                    slider_row(ui, rows, text, &mut m.blur, (0.0, 64.0, 1.0), |v| {
+                    slider_row(ui, rows.icon(Icon::Blend), text, &mut m.blur, (0.0, 64.0, 1.0), |v| {
                         format!("{v:.0}")
                     });
                     let text = (
@@ -203,7 +203,7 @@ impl App {
                             "Reduces grey washout on light and dark backdrops",
                         ),
                     );
-                    slider_row(ui, rows, text, &mut m.tone, (0.0, 1.0, 0.01), pct);
+                    slider_row(ui, rows.icon(Icon::Contrast), text, &mut m.tone, (0.0, 1.0, 0.01), pct);
                 }
             }
             if m.kind.supports_glass_edge() {
@@ -215,7 +215,7 @@ impl App {
                         "Inner rim highlight, 0% turns it off",
                     ),
                 );
-                slider_row(ui, rows, text, &mut m.edge, (0.0, 200.0, 1.0), |v| {
+                slider_row(ui, rows.icon(Icon::Edge), text, &mut m.edge, (0.0, 200.0, 1.0), |v| {
                     format!("{v:.0}%")
                 });
             }
@@ -224,7 +224,7 @@ impl App {
 
     fn language(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
         ui.group(tr(zh, "语言", "Language"), at, w, |ui, rows| {
-            let right = ui.row(rows, tr(zh, "界面语言", "Display language"), "", 200.0);
+            let right = ui.row(rows.icon(Icon::Language), tr(zh, "界面语言", "Display language"), "", 200.0);
             let mut lang = self.config.language;
             let langs = [
                 (UiLanguage::Chinese, "简体中文"),
@@ -242,13 +242,13 @@ impl App {
         let (o, prefs) = (&mut self.options.opts, &mut self.prefs);
         ui.group(tr(zh, "启动与窗口", "Startup and window"), at, w, |ui, rows| {
             ui.switch_row(
-                rows,
+                rows.icon(Icon::Rocket),
                 tr(zh, "随 Windows 启动", "Launch when Windows starts"),
                 "",
                 &mut o.launch_on_startup,
             );
             ui.switch_row(
-                rows,
+                rows.icon(Icon::Taskbar),
                 tr(zh, "在任务栏显示图标", "Show in the taskbar"),
                 tr(
                     zh,
@@ -258,7 +258,7 @@ impl App {
                 &mut o.show_in_taskbar,
             );
             ui.switch_row(
-                rows,
+                rows.icon(Icon::Keep),
                 tr(zh, "关闭窗口后继续在后台运行", "Keep running when closed"),
                 tr(
                     zh,
@@ -268,7 +268,7 @@ impl App {
                 &mut prefs.close_to_tray,
             );
             ui.switch_row(
-                rows,
+                rows.icon(Icon::Tray),
                 tr(zh, "显示托盘图标", "Show the tray icon"),
                 tr(
                     zh,
@@ -300,7 +300,11 @@ impl App {
                     Capture::Stop => st.opts.record_stop_vk,
                 };
                 let on = st.capture == Some(which);
-                let right = ui.row(rows, title, desc, 176.0);
+                let icon = match which {
+                    Capture::Start => Icon::Record,
+                    Capture::Stop => Icon::Stop,
+                };
+                let right = ui.row(rows.icon(icon), title, desc, 176.0);
                 let listening = on.then(|| tr(zh, "按下按键…", "Press a key…"));
                 let r = Rect::from_min_size(pos2(right.x - 168.0, right.y - 16.0), vec2(168.0, CTRL_H));
                 if ui.key_field(title, r, &vk_name(vk), "", listening).clicked {
@@ -314,16 +318,16 @@ impl App {
         let o = &mut self.options.opts;
         ui.group(tr(zh, "动作延时", "Action delays"), at, w, |ui, rows| {
             let t = tr(zh, "按键序列每步间隔", "Key sequence step");
-            delay_row(ui, rows, t, "", &mut o.key_sequence_delay_ms, 3000);
+            delay_row(ui, rows.icon(Icon::Sequence), t, "", &mut o.key_sequence_delay_ms, 3000);
             let t = tr(zh, "模拟输入每字间隔", "Typed character");
-            delay_row(ui, rows, t, "", &mut o.type_text_delay_ms, 3000);
+            delay_row(ui, rows.icon(Icon::TypeText), t, "", &mut o.type_text_delay_ms, 3000);
             let t = tr(zh, "粘贴与获取文本", "Paste and read text");
             let d = tr(
                 zh,
                 "粘贴出旧内容时，调到 100 至 1000 ms",
                 "Raise to 100–1000 ms if old contents get pasted",
             );
-            delay_row(ui, rows, t, d, &mut o.paste_delay_ms, 10_000);
+            delay_row(ui, rows.icon(Icon::PasteText), t, d, &mut o.paste_delay_ms, 10_000);
         })
     }
 
@@ -331,13 +335,13 @@ impl App {
         let o = &mut self.options.opts;
         ui.group(tr(zh, "重映射", "Remapping"), at, w, |ui, rows| {
             let t = tr(zh, "执行后恢复修饰键状态", "Restore modifiers after an action");
-            ui.switch_row(rows, t, "Alt / Ctrl / Shift / Win", &mut o.restore_modifiers);
+            ui.switch_row(rows.icon(Icon::ModifierKey), t, "Alt / Ctrl / Shift / Win", &mut o.restore_modifiers);
             let t = tr(
                 zh,
                 "处理其他程序模拟的键盘按键",
                 "Remap keys sent by other programs",
             );
-            ui.switch_row(rows, t, "", &mut o.remap_programmatic_keys);
+            ui.switch_row(rows.icon(Icon::Keyboard), t, "", &mut o.remap_programmatic_keys);
             let t = tr(
                 zh,
                 "处理其他程序模拟的鼠标按键",
@@ -348,14 +352,14 @@ impl App {
                 "可能与部分自动文本替换工具互相触发",
                 "May loop with some text-expansion tools",
             );
-            ui.switch_row(rows, t, d, &mut o.remap_programmatic_mouse);
+            ui.switch_row(rows.icon(Icon::Mouse), t, d, &mut o.remap_programmatic_mouse);
             let t = tr(zh, "粘贴后恢复原剪贴板", "Restore the clipboard after pasting");
             let d = tr(
                 zh,
                 "个别特殊格式可能无法完整恢复",
                 "Some custom formats may not be fully restored",
             );
-            ui.switch_row(rows, t, d, &mut o.restore_clipboard);
+            ui.switch_row(rows.icon(Icon::Clipboard), t, d, &mut o.restore_clipboard);
         })
     }
 
@@ -366,7 +370,7 @@ impl App {
                 "也可以从 ATNSOFT Key Manager 迁移",
                 "Also migrates from ATNSOFT Key Manager",
             );
-            let mut right = ui.row(rows, tr(zh, "导入与导出", "Import and export"), d, 208.0);
+            let mut right = ui.row(rows.icon(Icon::Archive), tr(zh, "导入与导出", "Import and export"), d, 208.0);
             for (t, icon, export) in [
                 (tr(zh, "导出", "Export"), Icon::Export, true),
                 (tr(zh, "导入", "Import"), Icon::Import, false),
@@ -395,7 +399,7 @@ impl App {
                     "New features earlier, possibly unstable; newer stable versions too",
                 ),
             };
-            let right = ui.row(rows, tr(zh, "更新通道", "Update channel"), hint, 176.0);
+            let right = ui.row(rows.icon(Icon::Beta), tr(zh, "更新通道", "Update channel"), hint, 176.0);
             let channels = [
                 (UpdateChannel::Stable, tr(zh, "稳定版", "Stable")),
                 (UpdateChannel::Beta, tr(zh, "测试版", "Beta")),
@@ -404,7 +408,7 @@ impl App {
                 self.set_update_channel(channel);
             }
             let status = self.updates.status.clone();
-            let mut right = ui.row(rows, &status, &source, 224.0);
+            let mut right = ui.row(rows.icon(Icon::Refresh), &status, &source, 224.0);
             let found = self
                 .updates
                 .available
@@ -450,7 +454,7 @@ impl App {
                 rows.y += ui.paragraph(pos2(rows.x, rows.y), &short, font(12.0), c, rows.w) + 12.0;
             }
             ui.switch_row(
-                rows,
+                rows.icon(Icon::Clock),
                 tr(zh, "启动时检查更新", "Check for updates at startup"),
                 tr(
                     zh,

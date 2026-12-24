@@ -2,6 +2,7 @@
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
+use super::access::Role;
 use super::app::{App, Confirm, Tone};
 use super::board::{delete_step, new_step, scope_of, swap_steps, Filter};
 use super::editor::Editor;
@@ -10,7 +11,7 @@ use super::icons::Icon;
 use super::state::Page;
 use super::tr;
 use super::tree::*;
-use super::ui::{id, vk, Cursor, MenuItem, Resp, Ui, CTRL_RADIUS};
+use super::ui::{id, vk, Cursor, MenuItem, Ui, CTRL_RADIUS};
 use crate::gesture::Dir;
 use crate::keys::InputKey;
 use crate::model::{ActionKind, ActionNode, AppConfig, ExceptionScope, MenuPosition};
@@ -261,7 +262,7 @@ impl App {
                     ui.reveal_in(r, 8.0);
                 }
                 // 看不见的行不必排版
-                if !view.intersects(r) {
+                if !view.intersects(r) && !ui.acc.on {
                     continue;
                 }
                 let out = cx.show(ui, node, *depth, r);
@@ -744,11 +745,18 @@ impl Rows<'_> {
 
         // 开关与展开箭头各管各的，不算点在行上
         let inner = !separator && (ui.pointer_in(sw) || (has_chevron && ui.pointer_in(chevron)));
-        let resp = if inner {
-            Resp::default()
-        } else {
-            ui.interact(id(("action", i)), r, false)
-        };
+        let resp = ui.interact_unless(inner, id(("action", i)), r);
+        ui.acc.set(resp.id, |n| {
+            n.role = Role::TreeItem;
+            n.selected = Some(self.selected == Some(i));
+            if separator {
+                n.name = tr(self.zh, "分隔线", "Separator").to_owned();
+            }
+            if has_chevron {
+                n.expanded = Some(node.expanded);
+                n.expander = Some(id(("expand", i)));
+            }
+        });
         if resp.pressed {
             out.acts.push(Act::Select(i));
             out.pressed = !separator;
@@ -774,6 +782,12 @@ impl Rows<'_> {
             self.contents(ui, node, r, x);
             if has_chevron {
                 let c = ui.interact(id(("expand", i)), chevron, false);
+                let t = if node.expanded {
+                    tr(self.zh, "折叠", "Collapse")
+                } else {
+                    tr(self.zh, "展开", "Expand")
+                };
+                ui.acc.set(c.id, |n| n.name = t.to_owned());
                 if c.clicked {
                     out.acts.push(Act::ToggleExpand(i));
                 }
@@ -795,6 +809,9 @@ impl Rows<'_> {
             if ui.quiet_switch(("enable", i), pos2(sw.max.x, cy), &mut on, tip) {
                 out.acts.push(Act::SetEnabled(i, on));
             }
+            // 开关状态另有说明，名字不跟着变
+            let t = tr(self.zh, "启用", "Enabled");
+            ui.acc.set(ui.key(("enable", i)), |n| n.name = t.to_owned());
         }
 
         // 落点：上下边缘插到前后，菜单中部放进去

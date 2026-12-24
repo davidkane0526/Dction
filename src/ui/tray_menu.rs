@@ -6,9 +6,10 @@
 
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ecolor::Color32;
+use emath::{pos2, Rect};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
@@ -22,17 +23,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, KillTimer, LoadCursorW,
-    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, UpdateLayeredWindow, IDC_ARROW,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, UpdateLayeredWindow, IDC_ARROW,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use super::access::{Builder, Host, Remote, Role, Tree};
 use super::first_frame;
 use super::icons::{coverage, Icon};
 use super::material::{MaterialPrefs, MaterialSession, SurfaceRole};
 use super::theme::{Palette, ThemeMode};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// 辅助工具要求执行某一项。
+const WM_REMOTE: u32 = 0x8000 + 1;
 const REFRESH_TIMER: usize = 1;
 
 const PAD: f32 = 6.0;
@@ -93,6 +97,7 @@ struct Menu {
     hover: Option<usize>,
     glass: bool,
     on_pick: fn(Item),
+    host: Option<Arc<Host>>,
 }
 
 thread_local! {
@@ -394,6 +399,7 @@ fn open_at((x, y): (i32, i32), scale: f32, zh: bool, paused: bool, on_pick: fn(I
             hover: None,
             glass,
             on_pick,
+            host: None,
         })
     });
     paint();
@@ -413,6 +419,9 @@ pub fn close() {
     let Some(mut menu) = MENU.with(|m| m.borrow_mut().take()) else {
         return;
     };
+    if let Some(h) = menu.host.take() {
+        h.close();
+    }
     unsafe {
         ShowWindow(menu.hwnd, 0);
         menu.session.detach();
@@ -492,6 +501,38 @@ fn pick(row: Option<usize>) {
     }
 }
 
+/// 控件树：每行一个菜单项，编号是行号加一。
+fn tree(scale: f32, zh: bool, paused: bool) -> Tree {
+    let pal = Palette::resolve_with_opacity(false, true, 100);
+    let w = draw(scale, zh, paused, &pal, false, None).w as f32 / scale;
+    let mut b = Builder::default();
+    b.reset();
+    for (i, item) in ROWS.iter().enumerate() {
+        let Some(item) = item else { continue };
+        let (top, bottom) = row_span(i);
+        let r = Rect::from_min_max(pos2(PAD, top), pos2(w - PAD, bottom));
+        let n = b.add(i as u64 + 1, Role::MenuItem, r, r, 0);
+        n.name = describe(*item, zh, paused).1.to_owned();
+    }
+    b.finish(None, 0, scale)
+}
+
+/// 菜单内容不会变，第一次有人来问时整理一次就够。
+fn host(hwnd: HWND) -> Option<Arc<Host>> {
+    MENU.with(|m| {
+        let mut m = m.try_borrow_mut().ok()?;
+        let m = m.as_mut()?;
+        if m.host.is_none() {
+            let h = Host::new(hwnd as isize, |h| unsafe {
+                PostMessageW(h as HWND, WM_REMOTE, 0, 0);
+            });
+            h.publish(tree(m.scale, m.zh, m.paused));
+            m.host = Some(h);
+        }
+        m.host.clone()
+    })
+}
+
 fn step(down: bool) {
     let n = ROWS.len();
     let cur = MENU.with(|m| m.borrow().as_ref().and_then(|m| m.hover));
@@ -517,6 +558,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             };
             TrackMouseEvent(&mut t);
             set_hover(row_at(y));
+            0
+        }
+        WM_GETOBJECT if Host::wanted(lp) => match host(hwnd) {
+            Some(h) => h.answer(wp, lp),
+            None => DefWindowProcW(hwnd, msg, wp, lp),
+        },
+        WM_REMOTE => {
+            if let Some((i, Remote::Press)) = host(hwnd).and_then(|h| h.take().pop()) {
+                pick(Some(i as usize - 1));
+            }
             0
         }
         WM_MOUSELEAVE => {
@@ -577,6 +628,14 @@ mod tests {
                 std::fs::write(format!("{dir}/tray-{dark}-{}x{}.bgra", c.w, c.h), raw).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn tree_lists_every_item() {
+        let t = tree(1.5, true, true);
+        let names: Vec<_> = t.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+        assert_eq!(names, [(1, "显示主窗口"), (2, "恢复监听"), (4, "退出")]);
+        assert_eq!(t.at(pos2(40.0, row_span(3).0 + 4.0)).unwrap().id, 4);
     }
 
     #[test]

@@ -15,8 +15,10 @@ mod tray_menu;
 pub mod tree;
 pub mod validate;
 
+mod access;
 mod actions;
 mod app;
+mod apps;
 mod board;
 mod dialogs;
 mod editor;
