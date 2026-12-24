@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::access::Role;
-use super::actions::{Act, New};
+use super::actions::{Act, Drag, New};
 use super::apps::Pic;
 use super::app::{App, Confirm, Dialog, Tone};
 use super::dialogs::{ProfileState, RuleState};
+use super::kind_picker::{Choice, KindPicker};
+use super::steps::{
+    after_retype, blocks, can_move, else_fits, neighbor, place_after, removal, step_kinds, unit,
+};
 use super::editor::{new_special, way_name, Ctx, Editor, WAYS};
 use super::gfx::font;
 use super::icons::Icon;
@@ -21,9 +25,8 @@ use super::tree::{find_node, node_has_parent, replace_node};
 use super::ui::{id, vk, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use super::validate::{takes_left_click, validate_action};
 use super::widgets::Note;
-use crate::flow::Blocks;
 use crate::model::{
-    ActionKind, ActionNode, ActionStep, ExceptionMode, ExceptionScope, Special, MAX_EXTRA_STEPS,
+    ActionKind, ActionNode, ExceptionMode, ExceptionScope, Special, MAX_EXTRA_STEPS,
 };
 
 const GAP: f32 = 8.0;
@@ -88,6 +91,8 @@ pub struct Inspect {
     pub ed: Editor,
     /// 这次选中以来已经记过一次撤销。
     noted: bool,
+    /// 刚一次删掉了几步，写回配置时提示。
+    removed: usize,
 }
 
 /// 把第 `step` 步换到主动作的位置，再调一次就换回来。
@@ -108,11 +113,12 @@ impl Inspect {
             tab,
             ed: Editor::edit(node, in_menu),
             noted: false,
+            removed: 0,
         }
     }
 
     /// 编辑后的完整触发器。
-    fn result(&self) -> ActionNode {
+    pub(super) fn result(&self) -> ActionNode {
         let mut n = self.ed.node.clone();
         swap_step(&mut n, self.step);
         n
@@ -267,7 +273,7 @@ impl App {
         let r = slot(&mut right);
         self.app_menu(ui, r);
         for (page, icon, tip) in [
-            (Page::Options, Icon::Sliders, tr(zh, "设置", "Settings")),
+            (Page::Options, Icon::Sliders, Page::Options.title(zh)),
             (Page::Snap, Icon::Snap, Page::Snap.title(zh)),
         ] {
             let r = slot(&mut right);
@@ -612,8 +618,12 @@ impl App {
         };
         let (node, now) = (ins.result(), ins.step);
         let on_action = ins.tab == Tab::Action;
+        let dragging = self.actions.step_drag.follow(ui, true).map(|k| k as usize);
+        let taken = dragging.map(|k| unit(&node, k));
+        let mut pressed = None;
+        let mut gap = None;
         let owner = node.id;
-        let depth = Blocks::new(&step_kinds(&node)).depth;
+        let depth = blocks(&node).depth;
         ui.scroll_box("list", col.body, |ui, top| {
             let w = col.body.width() - 8.0;
             let pal = ui.pal;
@@ -624,9 +634,11 @@ impl App {
                 );
                 let step = k.checked_sub(1).map(|k| &node.extra[k]);
                 let kind = step.map_or(&node.kind, |s| &s.kind);
-                let on = step.is_none_or(|s| !s.disabled);
+                let on = step.is_none_or(|s| !s.disabled || ActionKind::needs_opening(s.kind.type_index()));
                 let sw =
                     Rect::from_center_size(pos2(r.max.x - 30.0, r.center().y), vec2(42.0, 24.0));
+                // “否则”和“结束”只是标记，停用没有意义
+                let step = step.filter(|s| !ActionKind::needs_opening(s.kind.type_index()));
                 let inner = step.is_some() && ui.pointer_in(sw);
                 let resp = ui.interact_unless(inner, id(("step", owner, k)), r);
                 ui.acc.set(resp.id, |n| {
@@ -635,10 +647,12 @@ impl App {
                 });
                 if resp.pressed {
                     acts.push(Act::Step(k));
+                    pressed = ui.input.mouse.map(|m| (k as u64, m));
                 }
-                if k == now && on_action {
+                let lifted = taken.as_ref().is_some_and(|t| t.contains(&k));
+                if lifted || k == now && on_action && taken.is_none() {
                     ui.fill(r, CTRL_RADIUS, pal.selected);
-                } else if ui.pointer_in(r) {
+                } else if taken.is_none() && ui.pointer_in(r) {
                     ui.fill(r, CTRL_RADIUS, pal.hover);
                 }
                 let cy = r.center().y;
@@ -681,59 +695,67 @@ impl App {
                     }
                 }
             }
-            (node.extra.len() + 1) as f32 * (STEP_H + 2.0)
+            let rows = node.extra.len() + 1;
+            if let (Some(k), Some(m)) = (dragging, ui.input.mouse) {
+                let g = ((m.y - top.y) / (STEP_H + 2.0)).round().clamp(0.0, rows as f32) as usize;
+                let inside = (col.card.min.x..col.card.max.x).contains(&m.x);
+                if inside && can_move(&node, k, g) {
+                    gap = Some((k, g));
+                    // 横线缩进到落下去以后的那一层
+                    let level = depth.get(g).map_or(0, |d| *d + usize::from(ends(&node, g)));
+                    let x = top.x + 8.0 + level.min(3) as f32 * 14.0;
+                    let y = top.y + g as f32 * (STEP_H + 2.0) - 1.0;
+                    let line = Rect::from_min_max(pos2(x, y - 1.0), pos2(top.x + w - 8.0, y + 1.0));
+                    ui.fill(line, 1.0, pal.accent);
+                    ui.circle(pos2(x, y), 3.5, pal.accent);
+                }
+                // 拖到边缘时自动滚动
+                ui.reveal_in(Rect::from_center_size(m, Vec2::ZERO), 28.0);
+            }
+            rows as f32 * (STEP_H + 2.0)
         });
+        if let Some((k, at)) = pressed {
+            self.actions.step_drag = Drag::Pressed(k, at);
+        }
+        if ui.input.released {
+            self.actions.step_drag = Drag::None;
+            if let Some((k, g)) = gap {
+                acts.push(Act::MoveStep(k, g));
+            }
+        }
 
         let len = node.extra.len();
         let mut at = col.foot;
         let plus = Rect::from_min_size(pos2(at.x, at.y - 16.0), Vec2::splat(CTRL_H));
         at.x += CTRL_H + 2.0;
         let tip = tr(zh, "再加一个动作", "Add another action");
-        let more = ui.icon_button("add-step", plus, Icon::Plus, false, tip);
-        let kinds = extra_kinds();
-        let items = || {
-            let item = |i: &usize| {
-                let icon = Icon::for_action(&ActionKind::default_for_index(*i));
-                MenuItem::new(ActionKind::type_name_by_index(*i, zh))
-                    .icon(icon)
-                    .enabled(len < MAX_EXTRA_STEPS)
-            };
-            kinds.iter().map(item).collect()
+        let tip = if len < MAX_EXTRA_STEPS {
+            tip
+        } else {
+            tr(zh, "步骤已经加满了", "No more steps can be added")
         };
-        if let Some(i) = ui.menu(&more, plus, items, None, 248.0) {
-            acts.push(Act::AddStep(kinds[i]));
+        if ui.tool("add-step", plus, Icon::Plus, len < MAX_EXTRA_STEPS, tip) {
+            acts.push(Act::PickKind(None));
         }
-        // 菜单本身带着子项，位置不能换
-        let folder = node.kind.is_folder();
-        let first = usize::from(folder);
-        let can_delete = len > 0 && now >= first;
-        if foot_tool(
-            ui,
-            &mut at,
-            Icon::Trash,
-            can_delete,
-            tr(zh, "删除这一步", "Delete step"),
-        ) {
+        let gone = removal(&node, now);
+        let tip = match &gone {
+            Some(r) if r.len() > 1 => tr(zh, "删除这一整块", "Delete the whole block"),
+            None if matches!(step_kinds(&node)[now], ActionKind::End) => {
+                tr(zh, "删除上面的“如果”或“重复”时会一起删", "Removed together with its If or Repeat")
+            }
+            _ => tr(zh, "删除这一步", "Delete step"),
+        };
+        if foot_tool(ui, &mut at, Icon::Trash, gone.is_some(), tip) {
             acts.push(Act::DeleteStep(now));
         }
-        if foot_tool(
-            ui,
-            &mut at,
-            Icon::ArrowUp,
-            now > first,
-            tr(zh, "上移", "Move up"),
-        ) {
-            acts.push(Act::SwapStep(now - 1, now));
-        }
-        let down = now >= first && now < len;
-        if foot_tool(
-            ui,
-            &mut at,
-            Icon::ArrowDown,
-            down,
-            tr(zh, "下移", "Move down"),
-        ) {
-            acts.push(Act::SwapStep(now + 1, now));
+        for (icon, up, tip) in [
+            (Icon::ArrowUp, true, tr(zh, "上移，也可以直接拖动", "Move up, or just drag it")),
+            (Icon::ArrowDown, false, tr(zh, "下移，也可以直接拖动", "Move down, or just drag it")),
+        ] {
+            let to = neighbor(&node, now, up);
+            if foot_tool(ui, &mut at, icon, to.is_some(), tip) {
+                acts.extend(to.map(|g| Act::MoveStep(now, g)));
+            }
         }
         let tip = tr(zh, "立即执行一次", "Run once now");
         if foot_tool(ui, &mut at, Icon::Play, true, tip) {
@@ -855,12 +877,9 @@ impl App {
                 match tab {
                     Tab::Trigger => cx.trigger_tab(ui, &mut rows, &mut ins.ed),
                     Tab::Action => {
-                        let kinds = if step > 0 {
-                            extra_kinds()
-                        } else {
-                            main_kinds()
-                        };
-                        cx.action_tab(ui, &mut rows, &mut ins.ed, &kinds);
+                        if cx.action_tab(ui, &mut rows, &mut ins.ed) {
+                            acts.push(Act::PickKind(Some(step)));
+                        }
                         if let Some(s) = step.checked_sub(1).and_then(|k| ins.ed.node.extra.get_mut(k)) {
                             cx.wait(ui, &mut rows, &mut s.delay_ms);
                         }
@@ -917,6 +936,7 @@ impl App {
         let unpacked = !n.kind.is_folder() && !ins.base.children.is_empty();
         let count = n.children.len();
         let note = !std::mem::replace(&mut ins.noted, true) || unpacked;
+        let removed = std::mem::take(&mut ins.removed);
         let (i, scope) = (n.id, n.condition.scope != ins.base.condition.scope);
         let zh = self.zh();
         if note {
@@ -941,6 +961,13 @@ impl App {
         }
         self.version += 1;
         self.edit_at = Some(Instant::now() + EDIT_DELAY);
+        if removed > 0 {
+            self.toast_undo(if zh {
+                format!("已删除 {removed} 个动作")
+            } else {
+                format!("Deleted {removed} steps")
+            });
+        }
         if unpacked {
             self.toast_undo(if zh {
                 format!("菜单里的 {count} 个动作移到了上一级")
@@ -969,7 +996,9 @@ impl App {
 
 /// 追加的步骤能用的类型：弹出菜单要带子项，屏蔽按键只对触发键有意义。
 fn extra_kinds() -> Vec<usize> {
-    (1..ActionKind::COUNT).filter(|i| *i != 2).collect()
+    (1..ActionKind::COUNT)
+        .filter(|i| *i != 2 && !ActionKind::needs_opening(*i))
+        .collect()
 }
 
 /// 第一个动作能用的类型。
@@ -979,10 +1008,10 @@ pub(super) fn main_kinds() -> Vec<usize> {
         .collect()
 }
 
-fn step_kinds(n: &ActionNode) -> Vec<&ActionKind> {
-    std::iter::once(&n.kind)
-        .chain(n.extra.iter().map(|s| &s.kind))
-        .collect()
+/// 第 `k` 步是“否则”或“结束”：落在它前面就是落在块里。
+fn ends(n: &ActionNode, k: usize) -> bool {
+    let all = blocks(n);
+    all.is_else(k) || all.blocks.iter().any(|b| b.end == k && k <= n.extra.len())
 }
 
 fn flow_note(kind: &ActionKind, zh: bool) -> &'static str {
@@ -995,55 +1024,40 @@ fn flow_note(kind: &ActionKind, zh: bool) -> &'static str {
 }
 
 impl App {
-    /// 新加的动作放在哪：选中的在“如果”或“重复”里面，就接在它后面，否则放到最后。
     pub(super) fn step_after(&self) -> usize {
-        let Some(ins) = &self.inspect else { return 1 };
+        let at = |i: &Inspect| place_after(&i.result(), i.step);
+        self.inspect.as_ref().map_or(1, at)
+    }
+
+    pub(super) fn pick_kind(&mut self, step: Option<usize>) {
+        let Some(ins) = &self.inspect else { return };
         let n = ins.result();
-        let blocks = Blocks::new(&step_kinds(&n));
-        let k = ins.step.min(n.extra.len());
-        if blocks.starting(k).is_some() || blocks.depth[k] > 0 || blocks.is_else(k) {
-            k + 1
-        } else {
-            n.extra.len() + 1
+        let now = step.map(|k| step_kinds(&n)[k.min(n.extra.len())].type_index());
+        let mut kinds = if step == Some(0) { main_kinds() } else { extra_kinds() };
+        if step.is_none() && else_fits(&n, place_after(&n, ins.step)) {
+            kinds.push(16);
+        }
+        self.dialog = Some(Dialog::Kinds(KindPicker::new(step, kinds, now)));
+    }
+
+    /// 给第 `k` 步换动作，配对的“结束”跟着增减。
+    pub(super) fn retype(&mut self, k: usize, c: Choice) {
+        let Some(ins) = self.inspect.as_mut().filter(|i| i.step == k) else {
+            return;
+        };
+        let old = blocks(&ins.result()).starting(k);
+        ins.ed.choose(c);
+        if old.is_some() || matches!(ins.ed.node.kind, ActionKind::If { .. } | ActionKind::Repeat { .. }) {
+            self.change_steps(k, |n| after_retype(n, k, old));
         }
     }
-}
 
-/// 把新动作放在第 `at` 步；“如果”和“重复”连同“结束”一起加。
-pub(super) fn insert_step(n: &mut ActionNode, at: usize, kind: usize) {
-    let at = at.clamp(1, n.extra.len() + 1) - 1;
-    n.extra.insert(at, new_step(kind));
-    if matches!(kind, 15 | 17) && n.extra.len() < MAX_EXTRA_STEPS {
-        n.extra.insert(at + 1, new_step(18));
-    }
-}
-
-fn new_step(kind: usize) -> ActionStep {
-    ActionStep {
-        kind: ActionKind::default_for_index(kind),
-        ..Default::default()
-    }
-}
-
-/// 交换两步的内容；第 0 步不能停用，换到那里就启用。
-pub(super) fn swap_steps(n: &mut ActionNode, a: usize, b: usize) {
-    let (a, b) = (a.min(b), a.max(b));
-    if b == 0 || b > n.extra.len() {
-        return;
-    }
-    if a == 0 {
-        swap_step(n, b);
-        n.extra[b - 1].disabled = false;
-    } else {
-        n.extra.swap(a - 1, b - 1);
-    }
-}
-
-pub(super) fn delete_step(n: &mut ActionNode, at: usize) {
-    if at == 0 && !n.extra.is_empty() {
-        n.kind = n.extra.remove(0).kind;
-    } else if at > 0 && at <= n.extra.len() {
-        n.extra.remove(at - 1);
+    /// 一次删掉好几步时单独记一次撤销，并提示可以撤销。
+    pub(super) fn note_removed(&mut self, n: usize) {
+        if let Some(ins) = self.inspect.as_mut().filter(|_| n > 1) {
+            ins.noted = false;
+            ins.removed = n;
+        }
     }
 }
 

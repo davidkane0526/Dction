@@ -45,6 +45,7 @@ const OPEN_DIALOGS: &[&str] = &[
     "import",
     "export",
     "apps",
+    "kinds",
     "about",
 ];
 

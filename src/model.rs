@@ -103,6 +103,29 @@ impl Default for ExceptionRule {
 }
 
 impl ExceptionRule {
+    /// 界面上显示的名字：自动生成的英文前后缀换成当前语言。
+    pub fn label(&self, zh: bool) -> String {
+        let name = if self.name.trim().is_empty() {
+            self.compute_auto_name()
+        } else {
+            self.name.clone()
+        };
+        if !zh {
+            return name;
+        }
+        let body = |s: &str| match s {
+            "(empty)" => "（空）".to_owned(),
+            s => s.to_owned(),
+        };
+        if let Some(s) = name.strip_prefix("Only in ") {
+            format!("仅在 {}", body(s))
+        } else if let Some(s) = name.strip_prefix("Except ") {
+            format!("除 {} 以外", body(s))
+        } else {
+            name
+        }
+    }
+
     pub fn compute_auto_name(&self) -> String {
         let prefix = match self.mode {
             ExceptionMode::OnlyIn => "Only in ",
@@ -2134,13 +2157,7 @@ impl AppConfig {
                 }
             }
             ExceptionScope::Exception(id) => match self.exceptions.iter().find(|e| e.id == *id) {
-                Some(rule) => {
-                    if rule.name.trim().is_empty() {
-                        rule.compute_auto_name()
-                    } else {
-                        rule.name.clone()
-                    }
-                }
+                Some(rule) => rule.label(zh),
                 // 悬空引用：明确标记失效，绝不伪装成「所有程序」（审计 P2 fail-open）。
                 // 引擎对悬空引用必须 fail-closed（不匹配任何程序），见报告说明。
                 None => {

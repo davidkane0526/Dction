@@ -173,6 +173,8 @@ pub struct Blocks {
     pub blocks: Vec<Block>,
     /// 每一步缩进几层。
     pub depth: Vec<usize>,
+    /// 没配上对的“如果”“重复”“否则”“结束”有几个。
+    pub loose: usize,
 }
 
 impl Blocks {
@@ -191,24 +193,30 @@ impl Blocks {
                     });
                 }
                 ActionKind::Else => {
+                    let mut paired = false;
                     if let Some(&b) = open.last() {
                         let b = &mut out.blocks[b];
                         if b.other.is_none() && matches!(kinds[b.start], ActionKind::If { .. }) {
                             b.other = Some(i);
                             depth -= 1;
+                            paired = true;
                         }
                     }
+                    out.loose += usize::from(!paired);
                 }
                 ActionKind::End => {
                     if let Some(b) = open.pop() {
                         out.blocks[b].end = i;
                         depth -= 1;
+                    } else {
+                        out.loose += 1;
                     }
                 }
                 _ => {}
             }
             out.depth.push(depth);
         }
+        out.loose += open.len();
         out
     }
 

@@ -7,6 +7,7 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::app::{app_mark, App, Confirm, Dialog, Pick, Tone, Wake};
 use super::access::Role;
+use super::actions::Act;
 use super::apps::{self, AppInfo, Pic};
 use super::gfx::{font, strong};
 use super::icons::Icon;
@@ -639,6 +640,15 @@ impl App {
             Dialog::Profile(st) => self.profile_dialog(ui, st),
             Dialog::Rule(st) => self.rule_dialog(ui, st),
             Dialog::Transfer(st) => self.transfer_dialog(ui, st),
+            Dialog::Kinds(st) => {
+                let (close, choice) = st.show(ui, self.zh());
+                match (choice, st.step) {
+                    (Some(c), Some(k)) => self.retype(k, c),
+                    (Some(c), None) => self.act(Act::AddStep(c.into_kind())),
+                    _ => {}
+                }
+                close
+            }
             Dialog::About => self.about_dialog(ui),
         };
         if close {
@@ -1010,7 +1020,7 @@ impl App {
 
     fn rule_name(&self, i: u64) -> String {
         let rule = self.config.exceptions.iter().find(|e| e.id == i);
-        rule.map(|e| e.name.clone()).unwrap_or_default()
+        rule.map(|e| e.label(self.zh())).unwrap_or_default()
     }
 
     fn confirm_text(&self, c: &Confirm) -> (&'static str, String, &'static str) {

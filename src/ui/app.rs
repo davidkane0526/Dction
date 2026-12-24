@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::actions::ActionsState;
+use super::actions::{Act, ActionsState};
 use super::board::Inspect;
 use super::dialogs::{ProfileState, RuleState, TransferState};
 use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
+use super::kind_picker::KindPicker;
 use super::options::OptionsState;
 use super::pages::Mods;
 use super::snap_page::SnapEdit;
@@ -79,6 +80,8 @@ pub enum Dialog {
     Profile(ProfileState),
     Rule(RuleState),
     Transfer(TransferState),
+    /// 选动作类型。
+    Kinds(KindPicker),
     About,
 }
 
@@ -320,6 +323,10 @@ impl App {
             }
             "import" => self.open_transfer(false),
             "export" => self.open_transfer(true),
+            "kinds" => {
+                self.show_action_tab();
+                self.act(Act::PickKind(None));
+            }
             "about" => self.dialog = Some(Dialog::About),
             _ => {}
         }
@@ -1233,6 +1240,7 @@ pub(super) fn app_mark(ui: &mut Ui, c: Pos2, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::super::board::Tab;
+    use super::super::steps::blocks;
     use super::super::theme::ThemeMode;
     use super::super::ui::{testing, vk, KeyPress};
     use super::super::access::{Remote, Role};
@@ -1390,7 +1398,7 @@ mod tests {
         assert_eq!(a.actions.selected, Some(14));
         // 选中不能被当成拖动
         assert_eq!(ids(&a), before);
-        remote(&mut a, &mut u, Role::Button, "设置", Remote::Press);
+        remote(&mut a, &mut u, Role::Button, "选项", Remote::Press);
         assert_eq!(a.page.as_key(), "options");
     }
 
@@ -1399,7 +1407,7 @@ mod tests {
         let (mut a, mut u) = (app("actions"), testing::ui());
         a.config.language = UiLanguage::Chinese;
         let t = tree(&mut a, &mut u);
-        let id = t.nodes.iter().find(|n| n.name == "设置").unwrap().id;
+        let id = t.nodes.iter().find(|n| n.name == "选项").unwrap().id;
         a.dialog = Some(Dialog::About);
         draw(&mut a, &mut u);
         u.input.remote.push((id, Remote::Press));
@@ -1713,15 +1721,104 @@ mod tests {
             let n = a.inspect.as_ref().unwrap().ed.node.clone();
             n.extra.iter().map(|s| s.kind.type_index()).collect()
         };
-        a.act(super::super::actions::Act::AddStep(15));
+        a.act(Act::AddStep(ActionKind::default_for_index(15)));
         assert_eq!(kinds(&a).len(), 2);
         // 停在“如果”上，接着加的放进里面
         assert_eq!(a.inspect.as_ref().unwrap().step, 1);
-        a.act(super::super::actions::Act::AddStep(14));
-        a.act(super::super::actions::Act::Step(0));
-        a.act(super::super::actions::Act::AddStep(9));
-        a.act(super::super::actions::Act::Step(0));
+        a.act(Act::AddStep(ActionKind::default_for_index(14)));
+        a.act(Act::Step(0));
+        a.act(Act::AddStep(ActionKind::default_for_index(9)));
+        a.act(Act::Step(0));
         assert_eq!(kinds(&a), [15, 14, 18, 9]);
+    }
+
+    #[test]
+    fn picking_an_action_replaces_or_adds() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        a.show_action_tab();
+        remote(&mut a, &mut u, Role::Button, "再加一个动作", Remote::Press);
+        remote(&mut a, &mut u, Role::Edit, "搜索动作", Remote::Text("左半屏".into()));
+        press(&mut a, &mut u, vk::RETURN, false);
+        assert!(a.dialog.is_none());
+        let n = root(&a, 1);
+        assert_eq!((n.extra.len(), n.extra[0].kind.type_index()), (1, 10));
+        assert!(!n.extra[0].kind.is_incomplete());
+        // 换成“如果”时自动配上“结束”，换走时一起拿掉
+        remote(&mut a, &mut u, Role::Combo, "动作类型", Remote::Press);
+        remote(&mut a, &mut u, Role::ListItem, "如果", Remote::Press);
+        draw(&mut a, &mut u);
+        assert_eq!(root(&a, 1).extra.len(), 2);
+        assert_eq!(blocks(root(&a, 1)).loose, 0);
+        remote(&mut a, &mut u, Role::Combo, "动作类型", Remote::Press);
+        remote(&mut a, &mut u, Role::ListItem, "打开网页", Remote::Press);
+        draw(&mut a, &mut u);
+        let kinds: Vec<_> = root(&a, 1).extra.iter().map(|s| s.kind.type_index()).collect();
+        assert_eq!(kinds, [7]);
+    }
+
+    #[test]
+    fn deleting_a_block_can_be_undone_alone() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [15, 7] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        assert_eq!(root(&a, 1).extra.len(), 3);
+        a.act(Act::DeleteStep(1));
+        draw(&mut a, &mut u);
+        assert!(root(&a, 1).extra.is_empty());
+        assert!(a.toasts.iter().any(|t| t.undo));
+        a.undo();
+        draw(&mut a, &mut u);
+        assert_eq!(root(&a, 1).extra.len(), 3);
+    }
+
+    #[test]
+    fn steps_follow_the_mouse() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [15, 7] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        let t = tree(&mut a, &mut u);
+        let group = t.nodes.iter().find(|n| n.name == "依次执行的动作").unwrap().rect;
+        let row = |k: f32| pos2(group.center().x - 20.0, group.min.y + 44.0 + 54.0 * k);
+        // 把第一步拖到最后
+        u.input.mouse = Some(row(0.5));
+        (u.input.down, u.input.pressed) = (true, true);
+        draw(&mut a, &mut u);
+        for k in [1.0, 2.0, 3.9] {
+            u.input.mouse = Some(row(k));
+            draw(&mut a, &mut u);
+        }
+        (u.input.down, u.input.released) = (false, true);
+        draw(&mut a, &mut u);
+        draw(&mut a, &mut u);
+        let n = root(&a, 1);
+        let mut kinds = vec![n.kind.type_index()];
+        kinds.extend(n.extra.iter().map(|s| s.kind.type_index()));
+        assert_eq!(kinds, [15, 7, 18, 5]);
+    }
+
+    #[test]
+    fn unused_conditions_stay_folded() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        a.show_trigger_tab(false);
+        let has = |a: &mut App, u: &mut Ui, s: &str| tree(a, u).nodes.iter().any(|n| n.name == s);
+        assert!(!has(&mut a, &mut u, "Caps Lock"));
+        remote(&mut a, &mut u, Role::Button, "生效条件", Remote::Press);
+        assert!(has(&mut a, &mut u, "Caps Lock"));
+        // 顶层触发器的应用由左边一栏决定
+        assert!(!has(&mut a, &mut u, "生效范围"));
     }
 
     #[test]
@@ -1764,7 +1861,6 @@ mod tests {
 
     #[test]
     fn steps_can_be_added_moved_and_removed() {
-        use super::super::actions::Act;
         let (mut a, mut u) = (app("actions"), testing::ui());
         a.actions.selected = Some(13);
         draw(&mut a, &mut u);
@@ -1776,10 +1872,10 @@ mod tests {
             v.extend(n.extra.iter().map(|s| s.kind.type_index()));
             (v, a.inspect.as_ref().unwrap().step)
         };
-        assert_eq!(go(&mut a, Act::AddStep(7)), (vec![5, 7], 1));
-        assert_eq!(go(&mut a, Act::AddStep(10)), (vec![5, 7, 10], 2));
-        assert_eq!(go(&mut a, Act::SwapStep(1, 2)), (vec![5, 10, 7], 1));
-        assert_eq!(go(&mut a, Act::SwapStep(0, 1)), (vec![10, 5, 7], 0));
+        assert_eq!(go(&mut a, Act::AddStep(ActionKind::default_for_index(7))), (vec![5, 7], 1));
+        assert_eq!(go(&mut a, Act::AddStep(ActionKind::default_for_index(10))), (vec![5, 7, 10], 2));
+        assert_eq!(go(&mut a, Act::MoveStep(2, 1)), (vec![5, 10, 7], 1));
+        assert_eq!(go(&mut a, Act::MoveStep(1, 0)), (vec![10, 5, 7], 0));
         assert_eq!(go(&mut a, Act::DeleteStep(0)), (vec![5, 7], 0));
         assert_eq!(go(&mut a, Act::StepOn(1, false)), (vec![5, 7], 0));
         assert!(root(&a, 1).extra[0].disabled);

@@ -4,11 +4,12 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::access::Role;
 use super::app::{App, Confirm, Tone};
-use super::board::{delete_step, insert_step, scope_of, swap_steps, Filter};
+use super::board::{scope_of, Filter};
 use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
 use super::state::Page;
+use super::steps::{delete_step, insert_step, move_step};
 use super::tr;
 use super::tree::*;
 use super::ui::{id, vk, Cursor, MenuItem, Ui, CTRL_RADIUS};
@@ -36,6 +37,8 @@ pub struct ActionsState {
     /// 打开着的应用右键菜单属于哪条规则。
     pub app_menu: Option<u64>,
     drag: Drag,
+    /// 正在拖动的步骤，编号是第几步。
+    pub step_drag: Drag,
     /// 选中项刚由键盘移动，列表要跟过去。
     reveal: bool,
     /// 打开着的右键菜单里每一项对应的命令。
@@ -43,11 +46,29 @@ pub struct ActionsState {
 }
 
 #[derive(Default, Clone, Copy)]
-enum Drag {
+pub enum Drag {
     #[default]
     None,
     Pressed(u64, Pos2),
     Moving(u64),
+}
+
+impl Drag {
+    /// 每帧调用一次：按住移开一点才算拖动，返回正在拖的编号。
+    pub fn follow(&mut self, ui: &mut Ui, can: bool) -> Option<u64> {
+        // 松开的那一遍 `down` 已是假，落点还要再算一次
+        if ui.shortcut(vk::ESCAPE, false, false, false) || !ui.input.down && !ui.input.released {
+            *self = Drag::None;
+        }
+        if let (Drag::Pressed(i, from), Some(m)) = (*self, ui.input.mouse) {
+            if ui.input.down && can && (m - from).length() > DRAG_START {
+                *self = Drag::Moving(i);
+            }
+        }
+        let Drag::Moving(i) = *self else { return None };
+        ui.cursor = Cursor::Grab;
+        Some(i)
+    }
 }
 
 impl ActionsState {
@@ -88,9 +109,11 @@ pub enum Act {
     /// 编辑第几步。
     Step(usize),
     StepOn(usize, bool),
-    AddStep(usize),
-    /// 移到，来自。
-    SwapStep(usize, usize),
+    AddStep(ActionKind),
+    /// 打开选动作的面板：给第几步换，`None` 是再加一个。
+    PickKind(Option<usize>),
+    /// 第几步（整块一起），移到第几条缝。
+    MoveStep(usize, usize),
     DeleteStep(usize),
 }
 
@@ -183,22 +206,7 @@ impl App {
     pub(super) fn list(&mut self, ui: &mut Ui, view: Rect, acts: &mut Vec<Act>) {
         let zh = self.zh();
         let searching = self.actions.cache.is_some();
-        if ui.shortcut(vk::ESCAPE, false, false, false) {
-            self.actions.drag = Drag::None;
-        }
-        // 松开的那一遍 `down` 已是假，落点还要再算一次
-        if !ui.input.down && !ui.input.released {
-            self.actions.drag = Drag::None;
-        }
-        if let (Drag::Pressed(i, from), Some(m)) = (self.actions.drag, ui.input.mouse) {
-            if ui.input.down && !searching && (m - from).length() > DRAG_START {
-                self.actions.drag = Drag::Moving(i);
-            }
-        }
-        let dragging = self.actions.dragging();
-        if dragging.is_some() {
-            ui.cursor = Cursor::Grab;
-        }
+        let dragging = self.actions.drag.follow(ui, !searching);
 
         let mut reveal = std::mem::take(&mut self.actions.reveal);
         let nodes = self.rows();
@@ -427,9 +435,20 @@ impl App {
                 let at = self.step_after();
                 self.change_steps(at, |n| insert_step(n, at, kind));
             }
-            Act::SwapStep(to, from) => self.change_steps(to, |n| swap_steps(n, to, from)),
+            Act::PickKind(step) => self.pick_kind(step),
+            Act::MoveStep(k, gap) => {
+                let to = self.inspect.as_ref().and_then(|i| {
+                    let mut n = i.result();
+                    Some((move_step(&mut n, k, gap)?, n))
+                });
+                if let Some((at, n)) = to {
+                    self.change_steps(at, |old| *old = n);
+                }
+            }
             Act::DeleteStep(k) => {
-                self.change_steps(k.saturating_sub(1), |n| delete_step(n, k));
+                let mut gone = 0;
+                self.change_steps(k.saturating_sub(1), |n| gone = delete_step(n, k));
+                self.note_removed(gone);
             }
             Act::ClearSearch => self.actions.search.clear(),
             Act::Select(i) => {

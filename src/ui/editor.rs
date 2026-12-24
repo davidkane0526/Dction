@@ -8,7 +8,10 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 use super::app::{App, Confirm, Dialog, Pick};
 use super::dialogs::RuleState;
 use super::gfx::{font, strong};
+use super::access::Role;
 use super::icons::Icon;
+use super::kind_picker::{Choice, GROUPS};
+use super::steps::{after_retype, blocks};
 use super::text::TextOpt;
 use super::tr;
 use super::ui::{Look, Rows, Ui, CTRL_H, CTRL_RADIUS};
@@ -17,7 +20,7 @@ use super::widgets::Note;
 use crate::gesture::{arrows, Dir, MAX_STROKES};
 use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{
-    ActionKind, ActionNode, AppConfig, CmpOp, CornerAnchor, CursorMoveMode, ExceptionScope,
+    ActionKind, ActionNode, AppConfig, CmpOp, ConditionSpec, CornerAnchor, CursorMoveMode, ExceptionScope,
     ModKey, ScreenModeCondition, Side, Special, Subject, Test, TouchMotion, TriState, TriggerSpec,
     MAX_CORNER_WAIT_MS, MAX_STEP_DELAY_MS, MAX_TYPED,
 };
@@ -131,6 +134,8 @@ pub struct Editor {
     drafts: HashMap<usize, ActionKind>,
     /// 切走的触发方式也一样。
     old_ways: HashMap<usize, TriggerSpec>,
+    /// 展开着生效条件；一开始只在设过时展开。
+    more: bool,
     pub capture: Option<Target>,
     pub error: Option<String>,
     /// 等待确认的警告。
@@ -170,6 +175,7 @@ impl Editor {
             in_menu,
             was_folder: node.kind.is_folder(),
             children: node.children.len(),
+            more: conditions_set(&node.condition, in_menu) > 0,
             node,
             drafts: HashMap::new(),
             old_ways: HashMap::new(),
@@ -284,6 +290,15 @@ impl Editor {
         self.old_ways.insert(from, old);
         self.error = None;
         self.recheck();
+    }
+
+    /// 换成面板里选中的动作。
+    pub(super) fn choose(&mut self, c: Choice) {
+        self.switch_kind(c.index());
+        if let Choice::Ready(k) = c {
+            self.node.kind = k;
+            self.error = None;
+        }
     }
 
     pub(super) fn switch_kind(&mut self, to: usize) {
@@ -515,25 +530,35 @@ impl Ctx<'_> {
         ui.scroll_box("types", left, |ui, top| {
             let cur = ed.node.kind.type_index();
             let kinds = super::board::main_kinds();
-            for (row, i) in kinds.iter().copied().enumerate() {
-                let r = Rect::from_min_size(
-                    top + vec2(0.0, row as f32 * 36.0),
-                    vec2(TYPES_W - 4.0, 35.0),
-                );
-                let icon = Icon::for_action(&ActionKind::default_for_index(i));
-                let name = ActionKind::type_name_by_index(i, zh);
-                if ui.list_item(i, r, Some(icon.into()), name, "", cur == i).clicked {
-                    to = Some(i);
+            let mut y = top.y;
+            for (cn, en, list) in GROUPS {
+                let mut list = list.iter().copied().filter(|i| kinds.contains(i)).peekable();
+                if list.peek().is_some() {
+                    let at = pos2(top.x + 12.0, y + 15.0);
+                    ui.text(at, tr(zh, cn, en), font(12.0), ui.pal.text_muted, TYPES_W - 20.0);
+                    y += 28.0;
                 }
-                if ed.drafts.contains_key(&i) {
-                    // 切走后仍保留着参数的类型
-                    ui.circle(pos2(r.max.x - 10.0, r.center().y), 2.5, ui.pal.accent);
+                for i in list {
+                    let r = Rect::from_min_size(pos2(top.x, y), vec2(TYPES_W - 4.0, 35.0));
+                    y += 36.0;
+                    let icon = Icon::for_action(&ActionKind::default_for_index(i));
+                    let name = ActionKind::type_name_by_index(i, zh);
+                    if ui.list_item(i, r, Some(icon.into()), name, "", cur == i).clicked {
+                        to = Some(i);
+                    }
+                    if ed.drafts.contains_key(&i) {
+                        // 切走后仍保留着参数的类型
+                        ui.circle(pos2(r.max.x - 10.0, r.center().y), 2.5, ui.pal.accent);
+                    }
                 }
+                y += 6.0;
             }
-            kinds.len() as f32 * 36.0 - 1.0
+            y - top.y
         });
         if let Some(i) = to {
+            let old = blocks(&ed.node).starting(0);
             ed.switch_kind(i);
+            after_retype(&mut ed.node, 0, old);
             ui.scroll_home("detail");
             ui.redo();
         }
@@ -548,7 +573,7 @@ impl Ctx<'_> {
             // 每种类型各有作用域，同名控件的状态不会串
             ui.scoped(("kind", i), |ui| self.kind(ui, &mut rows, ed));
             rows.y += GAP;
-            self.conditions(ui, &mut rows, ed);
+            self.conditions(ui, &mut rows, ed, true);
             rows.y - top.y + 4.0
         });
     }
@@ -557,33 +582,45 @@ impl Ctx<'_> {
     pub(super) fn trigger_tab(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
         self.trigger(ui, rows, ed);
         rows.y += GAP;
-        self.conditions(ui, rows, ed);
+        // 顶层触发器属于哪个应用，左边一栏已经选了
+        self.conditions(ui, rows, ed, ed.in_menu);
         rows.y += GAP;
         self.name(ui, rows, ed);
     }
 
-    /// 配置栏里的动作一页，`kinds` 是可选的类型。
-    pub(super) fn action_tab(
-        &self,
-        ui: &mut Ui,
-        rows: &mut Rows,
-        ed: &mut Editor,
-        kinds: &[usize],
-    ) {
+    /// 配置栏里的动作一页。返回要不要打开选动作的面板。
+    pub(super) fn action_tab(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) -> bool {
         let zh = self.zh;
-        rows.y += ui.label(rows.at(), tr(zh, "动作类型", "Action type"));
-        let mut i = ed.node.kind.type_index();
-        let options: Vec<_> = kinds
-            .iter()
-            .map(|k| (*k, ActionKind::type_name_by_index(*k, zh)))
-            .collect();
-        let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
-        if ui.select("type", r, &mut i, &options) {
-            ed.switch_kind(i);
-            ui.redo();
+        let i = ed.node.kind.type_index();
+        let label = tr(zh, "动作类型", "Action type");
+        let name = ActionKind::type_name_by_index(i, zh);
+        let mut open = false;
+        if ActionKind::needs_opening(i) {
+            // “否则”和“结束”跟着“如果”走，不能换成别的
+            section(ui, rows, name);
+        } else {
+            rows.y += ui.label(rows.at(), label);
+            let r = Rect::from_min_size(rows.at(), vec2(rows.w, 40.0));
+            let resp = ui.interact(ui.key("type"), r, true);
+            ui.acc.set(resp.id, |n| {
+                n.role = Role::Combo;
+                n.name = label.to_owned();
+                n.value = Some(name.to_owned());
+            });
+            ui.paint_field(r, resp.id, resp.hovered, false);
+            let cy = r.center().y;
+            let c = ui.pal.text_muted;
+            ui.icon(Icon::for_action(&ed.node.kind), pos2(r.min.x + 20.0, cy), 18.0, c);
+            ui.text(pos2(r.min.x + 38.0, cy), name, font(14.0), ui.pal.text, rows.w - 130.0);
+            let t = tr(zh, "更换", "Change");
+            ui.text_right(pos2(r.max.x - 30.0, cy), t, font(12.0), ui.pal.text_hint);
+            ui.icon(Icon::ChevronRight, pos2(r.max.x - 16.0, cy), 14.0, c);
+            ui.ring(&resp, r, CTRL_RADIUS);
+            open = resp.clicked;
+            rows.y += 40.0 + GAP;
         }
-        rows.y += CTRL_H + GAP;
         ui.scoped(("kind", i), |ui| self.kind(ui, rows, ed));
+        open
     }
 
     /// 上一步之后等多久。
@@ -1106,13 +1143,53 @@ impl Ctx<'_> {
         }
     }
 
-    fn conditions(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
+    /// `scope` 为假时不再列出生效范围，除非它指向的规则已经没了。
+    fn conditions(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, scope: bool) {
         let zh = self.zh;
         // 外部调用不看条件
         if ed.node.trigger.special == Some(Special::External) {
             return;
         }
-        section(ui, rows, tr(zh, "生效条件", "Conditions"));
+        let gone = match ed.node.condition.scope {
+            ExceptionScope::Exception(i) => !self.cfg.exceptions.iter().any(|e| e.id == i),
+            ExceptionScope::Everywhere => false,
+        };
+        let scope = scope || gone;
+        let title = tr(zh, "生效条件", "Conditions");
+        let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+        let resp = ui.interact(ui.key("more"), r, true);
+        let open = ed.more || gone;
+        ui.acc.set(resp.id, |n| {
+            n.role = Role::Button;
+            n.name = title.to_owned();
+            n.expanded = Some(open);
+        });
+        if resp.hovered {
+            ui.fill(r.expand2(vec2(6.0, 0.0)), CTRL_RADIUS, ui.pal.hover);
+        }
+        let cy = r.center().y;
+        let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+        ui.icon(icon, pos2(r.min.x + 7.0, cy), 14.0, ui.pal.text_muted);
+        ui.text(pos2(r.min.x + 22.0, cy), title, strong(14.0), ui.pal.text, rows.w - 120.0);
+        if !open {
+            let t = match (conditions_set(&ed.node.condition, scope), zh) {
+                (0, true) => "不限".to_owned(),
+                (0, false) => "Always".to_owned(),
+                (n, true) => format!("设了 {n} 项"),
+                (n, false) => format!("{n} set"),
+            };
+            ui.text_right(pos2(r.max.x - 4.0, cy), &t, font(13.0), ui.pal.text_hint);
+        }
+        ui.ring(&resp, r, CTRL_RADIUS);
+        if resp.clicked {
+            ed.more = !open;
+            ui.redo();
+        }
+        rows.y += CTRL_H;
+        if !open {
+            return;
+        }
+        rows.y += 8.0;
         let c = &mut ed.node.condition;
         let rules = &self.cfg.exceptions;
         let mut scopes = vec![(
@@ -1122,7 +1199,7 @@ impl Ctx<'_> {
         scopes.extend(
             rules
                 .iter()
-                .map(|e| (ExceptionScope::Exception(e.id), e.name.clone())),
+                .map(|e| (ExceptionScope::Exception(e.id), e.label(zh))),
         );
         let known = scopes.iter().any(|(s, _)| *s == c.scope);
         if !known {
@@ -1131,62 +1208,67 @@ impl Ctx<'_> {
 
         let gutter = 16.0;
         let narrow = rows.w < 440.0;
-        let half = if narrow {
+        let half = if narrow || !scope {
             rows.w
         } else {
             (rows.w - gutter) / 2.0
         };
-        let a = rows.at();
-        let h = ui.label(a, tr(zh, "生效范围", "Applies to"));
-        let options: Vec<(usize, &str)> = scopes.iter().map(|s| s.1.as_str()).enumerate().collect();
-        let mut i = scopes.iter().position(|(s, _)| *s == c.scope).unwrap_or(0);
-        let r = Rect::from_min_size(a + vec2(0.0, h), vec2(half - 108.0, CTRL_H));
-        if ui.select("scope", r, &mut i, &options) {
-            c.scope = scopes[i].0.clone();
-            ui.redo();
-        }
-        let rule = match c.scope {
-            ExceptionScope::Exception(i) if known => Some(i),
-            _ => None,
-        };
-        let mut x = r.max.x + 6.0;
-        for (icon, on, cn, en, ask) in [
-            (
-                Icon::Plus,
-                true,
-                "新建例外规则",
-                "New exception",
-                Ask::NewRule,
-            ),
-            (
-                Icon::Pencil,
-                rule.is_some(),
-                "编辑例外规则",
-                "Edit exception",
-                Ask::EditRule(rule.unwrap_or(0)),
-            ),
-            (
-                Icon::Trash,
-                rule.is_some(),
-                "删除例外规则",
-                "Delete exception",
-                Ask::DeleteRule(rule.unwrap_or(0)),
-            ),
-        ] {
-            let b = Rect::from_min_size(pos2(x, r.min.y), Vec2::splat(CTRL_H));
-            x += CTRL_H + 2.0;
-            if ui.tool(cn, b, icon, on, tr(zh, cn, en)) {
-                ed.asks.push(ask);
+        let mut h = 0.0;
+        if scope {
+            let a = rows.at();
+            h = ui.label(a, tr(zh, "生效范围", "Applies to"));
+            let options: Vec<(usize, &str)> = scopes.iter().map(|s| s.1.as_str()).enumerate().collect();
+            let mut i = scopes.iter().position(|(s, _)| *s == c.scope).unwrap_or(0);
+            let r = Rect::from_min_size(a + vec2(0.0, h), vec2(half - 108.0, CTRL_H));
+            if ui.select("scope", r, &mut i, &options) {
+                c.scope = scopes[i].0.clone();
+                ui.redo();
+            }
+            let rule = match c.scope {
+                ExceptionScope::Exception(i) if known => Some(i),
+                _ => None,
+            };
+            let mut x = r.max.x + 6.0;
+            for (icon, on, cn, en, ask) in [
+                (
+                    Icon::Plus,
+                    true,
+                    "新建例外规则",
+                    "New exception",
+                    Ask::NewRule,
+                ),
+                (
+                    Icon::Pencil,
+                    rule.is_some(),
+                    "编辑例外规则",
+                    "Edit exception",
+                    Ask::EditRule(rule.unwrap_or(0)),
+                ),
+                (
+                    Icon::Trash,
+                    rule.is_some(),
+                    "删除例外规则",
+                    "Delete exception",
+                    Ask::DeleteRule(rule.unwrap_or(0)),
+                ),
+            ] {
+                let b = Rect::from_min_size(pos2(x, r.min.y), Vec2::splat(CTRL_H));
+                x += CTRL_H + 2.0;
+                if ui.tool(cn, b, icon, on, tr(zh, cn, en)) {
+                    ed.asks.push(ask);
+                }
             }
         }
 
-        let b = if narrow {
+        let b = if !scope {
+            rows.at()
+        } else if narrow {
             rows.y += h + CTRL_H + 12.0;
             rows.at()
         } else {
             pos2(rows.x + half + gutter, rows.y)
         };
-        ui.label(b, tr(zh, "键盘布局", "Keyboard layout"));
+        h = ui.label(b, tr(zh, "键盘布局", "Keyboard layout"));
         let mut layouts = vec![
             ("", tr(zh, "任意布局", "Any layout")),
             ("0409", "EN-US (0409)"),
@@ -1266,6 +1348,22 @@ impl Ctx<'_> {
             ui.scoped("only-if", |ui| self.test(ui, rows, t, true));
         }
     }
+}
+
+/// 设过几项生效条件；`scope` 为真时把生效范围也算上。
+fn conditions_set(c: &ConditionSpec, scope: bool) -> usize {
+    [
+        scope && c.scope != ExceptionScope::Everywhere,
+        !c.keyboard_layout.is_empty(),
+        c.caps_lock != TriState::Ignore,
+        c.num_lock != TriState::Ignore,
+        c.scroll_lock != TriState::Ignore,
+        c.fullscreen != ScreenModeCondition::Ignore,
+        c.variable.is_some(),
+    ]
+    .into_iter()
+    .filter(|on| *on)
+    .count()
 }
 
 /// 段落标题。

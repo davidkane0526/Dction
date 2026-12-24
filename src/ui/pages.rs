@@ -138,7 +138,7 @@ impl App {
                 };
                 let on = r.id == st.rule.id;
                 if ui
-                    .list_item(("rule", r.id), row(i), Some(Pic::of_rule(r)), &r.name, &sub, on)
+                    .list_item(("rule", r.id), row(i), Some(Pic::of_rule(r)), &r.label(zh), &sub, on)
                     .clicked
                     && !on
                 {
