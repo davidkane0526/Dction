@@ -15,6 +15,11 @@ pub enum Icon {
     Clipboard,
     Logs,
     Sliders,
+    Snap,
+    // 触发器种类
+    Mouse,
+    Gesture,
+    Expand,
     // 工具栏 / 通用
     Plus,
     FolderPlus,
@@ -99,6 +104,16 @@ fn path_data(icon: Icon) -> &'static str {
         Icon::Actions => {
             "M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z"
         }
+        // lucide: columns-3
+        Icon::Snap => {
+            "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M9 3v18 M15 3v18"
+        }
+        // lucide: mouse
+        Icon::Mouse => "M12 2a7 7 0 0 1 7 7v6a7 7 0 0 1-14 0V9a7 7 0 0 1 7-7z M12 6v4",
+        // lucide: corner-down-right
+        Icon::Gesture => "M4 4v7a4 4 0 0 0 4 4h12 M15 10l5 5-5 5",
+        // lucide: maximize-2
+        Icon::Expand => "M15 3h6v6 M21 3l-7 7 M3 21l7-7 M9 21H3v-6",
         // lucide: shield-check
         Icon::Shield => {
             "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z M9 12l2 2 4-4"

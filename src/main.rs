@@ -3,10 +3,12 @@
 #[cfg(not(windows))]
 compile_error!("Dction 只支持 Windows");
 
+mod gesture;
 mod keys;
 mod legacy_import;
 mod model;
 mod sha256;
+mod snap;
 mod storage;
 mod templates;
 mod ui;
@@ -29,6 +31,7 @@ struct Cli {
 
 const OPEN_DIALOGS: &[&str] = &[
     "editor",
+    "action",
     "options",
     "modifiers",
     "exception",
@@ -42,6 +45,7 @@ const PAGES: &[&str] = &[
     "exceptions",
     "modifiers",
     "clipboard",
+    "snap",
     "logs",
     "options",
 ];

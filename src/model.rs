@@ -1,3 +1,4 @@
+use crate::gesture::{Dir, MAX_STROKES};
 use crate::keys::{InputKey, ModifierFlags};
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +150,9 @@ pub struct TriggerSpec {
     pub long_press: bool,
     /// 长按拍数 1..=50（对应原版 0x00448886）
     pub long_press_tacts: u32,
+    /// 按住触发键（鼠标键）画出的方向；空表示不是手势
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gesture: Vec<Dir>,
 }
 
 impl Default for TriggerSpec {
@@ -160,6 +164,7 @@ impl Default for TriggerSpec {
             second_press: None,
             long_press: false,
             long_press_tacts: 2,
+            gesture: Vec::new(),
         }
     }
 }
@@ -175,6 +180,9 @@ impl TriggerSpec {
         } else {
             format!("{} + {}", mods, k.display_name())
         };
+        if !self.gesture.is_empty() {
+            base.push_str(&format!(" -> {}", crate::gesture::arrows(&self.gesture)));
+        }
         if let Some(second) = self.second_press {
             base.push_str(&format!(" -> {}", second.display_name()));
         }
@@ -418,7 +426,222 @@ pub enum ActiveWindowOp {
     Move,
     Resize,
     MoveAndResize,
+    /// 摆到当前屏幕的某个位置
+    Place(Placement),
+    /// 移到下一块屏幕，保持相对位置
+    NextMonitor,
+    /// 切换窗口置顶
+    ToggleTopmost,
 }
+
+impl ActiveWindowOp {
+    /// 单独看也能明白的名称。
+    pub fn name(self, zh: bool) -> &'static str {
+        let (cn, en) = match self {
+            ActiveWindowOp::Close => ("关闭窗口", "Close window"),
+            ActiveWindowOp::Minimize => ("最小化窗口", "Minimize window"),
+            ActiveWindowOp::Maximize => ("最大化窗口", "Maximize window"),
+            ActiveWindowOp::MinimizeRestore => ("最小化或还原窗口", "Minimize or restore window"),
+            ActiveWindowOp::MinimizeMaximize => {
+                ("最小化或最大化窗口", "Minimize or maximize window")
+            }
+            ActiveWindowOp::Hide => ("隐藏窗口", "Hide window"),
+            ActiveWindowOp::HideShow => ("隐藏或显示窗口", "Hide or show window"),
+            ActiveWindowOp::Redraw => ("重绘窗口", "Redraw window"),
+            ActiveWindowOp::Move => ("移动窗口", "Move window"),
+            ActiveWindowOp::Resize => ("调整窗口大小", "Resize window"),
+            ActiveWindowOp::MoveAndResize => ("移动并调整窗口", "Move and resize window"),
+            ActiveWindowOp::NextMonitor => ("窗口移到下一块屏幕", "Window to next display"),
+            ActiveWindowOp::ToggleTopmost => ("切换窗口置顶", "Toggle always on top"),
+            ActiveWindowOp::Place(p) => {
+                return match p {
+                    Placement::Center if zh => "窗口居中",
+                    Placement::Center => "Center window",
+                    _ => p.name(zh),
+                }
+            }
+        };
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+}
+
+/// 窗口在屏幕工作区里的位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Placement {
+    #[default]
+    LeftHalf,
+    RightHalf,
+    TopHalf,
+    BottomHalf,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    LeftThird,
+    CenterThird,
+    RightThird,
+    LeftTwoThirds,
+    RightTwoThirds,
+    /// 居中，不改变大小
+    Center,
+}
+
+impl Placement {
+    pub const ALL: [Placement; 14] = [
+        Placement::LeftHalf,
+        Placement::RightHalf,
+        Placement::TopHalf,
+        Placement::BottomHalf,
+        Placement::TopLeft,
+        Placement::TopRight,
+        Placement::BottomLeft,
+        Placement::BottomRight,
+        Placement::LeftThird,
+        Placement::CenterThird,
+        Placement::RightThird,
+        Placement::LeftTwoThirds,
+        Placement::RightTwoThirds,
+        Placement::Center,
+    ];
+
+    pub fn name(self, zh: bool) -> &'static str {
+        let (cn, en) = match self {
+            Placement::LeftHalf => ("左半屏", "Left half"),
+            Placement::RightHalf => ("右半屏", "Right half"),
+            Placement::TopHalf => ("上半屏", "Top half"),
+            Placement::BottomHalf => ("下半屏", "Bottom half"),
+            Placement::TopLeft => ("左上角", "Top left quarter"),
+            Placement::TopRight => ("右上角", "Top right quarter"),
+            Placement::BottomLeft => ("左下角", "Bottom left quarter"),
+            Placement::BottomRight => ("右下角", "Bottom right quarter"),
+            Placement::LeftThird => ("左侧三分之一", "Left third"),
+            Placement::CenterThird => ("中间三分之一", "Center third"),
+            Placement::RightThird => ("右侧三分之一", "Right third"),
+            Placement::LeftTwoThirds => ("左侧三分之二", "Left two thirds"),
+            Placement::RightTwoThirds => ("右侧三分之二", "Right two thirds"),
+            Placement::Center => ("居中，大小不变", "Center, same size"),
+        };
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+
+    /// 占工作区的比例；居中没有固定比例。
+    pub fn area(self) -> Option<Area> {
+        let (x, y, w, h) = match self {
+            Placement::LeftHalf => (0, 0, 500, 1000),
+            Placement::RightHalf => (500, 0, 500, 1000),
+            Placement::TopHalf => (0, 0, 1000, 500),
+            Placement::BottomHalf => (0, 500, 1000, 500),
+            Placement::TopLeft => (0, 0, 500, 500),
+            Placement::TopRight => (500, 0, 500, 500),
+            Placement::BottomLeft => (0, 500, 500, 500),
+            Placement::BottomRight => (500, 500, 500, 500),
+            Placement::LeftThird => (0, 0, 333, 1000),
+            Placement::CenterThird => (333, 0, 334, 1000),
+            Placement::RightThird => (667, 0, 333, 1000),
+            Placement::LeftTwoThirds => (0, 0, 667, 1000),
+            Placement::RightTwoThirds => (333, 0, 667, 1000),
+            Placement::Center => return None,
+        };
+        Some(Area { x, y, w, h })
+    }
+}
+
+/// 屏幕工作区里的一块，单位千分之一。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Area {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl Area {
+    pub const MIN: u16 = 50;
+
+    pub fn clamped(self) -> Self {
+        let w = self.w.clamp(Self::MIN, 1000);
+        let h = self.h.clamp(Self::MIN, 1000);
+        Self {
+            x: self.x.min(1000 - w),
+            y: self.y.min(1000 - h),
+            w,
+            h,
+        }
+    }
+
+    /// 换算成像素 (左, 上, 右, 下)。相邻的块共用同一条边，不留缝。
+    pub fn to_px(self, (l, t, r, b): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let at = |from: i32, to: i32, v: u16| from + ((to - from) * v as i32 + 500) / 1000;
+        (
+            at(l, r, self.x),
+            at(t, b, self.y),
+            at(l, r, self.x + self.w),
+            at(t, b, self.y + self.h),
+        )
+    }
+}
+
+/// 拖动窗口时按住哪个键才显示吸附区域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SnapKey {
+    #[default]
+    Shift,
+    Ctrl,
+    Alt,
+    /// 一拖动就显示
+    Always,
+}
+
+/// 拖动窗口吸附
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapOptions {
+    pub enabled: bool,
+    pub key: SnapKey,
+    pub areas: Vec<Area>,
+}
+
+/// 吸附区域数量上限
+pub const MAX_SNAP_AREAS: usize = 12;
+
+impl Default for SnapOptions {
+    fn default() -> Self {
+        let third = |p: Placement| p.area().unwrap_or_default();
+        Self {
+            enabled: false,
+            key: SnapKey::default(),
+            areas: vec![
+                third(Placement::LeftThird),
+                third(Placement::CenterThird),
+                third(Placement::RightThird),
+            ],
+        }
+    }
+}
+
+/// 主动作之后依次执行的一步
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionStep {
+    pub disabled: bool,
+    /// 上一步结束后等多久（毫秒）
+    pub delay_ms: u32,
+    pub kind: ActionKind,
+}
+
+/// 一个触发器最多追加几步
+pub const MAX_EXTRA_STEPS: usize = 32;
+/// 步与步之间最长等待
+pub const MAX_STEP_DELAY_MS: u32 = 600_000;
 
 /// 电源管理子操作
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -678,6 +901,24 @@ impl ActionKind {
             ActionKind::KeyManagerControl { .. } => 11,
             ActionKind::ExtendedClipboard { .. } => 12,
             ActionKind::MenuSeparator => 99,
+        }
+    }
+
+    /// 关键内容还没填，执行了也没有效果。
+    pub fn is_incomplete(&self) -> bool {
+        let blank = |s: &str| s.trim().is_empty();
+        match self {
+            ActionKind::KeyCombination { key, .. } => key.is_none(),
+            ActionKind::KeySequence { steps, .. } => steps.is_empty(),
+            ActionKind::TypeText { text } | ActionKind::PasteText { text, .. } => blank(text),
+            ActionKind::LaunchProgram { path, .. } => blank(path),
+            ActionKind::OpenWebPage { url, .. } => {
+                let u = url.trim();
+                let bare = u.strip_prefix("https://").or(u.strip_prefix("http://"));
+                blank(bare.unwrap_or(u))
+            }
+            ActionKind::CreateEmail { to, .. } => blank(to),
+            _ => false,
         }
     }
 
@@ -944,7 +1185,7 @@ impl ActionKind {
                 }
             },
             ActionKind::SystemCommand { command } => match command {
-                SysCommandKind::ActiveWindow { op, .. } => format!("Window: {:?}", op),
+                SysCommandKind::ActiveWindow { op, .. } => op.name(zh).into(),
                 SysCommandKind::MinimizeAllWindows => {
                     if zh {
                         "最小化所有窗口".into()
@@ -966,11 +1207,37 @@ impl ActionKind {
                         "Start screensaver".into()
                     }
                 }
-                SysCommandKind::Power { op, .. } => format!("Power: {:?}", op),
-                SysCommandKind::Monitor { op } => format!("Monitor: {:?}", op),
+                SysCommandKind::Power { op, .. } => {
+                    let (cn, en) = match op {
+                        PowerOp::Sleep => ("睡眠", "Sleep"),
+                        PowerOp::LightSleep => ("轻度睡眠", "Light sleep"),
+                        PowerOp::Hibernate => ("休眠", "Hibernate"),
+                        PowerOp::LogOut => ("注销", "Log out"),
+                        PowerOp::Restart => ("重启", "Restart"),
+                        PowerOp::ShutDown => ("关机", "Shut down"),
+                    };
+                    if zh { cn } else { en }.into()
+                }
+                SysCommandKind::Monitor { op } => match (op, zh) {
+                    (MonitorOp::TurnOff, true) => "关闭显示器".into(),
+                    (MonitorOp::TurnOff, false) => "Turn display off".into(),
+                    (MonitorOp::TurnOn, true) => "打开显示器".into(),
+                    (MonitorOp::TurnOn, false) => "Turn display on".into(),
+                },
                 SysCommandKind::Sound { op, volume_percent } => match op {
-                    SoundOp::SetVolume => format!("Sound: Set volume {}%", volume_percent),
-                    _ => format!("Sound: {:?}", op),
+                    SoundOp::SetVolume if zh => format!("音量设为 {volume_percent}%"),
+                    SoundOp::SetVolume => format!("Set volume to {volume_percent}%"),
+                    _ => {
+                        let (cn, en) = match op {
+                            SoundOp::ToggleMute => ("切换静音", "Toggle mute"),
+                            SoundOp::Mute => ("静音", "Mute"),
+                            SoundOp::Unmute => ("取消静音", "Unmute"),
+                            SoundOp::VolumeDown => ("调低音量", "Volume down"),
+                            SoundOp::VolumeUp => ("调高音量", "Volume up"),
+                            SoundOp::SetVolume => ("设为指定音量", "Set volume"),
+                        };
+                        if zh { cn } else { en }.into()
+                    }
                 },
             },
             ActionKind::KeyManagerControl { control } => match control {
@@ -1046,6 +1313,9 @@ pub struct ActionNode {
     pub kind: ActionKind,
     pub children: Vec<ActionNode>,
     pub expanded: bool,
+    /// 主动作之后依次执行的动作
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<ActionStep>,
 }
 
 impl Default for ActionNode {
@@ -1061,6 +1331,7 @@ impl Default for ActionNode {
             kind: ActionKind::default(),
             children: Vec::new(),
             expanded: false,
+            extra: Vec::new(),
         }
     }
 }
@@ -1144,6 +1415,8 @@ pub struct AppOptions {
     /// 导出备份时是否默认包含扩展剪贴板内容（默认 false，更安全；
     /// 扩展剪贴板在主配置中为明文存储，导出前应由用户显式确认）
     pub export_clipboard: bool,
+    /// 拖动窗口吸附
+    pub snap: SnapOptions,
 }
 
 impl Default for AppOptions {
@@ -1161,6 +1434,7 @@ impl Default for AppOptions {
             record_start_vk: 0x7B, // VK_F12 (123)
             record_stop_vk: 0x7B,  // VK_F12 (123)
             export_clipboard: false,
+            snap: SnapOptions::default(),
         }
     }
 }
@@ -1564,6 +1838,12 @@ impl AppConfig {
             self.options.record_stop_vk = 0x7B; // VK_F12
         }
 
+        let snap = &mut self.options.snap;
+        snap.areas.truncate(MAX_SNAP_AREAS);
+        for a in &mut snap.areas {
+            *a = a.clamped();
+        }
+
         // 固定槽位数量
         self.user_modifiers
             .resize_with(USER_MODIFIER_SLOTS, UserModifier::default);
@@ -1600,7 +1880,21 @@ impl AppConfig {
             sanitize_key(&mut node.trigger.key);
             sanitize_key(&mut node.trigger.second_press);
             clamp_action_kind(&mut node.kind);
+            node.trigger.gesture.truncate(MAX_STROKES);
+            node.extra.truncate(MAX_EXTRA_STEPS);
+            for step in &mut node.extra {
+                step.delay_ms = step.delay_ms.min(MAX_STEP_DELAY_MS);
+                clamp_action_kind(&mut step.kind);
+            }
             stack.extend(node.children.iter_mut());
+        }
+    }
+
+    /// 触发器归在哪条例外规则（应用）下；规则已不存在的算在“所有应用”里。
+    pub fn app_of(&self, n: &ActionNode) -> Option<u64> {
+        match n.condition.scope {
+            ExceptionScope::Exception(i) if self.exceptions.iter().any(|e| e.id == i) => Some(i),
+            _ => None,
         }
     }
 
@@ -1658,6 +1952,7 @@ impl AppConfig {
                         },
                         children: vec![],
                         expanded: false,
+                        extra: Vec::new(),
                     },
                     ActionNode {
                         id: 3,
@@ -1672,6 +1967,7 @@ impl AppConfig {
                         },
                         children: vec![],
                         expanded: false,
+                        extra: Vec::new(),
                     },
                     ActionNode {
                         id: 4,
@@ -1683,6 +1979,7 @@ impl AppConfig {
                         kind: ActionKind::MenuSeparator,
                         children: vec![],
                         expanded: false,
+                        extra: Vec::new(),
                     },
                     ActionNode {
                         id: 5,
@@ -1712,8 +2009,10 @@ impl AppConfig {
                         },
                         children: vec![],
                         expanded: false,
+                        extra: Vec::new(),
                     },
                 ],
+                extra: Vec::new(),
             },
             ActionNode {
                 id: 6,
@@ -1740,6 +2039,7 @@ impl AppConfig {
                 },
                 children: vec![],
                 expanded: false,
+                extra: Vec::new(),
             },
             ActionNode {
                 id: 7,
@@ -1761,6 +2061,7 @@ impl AppConfig {
                 },
                 children: vec![],
                 expanded: false,
+                extra: Vec::new(),
             },
             ActionNode {
                 id: 8,
@@ -1783,6 +2084,7 @@ impl AppConfig {
                 },
                 children: vec![],
                 expanded: false,
+                extra: Vec::new(),
             },
             ActionNode {
                 id: 9,
@@ -1804,6 +2106,7 @@ impl AppConfig {
                 },
                 children: vec![],
                 expanded: false,
+                extra: Vec::new(),
             },
             ActionNode {
                 id: 10,
@@ -1821,6 +2124,7 @@ impl AppConfig {
                 kind: ActionKind::KeyBlocking { full_block: false },
                 children: vec![],
                 expanded: false,
+                extra: Vec::new(),
             },
         ];
 

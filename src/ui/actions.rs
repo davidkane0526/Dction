@@ -2,19 +2,21 @@
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::{App, Confirm, Dialog, Tone};
-use super::dialogs::ProfileState;
+use super::app::{App, Confirm, Tone};
+use super::board::{delete_step, new_step, scope_of, swap_steps, Filter};
 use super::editor::Editor;
-use super::gfx::{font, strong};
+use super::gfx::font;
 use super::icons::Icon;
 use super::state::Page;
-use super::text::TextOpt;
 use super::tr;
 use super::tree::*;
-use super::ui::{id, vk, Cursor, Look, MenuItem, Resp, Ui, CTRL_H, CTRL_RADIUS};
+use super::ui::{id, vk, Cursor, MenuItem, Resp, Ui, CTRL_RADIUS};
+use crate::gesture::Dir;
+use crate::keys::InputKey;
 use crate::model::{ActionKind, ActionNode, AppConfig, ExceptionScope, MenuPosition};
 
 const ROW_H: f32 = 40.0;
+const TALL_H: f32 = 52.0;
 const SEP_H: f32 = 20.0;
 const INDENT: f32 = 20.0;
 /// 按住后移动这么远才算拖动。
@@ -27,6 +29,11 @@ pub struct ActionsState {
     pub clip: Option<ActionNode>,
     pub search: String,
     pub cache: Option<SearchCache>,
+    /// 应用列里选中的例外规则，`None` 是所有应用。
+    pub app: Option<u64>,
+    pub filter: Filter,
+    /// 打开着的应用右键菜单属于哪条规则。
+    pub app_menu: Option<u64>,
     drag: Drag,
     /// 选中项刚由键盘移动，列表要跟过去。
     reveal: bool,
@@ -40,6 +47,21 @@ enum Drag {
     None,
     Pressed(u64, Pos2),
     Moving(u64),
+}
+
+impl ActionsState {
+    /// 正在拖动的触发器。
+    pub fn dragging(&self) -> Option<u64> {
+        match self.drag {
+            Drag::Moving(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
+/// 触发键一行、名称一行；菜单里没有触发键的只有名称。
+fn two_lines(n: &ActionNode, depth: usize) -> bool {
+    depth == 0 || n.trigger.key.is_some()
 }
 
 #[derive(Clone)]
@@ -58,11 +80,23 @@ pub enum Act {
     Copy(u64),
     Paste(Option<u64>),
     CopyProfile,
+    /// 只看某个应用的触发器。
+    App(Option<u64>),
+    /// 把触发器移到另一个应用下。
+    Rescope(u64, Option<u64>),
+    /// 编辑第几步。
+    Step(usize),
+    StepOn(usize, bool),
+    AddStep(usize),
+    /// 移到，来自。
+    SwapStep(usize, usize),
+    DeleteStep(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum New {
     Action,
+    Gesture,
     Menu,
     Separator,
 }
@@ -95,121 +129,7 @@ struct RowOut {
 }
 
 impl App {
-    pub(super) fn actions_page(&mut self, ui: &mut Ui, area: Rect) {
-        let zh = self.zh();
-        self.refresh_search();
-        let (folders, actions) = self.config.active_profile().count_stats();
-        let desc = match &self.actions.cache {
-            Some(c) if zh => format!("找到 {} 个匹配", c.matched.len()),
-            Some(c) => format!("{} matches", c.matched.len()),
-            None if zh => format!("{actions} 个动作，{folders} 个菜单"),
-            None => format!(
-                "{actions} action{}, {folders} menu{}",
-                if actions == 1 { "" } else { "s" },
-                if folders == 1 { "" } else { "s" }
-            ),
-        };
-        let mut acts = Vec::new();
-        let target = self.selected_folder();
-        let top = ui.header(area, Page::Actions.title(zh), &desc, 400.0);
-        self.header_controls(
-            ui,
-            pos2(area.max.x, area.min.y + 28.0),
-            area.width(),
-            target,
-            &mut acts,
-        );
-
-        let cy = top + CTRL_H / 2.0 - 4.0;
-        self.profile_controls(ui, pos2(area.min.x, cy), area.width(), &mut acts);
-        self.toolbar(ui, pos2(area.max.x, cy), target, &mut acts);
-        self.list(
-            ui,
-            area.with_min_y(cy + CTRL_H / 2.0 + 12.0)
-                .with_max_y(area.max.y - 16.0),
-            &mut acts,
-        );
-        if !ui.modal_open() {
-            self.action_keys(ui, target, &mut acts);
-        }
-        for a in acts {
-            self.act(a);
-            ui.redo();
-        }
-    }
-
-    fn header_controls(
-        &mut self,
-        ui: &mut Ui,
-        mut right: Pos2,
-        w: f32,
-        target: Option<u64>,
-        acts: &mut Vec<Act>,
-    ) {
-        let zh = self.zh();
-        let r = Rect::from_min_size(pos2(right.x - CTRL_H, right.y - 16.0), Vec2::splat(CTRL_H));
-        let tip = tr(zh, "新建其他类型", "Create something else");
-        let more = ui.icon_button("new-more", r, Icon::ChevronDown, false, tip);
-        let items = || {
-            let item = |i, cn, en, key| MenuItem::new(tr(zh, cn, en)).icon(i).note(key);
-            vec![
-                item(Icon::Plus, "动作", "Action", "Insert"),
-                item(Icon::FolderPlus, "弹出菜单", "Popup menu", "Shift+Insert"),
-                item(
-                    Icon::Separator,
-                    "菜单分隔线",
-                    "Menu separator",
-                    "Alt+Insert",
-                ),
-            ]
-        };
-        if let Some(i) = ui.menu(&more, r, items, None, 224.0) {
-            acts.push(Act::New(
-                target,
-                [New::Action, New::Menu, New::Separator][i],
-            ));
-        }
-        right.x = r.min.x - 6.0;
-        let t = tr(zh, "新建动作", "New action");
-        if ui.button(&mut right, t, Look::Primary, Some(Icon::Plus)) {
-            acts.push(Act::New(target, New::Action));
-        }
-        let left = pos2(right.x, right.y);
-        let sw = (w - 340.0).clamp(160.0, 232.0);
-        let r = Rect::from_min_size(pos2(left.x - sw, left.y - 16.0), vec2(sw, CTRL_H));
-        let filled = !self.actions.search.is_empty();
-        let clear = Rect::from_center_size(pos2(r.max.x - 16.0, r.center().y), Vec2::splat(24.0));
-        if filled {
-            let tip = tr(zh, "清除搜索", "Clear search");
-            if ui
-                .icon_button("clear-search", clear, Icon::Close, false, tip)
-                .clicked
-            {
-                acts.push(Act::ClearSearch);
-            }
-        }
-        let opt = TextOpt {
-            hint: tr(zh, "搜索名称或按键", "Search name or key"),
-            icon: Some(Icon::Search),
-            right: if filled { 20.0 } else { 40.0 },
-            ..Default::default()
-        };
-        let out = ui.text_box("search", r, &mut self.actions.search, opt);
-        if !filled && !out.focused {
-            let c = ui.pal.text_hint;
-            ui.text_right(pos2(r.max.x - 12.0, r.center().y), "Ctrl F", font(11.0), c);
-        }
-        if out.changed {
-            self.refresh_search();
-            ui.redo();
-        }
-        if out.focused && ui.input.take_if(|k| k.vk == vk::ESCAPE).is_some() {
-            self.actions.search.clear();
-            ui.blur();
-        }
-    }
-
-    fn refresh_search(&mut self) {
+    pub(super) fn refresh_search(&mut self) {
         let query = self.actions.search.trim().to_lowercase();
         let st = &mut self.actions;
         if query.is_empty() {
@@ -223,155 +143,42 @@ impl App {
         }
     }
 
-    fn profile_controls(&mut self, ui: &mut Ui, left: Pos2, w: f32, acts: &mut Vec<Act>) {
-        let zh = self.zh();
-        let names: Vec<String> = self
-            .config
-            .profiles
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
-        let options: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
-        let mut sel = self.config.active_profile_idx;
-        // 窄窗口给右侧工具栏让位
-        let dw = (w - 380.0).clamp(140.0, 200.0);
-        let r = Rect::from_min_size(pos2(left.x, left.y - 16.0), vec2(dw, CTRL_H));
-        if ui.select("profile", r, &mut sel, &options) {
-            self.config.active_profile_idx = sel;
-            self.select_first();
-            self.persist_and_sync();
-            ui.redo();
+    /// 列表里从上到下的行与层级：搜索时不分应用，平时只看选中的应用和种类。
+    pub(super) fn rows(&self) -> Vec<(&ActionNode, usize)> {
+        let st = &self.actions;
+        let all = flatten_visible(&self.config.active_profile().items, st.cache.as_ref());
+        if st.cache.is_some() {
+            return all;
         }
-        let r = Rect::from_min_size(pos2(r.max.x + 6.0, r.min.y), Vec2::splat(CTRL_H));
-        let tip = tr(zh, "管理配置", "Manage profile");
-        let more = ui.icon_button("profile-menu", r, Icon::More, false, tip);
-        let any = !self.config.active_profile().items.is_empty();
-        let many = names.len() > 1;
-        let items = || {
-            let item = |i, cn, en| MenuItem::new(tr(zh, cn, en)).icon(i);
-            vec![
-                item(Icon::Plus, "新建配置", "New profile"),
-                item(Icon::Pencil, "重命名", "Rename"),
-                item(Icon::Duplicate, "复制为菜单", "Copy as a menu")
-                    .note("Ctrl+Shift+C")
-                    .enabled(any),
-                MenuItem::separator(),
-                item(Icon::Eraser, "清空全部动作", "Remove all actions")
-                    .note("Ctrl+Del")
-                    .enabled(any)
-                    .danger(),
-                item(Icon::Trash, "删除这个配置", "Delete this profile")
-                    .enabled(many)
-                    .danger(),
-            ]
-        };
-        match ui.menu(&more, r, items, None, 248.0) {
-            Some(0) => {
-                let n = tr(zh, "配置", "Profile");
-                self.dialog = Some(Dialog::Profile(ProfileState::new(
-                    format!("{n} {}", names.len() + 1),
-                    false,
-                )));
-            }
-            Some(1) => {
-                let name = self.config.active_profile().name.clone();
-                self.dialog = Some(Dialog::Profile(ProfileState::new(name, true)));
-            }
-            Some(2) => acts.push(Act::CopyProfile),
-            Some(4) => self.confirm = Some(Confirm::DeleteAll),
-            Some(5) => self.confirm = Some(Confirm::DeleteProfile),
-            _ => {}
-        }
+        let mut keep = false;
+        all.into_iter()
+            .filter(|(n, depth)| {
+                if *depth == 0 {
+                    keep = self.config.app_of(n) == st.app && st.filter.admits(n);
+                }
+                keep
+            })
+            .collect()
     }
 
-    /// 选中项的操作，从右往左排。
-    fn toolbar(&mut self, ui: &mut Ui, right: Pos2, target: Option<u64>, acts: &mut Vec<Act>) {
-        let zh = self.zh();
-        let sel = self
-            .actions
-            .selected
-            .and_then(|i| find_node(&self.config.active_profile().items, i))
-            .map(|n| (n.id, n.kind.is_separator()));
-        let has = sel.is_some();
-        let editable = sel.is_some_and(|(_, sep)| !sep);
-        let i = sel.map_or(0, |s| s.0);
-        let paste = self.actions.clip.is_some();
-        let mut x = right.x;
-        for item in [
-            Some((
-                Icon::Trash,
-                has,
-                "删除 (Del)",
-                "Delete (Del)",
-                Act::Delete(i),
-            )),
-            None,
-            Some((
-                Icon::ArrowDown,
-                has,
-                "下移 (Ctrl+↓)",
-                "Move down (Ctrl+Down)",
-                Act::Move(i, 1),
-            )),
-            Some((
-                Icon::ArrowUp,
-                has,
-                "上移 (Ctrl+↑)",
-                "Move up (Ctrl+Up)",
-                Act::Move(i, -1),
-            )),
-            None,
-            Some((
-                Icon::Paste,
-                paste,
-                "粘贴 (Ctrl+V)",
-                "Paste (Ctrl+V)",
-                Act::Paste(target),
-            )),
-            Some((Icon::Cut, has, "剪切 (Ctrl+X)", "Cut (Ctrl+X)", Act::Cut(i))),
-            Some((
-                Icon::Copy,
-                has,
-                "复制 (Ctrl+C)",
-                "Copy (Ctrl+C)",
-                Act::Copy(i),
-            )),
-            None,
-            Some((
-                Icon::Play,
-                editable,
-                "立即执行一次",
-                "Run once now",
-                Act::Run(i),
-            )),
-            Some((
-                Icon::Pencil,
-                editable,
-                "编辑 (Enter)",
-                "Edit (Enter)",
-                Act::Edit(i),
-            )),
-        ] {
-            let Some((icon, on, cn, en, act)) = item else {
-                let line = Rect::from_center_size(pos2(x - 6.5, right.y), vec2(1.0, 16.0));
-                ui.fill(line, 0.0, ui.pal.divider);
-                x -= 15.0;
-                continue;
-            };
-            let r = Rect::from_min_size(pos2(x - CTRL_H, right.y - 16.0), Vec2::splat(CTRL_H));
-            x -= CTRL_H + 2.0;
-            if ui.tool(cn, r, icon, on, tr(zh, cn, en)) {
-                acts.push(act);
-            }
+    /// 选中项被筛掉时，改选看得见的第一项。
+    pub(super) fn keep_selection_visible(&mut self) {
+        let rows = self.rows();
+        let seen = |i: u64| rows.iter().any(|(n, _)| n.id == i);
+        if self.actions.selected.is_some_and(seen) {
+            return;
+        }
+        let first = rows.first().map(|(n, _)| n.id);
+        if self.actions.selected != first {
+            self.actions.selected = first;
+            self.mark_state_dirty();
         }
     }
 
     // ------------------------------------------------------------ 列表
 
-    fn list(&mut self, ui: &mut Ui, card: Rect, acts: &mut Vec<Act>) {
+    pub(super) fn list(&mut self, ui: &mut Ui, view: Rect, acts: &mut Vec<Act>) {
         let zh = self.zh();
-        ui.fill(card, 12.0, ui.pal.card);
-        ui.stroke(card, 12.0, 1.0, ui.pal.border);
         let searching = self.actions.cache.is_some();
         if ui.shortcut(vk::ESCAPE, false, false, false) {
             self.actions.drag = Drag::None;
@@ -385,42 +192,40 @@ impl App {
                 self.actions.drag = Drag::Moving(i);
             }
         }
-        let dragging = match self.actions.drag {
-            Drag::Moving(i) => Some(i),
-            _ => None,
-        };
+        let dragging = self.actions.dragging();
         if dragging.is_some() {
             ui.cursor = Cursor::Grab;
         }
 
-        let items = &self.config.active_profile().items;
-        let nodes = flatten_visible(items, self.actions.cache.as_ref());
+        let mut reveal = std::mem::take(&mut self.actions.reveal);
+        let nodes = self.rows();
         if nodes.is_empty() {
-            let c = card.center() - vec2(0.0, 16.0);
+            let c = view.center() - vec2(0.0, 16.0);
             if searching {
-                let t = tr(zh, "没有匹配的动作", "No matching actions");
-                let d = tr(
-                    zh,
-                    "换个名称、按键或动作类型试试",
-                    "Try another name, key or action type",
-                );
+                let t = tr(zh, "没有匹配的触发器", "No matches");
+                let d = tr(zh, "换个名称或按键试试", "Try another name or key");
                 ui.empty(c, Icon::Search, t, d, None);
             } else {
-                let t = tr(zh, "这个配置还没有动作", "No actions in this profile");
-                let d = tr(
-                    zh,
-                    "给按键或鼠标键指定一件事，例如把 CapsLock 改成 Esc",
-                    "Give a key or mouse button something to do, such as turning CapsLock into Esc",
-                );
-                ui.scoped("empty", |ui| {
-                    if ui.empty(
-                        c,
+                let gesture = self.actions.filter == Filter::Gesture;
+                let (icon, t, d, new) = if gesture {
+                    (
+                        Icon::Gesture,
+                        tr(zh, "还没有鼠标手势", "No mouse gestures yet"),
+                        tr(zh, "按住右键或侧键画出方向", "Hold a button and draw"),
+                        New::Gesture,
+                    )
+                } else {
+                    (
                         Icon::Keyboard,
-                        t,
-                        d,
-                        Some(tr(zh, "新建动作", "New action")),
-                    ) {
-                        acts.push(Act::New(None, New::Action));
+                        tr(zh, "这里还没有触发器", "No triggers here yet"),
+                        tr(zh, "按键、鼠标键都可以", "Any key or mouse button"),
+                        New::Action,
+                    )
+                };
+                let label = tr(zh, "新建触发器", "New trigger");
+                ui.scoped("empty", |ui| {
+                    if ui.empty(c, icon, t, d, Some(label)) {
+                        acts.push(Act::New(None, new));
                     }
                 });
             }
@@ -436,8 +241,6 @@ impl App {
             can_paste: self.actions.clip.is_some(),
             zh,
         };
-        let view = card.shrink(4.0);
-        let mut reveal = std::mem::take(&mut self.actions.reveal);
         let mut pressed = None;
         let mut drop = None;
         let mut menu = None;
@@ -446,11 +249,13 @@ impl App {
             for (node, depth) in &nodes {
                 let h = if node.kind.is_separator() {
                     SEP_H
+                } else if two_lines(node, *depth) {
+                    TALL_H
                 } else {
                     ROW_H
                 };
                 let r = Rect::from_min_size(pos2(top.x, y), vec2(view.width() - 8.0, h));
-                y += h;
+                y += h + 2.0;
                 if reveal && cx.selected == Some(node.id) {
                     reveal = false;
                     ui.reveal_in(r, 8.0);
@@ -471,17 +276,6 @@ impl App {
                     menu = Some(cx.menu(node));
                 }
             }
-            if !searching {
-                let r = Rect::from_min_size(pos2(top.x, y), vec2(view.width() - 8.0, 36.0));
-                y += 36.0;
-                let t = tr(zh, "添加动作", "Add an action");
-                if ui
-                    .list_item("add", r, Some(Icon::Plus), t, "", false)
-                    .clicked
-                {
-                    acts.push(Act::New(None, New::Action));
-                }
-            }
             if let (Some(_), Some(m)) = (dragging, ui.input.mouse) {
                 // 拖到边缘时自动滚动
                 ui.reveal_in(Rect::from_center_size(m, Vec2::ZERO), 28.0);
@@ -495,7 +289,7 @@ impl App {
         let owner = id("action-menu");
         if let Some((items, cmds)) = menu {
             self.actions.menu = cmds;
-            let at = ui.input.mouse.unwrap_or(card.min);
+            let at = ui.input.mouse.unwrap_or(view.min);
             ui.open_popup(
                 owner,
                 Rect::from_min_size(at, Vec2::ZERO),
@@ -522,7 +316,7 @@ impl App {
 
     // ------------------------------------------------------------ 键盘
 
-    fn action_keys(&mut self, ui: &mut Ui, target: Option<u64>, acts: &mut Vec<Act>) {
+    pub(super) fn action_keys(&mut self, ui: &mut Ui, target: Option<u64>, acts: &mut Vec<Act>) {
         let sel = self.actions.selected;
         if ui.shortcut(b'F' as u16, true, false, false) {
             ui.focus_text("search");
@@ -571,10 +365,7 @@ impl App {
         if ui.has_focus() {
             return;
         }
-        let nodes = flatten_visible(
-            &self.config.active_profile().items,
-            self.actions.cache.as_ref(),
-        );
+        let nodes = self.rows();
         let mut at = nodes.iter().position(|(n, _)| Some(n.id) == sel);
         let from = at;
         while ui.shortcut(vk::UP, false, false, false) {
@@ -607,9 +398,33 @@ impl App {
 
     // ------------------------------------------------------------ 命令
 
-    fn act(&mut self, a: Act) {
+    pub(super) fn act(&mut self, a: Act) {
         let zh = self.zh();
         match a {
+            Act::App(app) => self.actions.app = app,
+            Act::Rescope(i, app) => {
+                let items = &mut self.config.active_profile_mut().items;
+                if let Some(n) = find_node_mut(items, i) {
+                    n.condition.scope = scope_of(app);
+                    self.actions.app = app;
+                    self.actions.selected = Some(i);
+                    self.persist_and_sync();
+                }
+            }
+            Act::Step(k) => self.change_step(k),
+            Act::StepOn(k, on) => {
+                let now = self.inspect.as_ref().map_or(0, |i| i.step);
+                self.change_steps(now, |n| {
+                    if let Some(s) = k.checked_sub(1).and_then(|i| n.extra.get_mut(i)) {
+                        s.disabled = !on;
+                    }
+                });
+            }
+            Act::AddStep(kind) => self.change_steps(usize::MAX, |n| n.extra.push(new_step(kind))),
+            Act::SwapStep(to, from) => self.change_steps(to, |n| swap_steps(n, to, from)),
+            Act::DeleteStep(k) => {
+                self.change_steps(k.saturating_sub(1), |n| delete_step(n, k));
+            }
             Act::ClearSearch => self.actions.search.clear(),
             Act::Select(i) => {
                 if self.actions.selected.replace(i) != Some(i) {
@@ -646,7 +461,23 @@ impl App {
                 }
             }
             Act::Move(i, d) => {
-                if move_node(&mut self.config.active_profile_mut().items, i, d) {
+                // 顶层隔着被筛掉的触发器时，要跳到看得见的下一个
+                let roots: Vec<u64> = self
+                    .rows()
+                    .iter()
+                    .filter(|(_, depth)| *depth == 0)
+                    .map(|(n, _)| n.id)
+                    .collect();
+                let at = roots.iter().position(|r| *r == i);
+                let next = at.and_then(|at| at.checked_add_signed(d as isize));
+                let items = &mut self.config.active_profile_mut().items;
+                let moved = match (at, next.and_then(|n| roots.get(n))) {
+                    (None, _) => move_node(items, i, d),
+                    (Some(_), None) => false,
+                    (Some(_), Some(to)) if d < 0 => move_node_to(items, i, *to, DropPos::Before),
+                    (Some(_), Some(to)) => move_node_to(items, i, *to, DropPos::After),
+                };
+                if moved {
                     self.actions.reveal = true;
                     self.persist_and_sync();
                 }
@@ -667,7 +498,31 @@ impl App {
                     ActionKind::default_for_index(1)
                 };
                 let i = self.config.alloc_id();
-                self.editor = Some(Editor::new(i, parent, kind));
+                let mut node = Editor::new(i, parent, kind).node;
+                node.name = match what {
+                    New::Menu => tr(zh, "新菜单", "New menu").into(),
+                    _ => tr(zh, "新触发器", "New trigger").into(),
+                };
+                if parent.is_none() {
+                    node.condition.scope = scope_of(self.actions.app);
+                }
+                if what == New::Gesture {
+                    node.trigger.key = Some(InputKey::MouseRight);
+                    node.trigger.gesture = vec![Dir::Down];
+                }
+                // 筛选着别的种类时，新建的也要看得见
+                self.actions.filter = if what == New::Gesture {
+                    Filter::Gesture
+                } else {
+                    Filter::All
+                };
+                self.actions.search.clear();
+                let gone = (
+                    "目标菜单不存在，没有新建。",
+                    "That menu no longer exists; nothing was added.",
+                );
+                self.place(parent, node, gone);
+                self.show_trigger_tab(parent.is_some());
             }
             Act::Cut(i) => {
                 let name = self.node_name(i);
@@ -700,11 +555,13 @@ impl App {
     }
 
     pub(super) fn select_first(&mut self) {
-        self.actions.selected = self.config.active_profile().items.first().map(|n| n.id);
+        let first = self.config.active_profile().items.first();
+        self.actions.selected = first.map(|n| n.id);
+        self.actions.app = first.and_then(|n| self.config.app_of(n));
         self.mark_state_dirty();
     }
 
-    fn selected_folder(&self) -> Option<u64> {
+    pub(super) fn selected_folder(&self) -> Option<u64> {
         let i = self.actions.selected?;
         let n = find_node(&self.config.active_profile().items, i)?;
         n.kind.is_folder().then_some(i)
@@ -720,7 +577,7 @@ impl App {
         });
         // 选中相邻的一项，便于接着用键盘操作
         let next = {
-            let nodes = flatten_visible(&self.config.active_profile().items, None);
+            let nodes = self.rows();
             let at = nodes.iter().position(|(n, _)| n.id == i);
             at.and_then(|at| {
                 let inside = count_visible(nodes[at].0);
@@ -766,6 +623,7 @@ impl App {
             kind: ActionKind::MenuSeparator,
             children: Vec::new(),
             expanded: false,
+            extra: Vec::new(),
         };
         self.place(
             parent,
@@ -782,6 +640,9 @@ impl App {
             return;
         };
         reassign_single_and_children(&mut node, &mut self.config);
+        if parent.is_none() {
+            node.condition.scope = scope_of(self.actions.app);
+        }
         self.place(
             parent,
             node,
@@ -821,6 +682,7 @@ impl App {
             kind: popup_kind(),
             children,
             expanded: true,
+            extra: Vec::new(),
         });
         let t = tr(
             self.zh(),
@@ -877,7 +739,7 @@ impl Rows<'_> {
         let x = r.min.x + 8.0 + depth as f32 * INDENT;
         let cy = r.center().y;
         let sw = Rect::from_center_size(pos2(r.max.x - 32.0, cy), vec2(42.0, 24.0));
-        let chevron = Rect::from_center_size(pos2(x + 8.0, cy), Vec2::splat(24.0));
+        let chevron = Rect::from_center_size(pos2(x + 6.0, cy), Vec2::splat(24.0));
         let has_chevron = folder && !self.searching;
 
         // 开关与展开箭头各管各的，不算点在行上
@@ -961,37 +823,76 @@ impl Rows<'_> {
     fn contents(&self, ui: &mut Ui, node: &ActionNode, r: Rect, x: f32) {
         let pal = ui.pal;
         let cy = r.center().y;
-        let mut right = r.max.x - 69.0;
-        if node.trigger.key.is_some() {
-            let s = node.trigger.display_summary(&self.mods);
-            let w = ui.keycaps_width(&s);
-            ui.keycaps(pos2(right - w, cy), &s, node.enabled);
-            right -= w + 12.0;
-        }
-        if node.condition.scope != ExceptionScope::Everywhere {
-            let gone = matches!(node.condition.scope, ExceptionScope::Exception(e)
-                if !self.cfg.exceptions.iter().any(|r| r.id == e));
-            let name = self.cfg.exception_name(&node.condition.scope, self.zh);
-            right -= ui.badge(pos2(right, cy), &name, gone) + 12.0;
-        }
-        let (icon, text) = if node.enabled {
+        let right = r.max.x - 64.0;
+        let zh = self.zh;
+        let (icon, fg) = if node.enabled {
             (pal.text_muted, pal.text)
         } else {
             (pal.disabled, pal.text_hint)
         };
-        ui.icon(Icon::for_action(&node.kind), pos2(x + 32.0, cy), 18.0, icon);
-        let f = if node.kind.is_folder() {
-            strong(14.0)
+        // 有展开箭头的才需要给它留位置
+        let x = if node.kind.is_folder() || x > r.min.x + 8.0 {
+            x + 16.0
         } else {
-            font(14.0)
+            x
         };
-        ui.text(
-            pos2(x + 52.0, cy),
-            &node.name,
-            f,
-            text,
-            (right - x - 52.0).max(24.0),
-        );
+        let glyph = if node.kind.is_folder() {
+            Icon::Folder
+        } else if !node.trigger.gesture.is_empty() {
+            Icon::Gesture
+        } else {
+            match node.trigger.key {
+                Some(k) if k.is_mouse() => Icon::Mouse,
+                Some(_) => Icon::Keyboard,
+                None => Icon::for_action(&node.kind),
+            }
+        };
+        ui.icon(glyph, pos2(x + 13.0, cy), 18.0, icon);
+        let x = x + 32.0;
+        let w = (right - x).max(24.0);
+        if !two_lines(node, usize::from(x > r.min.x + 56.0)) {
+            ui.text(pos2(x, cy), &node.name, font(14.0), fg, w);
+            return;
+        }
+        let keys = node.trigger.display_summary(&self.mods);
+        // 手势先写方向：同一个键上往往有好几个，只有方向不同
+        let keys = match keys.split_once(" -> ") {
+            Some((key, dirs)) if !node.trigger.gesture.is_empty() => {
+                format!("{dirs}  {}", key.replace(" Button", ""))
+            }
+            _ => match keys.split_once(" [长按 ") {
+                Some((key, n)) => {
+                    let n = n.trim_end_matches("t]");
+                    if zh {
+                        format!("{key} · 长按 {n} 拍")
+                    } else {
+                        format!("{key} · hold {n} ticks")
+                    }
+                }
+                None => keys,
+            },
+        };
+        let (title, c) = if node.trigger.key.is_none() {
+            (tr(zh, "未设置触发键", "No trigger yet"), pal.warning)
+        } else {
+            (keys.as_str(), fg)
+        };
+        ui.text(pos2(x, cy - 9.0), title, font(14.0), c, w);
+        let mut sub = if node.kind.is_incomplete() && node.extra.is_empty() {
+            tr(zh, "未设置动作", "No action yet").to_owned()
+        } else {
+            node.name.clone()
+        };
+        if !node.extra.is_empty() {
+            sub += &format!(" +{}", node.extra.len());
+        }
+        let missing = matches!(node.condition.scope, ExceptionScope::Exception(_))
+            && self.cfg.app_of(node).is_none();
+        if self.searching || missing {
+            sub += &format!(" · {}", self.cfg.exception_name(&node.condition.scope, zh));
+        }
+        let c = if missing { pal.danger } else { pal.text_hint };
+        ui.text(pos2(x, cy + 10.0), &sub, font(12.0), c, w);
     }
 
     /// 右键菜单：各项与对应的命令。

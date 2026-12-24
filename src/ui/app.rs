@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::actions::ActionsState;
+use super::board::Inspect;
 use super::dialogs::{ProfileState, RuleState, TransferState};
 use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
 use super::options::OptionsState;
 use super::pages::Mods;
+use super::snap_page::SnapEdit;
 use super::state::{ui_state_path, Page, UiPrefs, UiStateFile};
 use super::theme::{mix, Palette};
 use super::tray::{TrayCommand, TrayHandle};
@@ -149,6 +151,13 @@ pub struct App {
     /// 正在改的剪贴板槽位，以及该写盘的时刻。
     pub(super) clip_at: Option<(usize, Instant)>,
     pub(super) editor: Option<Editor>,
+    /// 主界面右侧正在编辑的触发器。
+    pub(super) inspect: Option<Inspect>,
+    /// 右侧的改动该落盘的时刻。
+    pub(super) edit_at: Option<Instant>,
+    /// 例外规则对话框是为正在编辑的触发器打开的。
+    pub(super) rule_for_trigger: bool,
+    pub(super) snap: SnapEdit,
     pub(super) dialog: Option<Dialog>,
     pub(super) confirm: Option<Confirm>,
     /// 这一帧保存条占用的高度，通知要让开它。
@@ -215,6 +224,10 @@ impl App {
             mods: None,
             clip_at: None,
             editor: None,
+            inspect: None,
+            edit_at: None,
+            rule_for_trigger: false,
+            snap: SnapEdit::default(),
             dialog: None,
             confirm: None,
             bar: 0.0,
@@ -226,7 +239,16 @@ impl App {
             .state
             .selected_node_id
             .filter(|i| find_node(items, *i).is_some());
-        app.actions.selected = last.or(items.first().map(|n| n.id));
+        let sel = last.or(items.first().map(|n| n.id));
+        // 选中的可能在菜单里，应用看它最外层的触发器
+        let root = items
+            .iter()
+            .find(|n| find_node(std::slice::from_ref(*n), sel.unwrap_or(0)).is_some());
+        app.actions.app = root.and_then(|n| app.config.app_of(n));
+        app.actions.selected = sel;
+        if !inert {
+            app.apply_snap();
+        }
         app.log(tr(zh, "Dction 已就绪。", "Dction ready.").into());
         if launch.updated {
             let msg = if zh {
@@ -276,6 +298,7 @@ impl App {
                     self.editor = Some(Editor::edit(n.clone(), node_has_parent(items, n.id)));
                 }
             }
+            "action" => self.show_action_tab(),
             "options" => self.page = Page::Options,
             "modifiers" => self.page = Page::Modifiers,
             "exception" => {
@@ -354,6 +377,7 @@ impl App {
 
     pub(super) fn go(&mut self, page: Page) {
         if self.page != page {
+            self.flush_edits();
             self.flush_clipboard();
             self.cancel_capture();
             self.page = page;
@@ -367,20 +391,28 @@ impl App {
         self.cmds.push(Cmd::Pick(p));
     }
 
+    /// 正在用的编辑器：对话框在上面就是它，否则是主界面右侧那个。
+    fn front_editor(&mut self) -> Option<&mut Editor> {
+        match &mut self.editor {
+            Some(e) => Some(e),
+            None => self.inspect.as_mut().map(|i| &mut i.ed),
+        }
+    }
+
     /// 文件对话框的结果。
     pub fn picked(&mut self, p: Pick, path: String) {
         let zh = self.zh();
         match p {
             Pick::LaunchFile | Pick::LaunchFolder => {
                 if let Some(ActionKind::LaunchProgram { path: to, .. }) =
-                    self.editor.as_mut().map(|e| &mut e.node.kind)
+                    self.front_editor().map(|e| &mut e.node.kind)
                 {
                     *to = path;
                 }
             }
             Pick::ShotFolder => {
                 if let Some(ActionKind::MakeScreenshot { folder, .. }) =
-                    self.editor.as_mut().map(|e| &mut e.node.kind)
+                    self.front_editor().map(|e| &mut e.node.kind)
                 {
                     *folder = path;
                 }
@@ -409,7 +441,9 @@ impl App {
 
     /// 正由引擎录入按键：编辑器或修饰键页。
     fn engine_capture(&self) -> bool {
-        self.editor.as_ref().is_some_and(|e| e.capture.is_some())
+        let busy = |e: &Editor| e.capture.is_some();
+        self.editor.as_ref().is_some_and(busy)
+            || self.inspect.as_ref().is_some_and(|i| busy(&i.ed))
             || self.mods.as_ref().is_some_and(|m| m.capture.is_some())
     }
 
@@ -425,6 +459,9 @@ impl App {
         if let Some(e) = &mut self.editor {
             e.capture = None;
         }
+        if let Some(i) = &mut self.inspect {
+            i.ed.capture = None;
+        }
         if let Some(m) = &mut self.mods {
             m.capture = None;
         }
@@ -435,7 +472,7 @@ impl App {
             return self.cancel_capture();
         }
         self.engine.cancel_capture();
-        match &mut self.editor {
+        match self.front_editor() {
             Some(e) if e.capture.is_some() => e.captured(cap),
             _ => {
                 if let Some(m) = &mut self.mods {
@@ -491,7 +528,9 @@ impl App {
 
     pub fn persist_and_sync(&mut self) -> bool {
         self.version += 1;
+        self.edit_at = None;
         self.engine.sync_config(&self.config);
+        self.apply_snap();
         // 测试不碰用户的配置文件
         if cfg!(test) {
             return true;
@@ -511,6 +550,19 @@ impl App {
                 false
             }
         }
+    }
+
+    /// 拖动窗口吸附跟着配置走；暂停时一起停。
+    fn apply_snap(&mut self) {
+        let snap = &self.config.options.snap;
+        self.options.opts.snap = snap.clone();
+        if self.inert || cfg!(test) {
+            return;
+        }
+        crate::snap::apply(&crate::model::SnapOptions {
+            enabled: snap.enabled && !self.config.paused,
+            ..snap.clone()
+        });
     }
 
     pub fn mark_state_dirty(&mut self) {
@@ -563,6 +615,9 @@ impl App {
         if self.clip_at.is_some_and(|c| c.1 <= now) {
             self.flush_clipboard();
         }
+        if self.edit_at.is_some_and(|t| t <= now) {
+            self.flush_edits();
+        }
         if !self.held {
             self.toasts.retain(|t| t.until.is_none_or(|u| u > now));
         }
@@ -575,7 +630,7 @@ impl App {
     pub fn next_deadline(&self) -> Option<Duration> {
         let now = Instant::now();
         // 录入与录制的内容由钩子线程写入，隔一会儿看一次
-        let recording = self.editor.is_some()
+        let recording = (self.editor.is_some() || self.inspect.is_some())
             && self
                 .engine
                 .state
@@ -592,6 +647,7 @@ impl App {
             .chain(self.updates.auto_at)
             .chain(self.dirty_since.map(|t| t + SAVE_DELAY))
             .chain(self.clip_at.map(|c| c.1))
+            .chain(self.edit_at)
             .chain(watch)
             .min()
             .map(|t| t.saturating_duration_since(now) + Duration::from_millis(5))
@@ -840,20 +896,25 @@ impl App {
             ui.pal.text,
             200.0,
         );
-        self.sidebar(
-            ui,
-            Rect::from_min_max(
-                pos2(12.0, TITLEBAR_H + 4.0),
-                pos2(SIDEBAR_W - 12.0, full.max.y - 12.0),
-            ),
-        );
+        let page = self.page;
+        if page == Page::Actions {
+            ui.scoped(page.as_key(), |ui| self.actions_page(ui, full));
+        } else {
+            self.sidebar(
+                ui,
+                Rect::from_min_max(
+                    pos2(12.0, TITLEBAR_H + 4.0),
+                    pos2(SIDEBAR_W - 12.0, full.max.y - 12.0),
+                ),
+            );
+        }
         let area = Rect::from_min_max(
             pos2(SIDEBAR_W + 16.0, TITLEBAR_H + 8.0),
             pos2(full.max.x - 24.0, full.max.y),
         );
-        let page = self.page;
         ui.scoped(page.as_key(), |ui| match page {
-            Page::Actions => self.actions_page(ui, area),
+            Page::Actions => {}
+            Page::Snap => self.snap_page(ui, area),
             Page::Exceptions => self.exceptions_page(ui, area),
             Page::Modifiers => self.modifiers_page(ui, area),
             Page::Clipboard => self.clipboard_page(ui, area),
@@ -910,6 +971,7 @@ impl App {
             (Page::Exceptions, Icon::Shield, self.config.exceptions.len()),
             (Page::Modifiers, Icon::ModifierKey, 0),
             (Page::Clipboard, Icon::Clipboard, clips),
+            (Page::Snap, Icon::Snap, 0),
             (Page::Logs, Icon::Logs, 0),
             (Page::Options, Icon::Sliders, 0),
         ] {
@@ -921,12 +983,7 @@ impl App {
             }
         }
 
-        let (hook_on, hook_err) = self
-            .engine
-            .state
-            .lock()
-            .map(|s| (s.hook_active, s.hook_error.clone()))
-            .unwrap_or((false, None));
+        let (dot, text, hook_err) = self.status(ui);
         let cy = area.max.y - 20.0;
         let pal = ui.pal;
         if let Some(e) = &hook_err {
@@ -940,15 +997,6 @@ impl App {
             ui,
             Rect::from_center_size(pos2(area.min.x + 16.0, cy), Vec2::splat(32.0)),
         );
-        let (dot, text) = if self.config.paused {
-            (pal.warning, tr(zh, "已暂停", "Paused"))
-        } else if hook_err.is_some() {
-            (pal.danger, tr(zh, "监听出错", "Hook error"))
-        } else if hook_on {
-            (pal.success, tr(zh, "监听中", "Listening"))
-        } else {
-            (pal.text_hint, tr(zh, "未监听", "Not listening"))
-        };
         ui.circle(pos2(area.min.x + 42.0, cy), 3.5, dot);
         ui.text(
             pos2(area.min.x + 52.0, cy),
@@ -957,15 +1005,45 @@ impl App {
             pal.text,
             88.0,
         );
+        self.running_switch(ui, pos2(area.max.x, cy));
+    }
+
+    pub(super) fn running_switch(&mut self, ui: &mut Ui, right: Pos2) {
         let mut running = !self.config.paused;
-        let tip = tr(zh, "暂停或恢复全部映射", "Pause or resume all remapping");
-        if ui.switch("running", pos2(area.max.x, cy), &mut running, tip) {
+        let tip = tr(
+            self.zh(),
+            "暂停或恢复全部映射",
+            "Pause or resume all remapping",
+        );
+        if ui.switch("running", right, &mut running, tip) {
             self.config.paused = !running;
             self.persist_and_sync();
         }
     }
 
-    fn app_menu(&mut self, ui: &mut Ui, r: Rect) {
+    /// 监听状态：颜色、文字，以及出错时的原因。
+    pub(super) fn status(&self, ui: &Ui) -> (Color32, &'static str, Option<String>) {
+        let zh = self.zh();
+        let pal = ui.pal;
+        let (on, err) = self
+            .engine
+            .state
+            .lock()
+            .map(|s| (s.hook_active, s.hook_error.clone()))
+            .unwrap_or((false, None));
+        let (dot, text) = if self.config.paused {
+            (pal.warning, tr(zh, "已暂停", "Paused"))
+        } else if err.is_some() {
+            (pal.danger, tr(zh, "监听出错", "Hook error"))
+        } else if on {
+            (pal.success, tr(zh, "监听中", "Listening"))
+        } else {
+            (pal.text_hint, tr(zh, "未监听", "Not listening"))
+        };
+        (dot, text, err)
+    }
+
+    pub(super) fn app_menu(&mut self, ui: &mut Ui, r: Rect) {
         let zh = self.zh();
         let resp = ui.icon_button("menu", r, Icon::More, false, tr(zh, "菜单", "Menu"));
         let items = || {
@@ -1065,6 +1143,7 @@ impl App {
     /// 收进后台：丢掉界面专用的状态并落盘。
     pub fn enter_background(&mut self) {
         self.cancel_capture();
+        self.flush_edits();
         self.flush_clipboard();
         self.logs.shrink_to_fit();
         self.options = OptionsState::new(&self.config);
@@ -1078,6 +1157,10 @@ impl App {
             return;
         }
         self.config.paused = self.engine.is_paused();
+        crate::snap::apply(&crate::model::SnapOptions {
+            enabled: false,
+            ..Default::default()
+        });
         self.save_state();
         let _ = storage::save_config(&self.config);
         self.engine.shutdown();
@@ -1114,6 +1197,7 @@ pub(super) fn app_mark(ui: &mut Ui, c: Pos2, size: f32) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::board::Tab;
     use super::super::theme::ThemeMode;
     use super::super::ui::{testing, vk, KeyPress};
     use super::*;
@@ -1200,6 +1284,7 @@ mod tests {
                 "exceptions",
                 "modifiers",
                 "clipboard",
+                "snap",
                 "logs",
                 "options",
             ] {
@@ -1415,5 +1500,137 @@ mod tests {
         assert_eq!(ids(&a), [10, 13, 14]);
         a.undo();
         assert_eq!(ids(&a), [10, 14]);
+    }
+
+    fn root(a: &App, i: usize) -> &ActionNode {
+        &a.config.active_profile().items[i]
+    }
+
+    #[test]
+    fn looking_at_triggers_changes_nothing() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.active_profile_mut().items[1].auto_name = true;
+        for lang in [UiLanguage::Chinese, UiLanguage::English] {
+            a.config.language = lang;
+            for sel in [10, 11, 12, 13, 14] {
+                for tab in [Tab::Trigger, Tab::Action] {
+                    a.actions.selected = Some(sel);
+                    draw(&mut a, &mut u);
+                    a.inspect.as_mut().unwrap().tab = tab;
+                    draw(&mut a, &mut u);
+                }
+            }
+        }
+        assert_eq!((a.version, a.undo.len()), (0, 0));
+        assert!(a.edit_at.is_none());
+    }
+
+    #[test]
+    fn inline_edits_are_written_back_and_undone_as_one() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for k in [0x41, 0x42] {
+            let ins = a.inspect.as_mut().unwrap();
+            ins.ed.node.trigger.key = Some(InputKey::VirtualKey(k));
+            draw(&mut a, &mut u);
+        }
+        let key = |a: &App| root(a, 1).trigger.key;
+        assert_eq!(key(&a), Some(InputKey::VirtualKey(0x42)));
+        assert!(a.edit_at.is_some());
+        a.go(Page::Logs);
+        assert!(a.edit_at.is_none());
+        a.go(Page::Actions);
+        a.undo();
+        draw(&mut a, &mut u);
+        assert_eq!(key(&a), None);
+        assert_eq!(a.inspect.as_ref().unwrap().ed.node.trigger.key, None);
+        assert!(a.undo.is_empty());
+    }
+
+    #[test]
+    fn every_kind_can_be_edited_inline_in_narrow_and_wide_windows() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(14);
+        draw(&mut a, &mut u);
+        a.inspect.as_mut().unwrap().tab = Tab::Action;
+        for size in [(980, 600), (1800, 1000)] {
+            for i in 0..13 {
+                a.inspect.as_mut().unwrap().ed.switch_kind(i);
+                u.frame(size, 1.0, |ui| a.render(ui)).unwrap();
+                assert_eq!(root(&a, 2).kind.type_index(), i);
+            }
+        }
+    }
+
+    #[test]
+    fn steps_can_be_added_moved_and_removed() {
+        use super::super::actions::Act;
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        let mut go = |a: &mut App, act| {
+            a.act(act);
+            draw(a, &mut u);
+            let n = root(a, 1);
+            let mut v = vec![n.kind.type_index()];
+            v.extend(n.extra.iter().map(|s| s.kind.type_index()));
+            (v, a.inspect.as_ref().unwrap().step)
+        };
+        assert_eq!(go(&mut a, Act::AddStep(7)), (vec![5, 7], 1));
+        assert_eq!(go(&mut a, Act::AddStep(10)), (vec![5, 7, 10], 2));
+        assert_eq!(go(&mut a, Act::SwapStep(1, 2)), (vec![5, 10, 7], 1));
+        assert_eq!(go(&mut a, Act::SwapStep(0, 1)), (vec![10, 5, 7], 0));
+        assert_eq!(go(&mut a, Act::DeleteStep(0)), (vec![5, 7], 0));
+        assert_eq!(go(&mut a, Act::StepOn(1, false)), (vec![5, 7], 0));
+        assert!(root(&a, 1).extra[0].disabled);
+        assert_eq!(go(&mut a, Act::Step(1)), (vec![5, 7], 1));
+        // 编辑的是第二步，主动作不受影响
+        a.inspect.as_mut().unwrap().ed.switch_kind(4);
+        assert_eq!(go(&mut a, Act::Step(1)), (vec![5, 4], 1));
+    }
+
+    #[test]
+    fn new_triggers_land_in_the_selected_app() {
+        use super::super::actions::{Act, New};
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.act(Act::App(Some(50)));
+        draw(&mut a, &mut u);
+        assert!(a.actions.selected.is_none() && a.inspect.is_none());
+        a.act(Act::New(None, New::Gesture));
+        draw(&mut a, &mut u);
+        let n = root(&a, 3).clone();
+        assert_eq!(n.condition.scope, ExceptionScope::Exception(50));
+        assert_eq!(n.trigger.gesture.len(), 1);
+        assert_eq!(a.actions.selected, Some(n.id));
+        // 挪到“所有应用”后跟过去看
+        a.act(Act::Rescope(n.id, None));
+        draw(&mut a, &mut u);
+        assert_eq!((a.actions.app, a.actions.selected), (None, Some(n.id)));
+        assert_eq!(root(&a, 3).condition.scope, ExceptionScope::Everywhere);
+    }
+
+    #[test]
+    fn taking_the_left_button_is_switched_off_first() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        assert!(root(&a, 1).enabled);
+        let ins = a.inspect.as_mut().unwrap();
+        ins.ed.node.trigger.key = Some(InputKey::MouseLeft);
+        draw(&mut a, &mut u);
+        assert!(!root(&a, 1).enabled);
+    }
+
+    #[test]
+    fn unpacking_a_menu_keeps_each_child_once() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        draw(&mut a, &mut u);
+        a.inspect.as_mut().unwrap().ed.switch_kind(7);
+        draw(&mut a, &mut u);
+        assert_eq!(ids(&a), [10, 11, 12, 13, 14]);
+        assert!(root(&a, 0).children.is_empty());
+        a.undo();
+        assert_eq!(ids(&a), [10, 13, 14]);
     }
 }

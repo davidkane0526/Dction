@@ -39,6 +39,7 @@ pub enum Page {
     Exceptions,
     Modifiers,
     Clipboard,
+    Snap,
     Logs,
     Options,
 }
@@ -49,6 +50,7 @@ impl Page {
             "exceptions" => Page::Exceptions,
             "modifiers" => Page::Modifiers,
             "clipboard" => Page::Clipboard,
+            "snap" => Page::Snap,
             "logs" => Page::Logs,
             "options" => Page::Options,
             _ => Page::Actions,
@@ -60,20 +62,23 @@ impl Page {
             Page::Exceptions => "exceptions",
             Page::Modifiers => "modifiers",
             Page::Clipboard => "clipboard",
+            Page::Snap => "snap",
             Page::Logs => "logs",
             Page::Options => "options",
         }
     }
     pub fn title(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Page::Actions, true) => "动作",
-            (Page::Actions, false) => "Actions",
+            (Page::Actions, true) => "触发器",
+            (Page::Actions, false) => "Triggers",
             (Page::Exceptions, true) => "例外规则",
             (Page::Exceptions, false) => "Exceptions",
             (Page::Modifiers, true) => "自定义修饰键",
             (Page::Modifiers, false) => "Modifiers",
             (Page::Clipboard, true) => "扩展剪贴板",
             (Page::Clipboard, false) => "Clipboard",
+            (Page::Snap, true) => "窗口吸附",
+            (Page::Snap, false) => "Window snapping",
             (Page::Logs, true) => "日志",
             (Page::Logs, false) => "Logs",
             (Page::Options, true) => "选项",

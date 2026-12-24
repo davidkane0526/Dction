@@ -731,6 +731,7 @@ mod tests {
             kind,
             children,
             expanded: false,
+            extra: Vec::new(),
         }
     }
 

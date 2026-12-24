@@ -1611,7 +1611,13 @@ impl Ui {
             }
             rows.y += 1.0;
         }
-        let tw = (rows.w - reserve - 16.0).max(96.0);
+        // 太窄时控件挪到标题下面，否则文字会被挤成一列
+        let stack = reserve > 100.0 && rows.w - reserve < 126.0;
+        let tw = if stack {
+            rows.w
+        } else {
+            (rows.w - reserve - 16.0).max(96.0)
+        };
         let t = self.g.layout(title, font(14.0), tw, true);
         let d = if desc.is_empty() {
             None
@@ -1620,17 +1626,29 @@ impl Ui {
         };
         let th = t.as_ref().map_or(0.0, |t| t.h);
         let text_h = th + d.as_ref().map_or(0.0, |d| d.h + 3.0);
-        let h = (text_h + 24.0).max(52.0);
-        let y = rows.y + (h - text_h) / 2.0;
+        let h = if stack {
+            text_h + CTRL_H + 32.0
+        } else {
+            (text_h + 24.0).max(52.0)
+        };
+        let y = if stack {
+            rows.y + 12.0
+        } else {
+            rows.y + (h - text_h) / 2.0
+        };
         if let Some(t) = t {
             self.draw(&t, pos2(rows.x, y), self.pal.text);
         }
         if let Some(d) = d {
             self.draw(&d, pos2(rows.x, y + th + 3.0), self.pal.text_hint);
         }
-        let mid = pos2(rows.x + rows.w, rows.y + h / 2.0);
+        let cy = if stack {
+            rows.y + h - 12.0 - CTRL_H / 2.0
+        } else {
+            rows.y + h / 2.0
+        };
         rows.y += h;
-        mid
+        pos2(rows.x + rows.w, cy)
     }
 
     pub fn switch_row(&mut self, rows: &mut Rows, title: &str, desc: &str, on: &mut bool) -> bool {

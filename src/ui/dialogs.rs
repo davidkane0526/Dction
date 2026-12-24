@@ -620,8 +620,15 @@ impl App {
                     let i = st.rule.id;
                     self.put_rule(st.rule.clone());
                     // 编辑器里新建或编辑的规则直接用作这个动作的范围
+                    let scope = ExceptionScope::Exception(i);
                     if let Some(ed) = &mut self.editor {
-                        ed.node.condition.scope = ExceptionScope::Exception(i);
+                        ed.node.condition.scope = scope;
+                    } else if self.rule_for_trigger {
+                        if let Some(ins) = &mut self.inspect {
+                            ins.ed.node.condition.scope = scope;
+                        }
+                    } else {
+                        self.actions.app = Some(i);
                     }
                     self.persist_and_sync();
                     true

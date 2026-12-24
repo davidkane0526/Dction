@@ -89,6 +89,11 @@ impl InputKey {
         self.is_mouse() && !self.is_mouse_wheel()
     }
 
+    /// 能按住它画手势的鼠标键。左键要用来点选和拖动，不参与。
+    pub fn can_draw_gesture(self) -> bool {
+        self.is_mouse_button() && self != InputKey::MouseLeft
+    }
+
     /// 是否为标准修饰键（Alt / Ctrl / Shift / Win，含左右与通用码）
     pub fn is_standard_modifier(self) -> bool {
         match self {

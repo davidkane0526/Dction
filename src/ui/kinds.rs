@@ -1,6 +1,6 @@
 //! 动作编辑器里 13 种类型各自的参数。
 
-use emath::{pos2, vec2, Rect, Vec2};
+use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::app::Pick;
 use super::editor::{well, Ask, Ctx, Editor, Target};
@@ -12,8 +12,8 @@ use super::ui::{Look, MenuItem, Rows, Ui, CTRL_H};
 use crate::keys::vk_name;
 use crate::model::{
     ActionKind, ActiveWindowOp, CornerAnchor, CursorMoveMode, ExtClipboardOp, ImageFormatKind,
-    KmControlKind, MenuPosition, MonitorOp, PasteFormat, PowerOp, ScreenshotSource, SequenceStep,
-    SoundOp, SysCommandKind, WindowShowMode, EXTENDED_CLIPBOARD_SLOTS,
+    KmControlKind, MenuPosition, MonitorOp, PasteFormat, Placement, PowerOp, ScreenshotSource,
+    SequenceStep, SoundOp, SysCommandKind, WindowShowMode, EXTENDED_CLIPBOARD_SLOTS,
 };
 use crate::templates::{expand_templates, preset_templates};
 
@@ -81,6 +81,15 @@ fn choose<T: PartialEq + Copy>(
         ui.redo();
     }
     changed
+}
+
+/// 这一行放不下 `label` 这个复选框时换行。
+fn wrap(ui: &mut Ui, rows: &mut Rows, left: &mut Pos2, label: &str) {
+    let w = ui.g.text_width(label, font(14.0)) + 28.0;
+    if left.x > rows.x && left.x + w > rows.x + rows.w {
+        rows.y += CTRL_H;
+        *left = pos2(rows.x, left.y + CTRL_H);
+    }
 }
 
 fn toggle(ui: &mut Ui, rows: &mut Rows, title: &str, desc: &str, on: &mut bool) {
@@ -488,7 +497,11 @@ impl Ctx<'_> {
             let (w, h) = (tr(zh, "宽", "Width"), tr(zh, "高", "Height"));
             let at = pair(ui, &mut sub, (w, resize_w), (h, resize_h), (16, 16000));
             let t = tr(zh, "保持宽高比", "Keep aspect ratio");
-            ui.checkbox(at + vec2(4.0, 0.0), keep_aspect, t);
+            let mut at = at + vec2(4.0, 0.0);
+            sub.y -= 12.0;
+            wrap(ui, &mut sub, &mut at, t);
+            sub.y += 12.0;
+            ui.checkbox(at, keep_aspect, t);
         }
         let t = tr(zh, "复制到剪贴板", "Copy to clipboard");
         toggle(ui, &mut sub, t, "", save_to_clipboard);
@@ -564,6 +577,10 @@ impl Ctx<'_> {
             ui.redo();
         }
         left.x += w + 16.0;
+        if *include_counter && left.x + 110.0 > rows.x + rows.w {
+            rows.y += CTRL_H + 4.0;
+            left = pos2(rows.x, left.y + CTRL_H + 4.0);
+        }
         if *include_counter {
             ui.int("counter", &mut left, counter, (0, 999_999), "");
         }
@@ -691,7 +708,23 @@ impl Ctx<'_> {
                 height,
                 redraw,
             } => {
+                let place = match op {
+                    ActiveWindowOp::Place(p) => *p,
+                    _ => Placement::default(),
+                };
                 let options = [
+                    (
+                        ActiveWindowOp::Place(place),
+                        tr(zh, "摆到屏幕的某一块", "Snap to part of the screen"),
+                    ),
+                    (
+                        ActiveWindowOp::NextMonitor,
+                        tr(zh, "移到下一块屏幕", "Move to next display"),
+                    ),
+                    (
+                        ActiveWindowOp::ToggleTopmost,
+                        tr(zh, "切换置顶", "Toggle always on top"),
+                    ),
                     (ActiveWindowOp::Close, tr(zh, "关闭", "Close")),
                     (ActiveWindowOp::Minimize, tr(zh, "最小化", "Minimize")),
                     (ActiveWindowOp::Maximize, tr(zh, "最大化", "Maximize")),
@@ -717,6 +750,10 @@ impl Ctx<'_> {
                     ),
                 ];
                 choose(ui, &mut sub, title, op, &options);
+                if let ActiveWindowOp::Place(p) = op {
+                    let all: Vec<_> = Placement::ALL.iter().map(|p| (*p, p.name(zh))).collect();
+                    choose(ui, &mut sub, tr(zh, "位置", "Position"), p, &all);
+                }
                 if matches!(
                     op,
                     ActiveWindowOp::Move | ActiveWindowOp::Resize | ActiveWindowOp::MoveAndResize
@@ -825,7 +862,14 @@ impl Ctx<'_> {
             } else {
                 format!("Recording, {n} steps so far")
             };
-            ui.text(left, &t, font(12.0), ui.pal.danger, 280.0);
+            let c = ui.pal.danger;
+            ui.text(
+                left,
+                &t,
+                font(12.0),
+                c,
+                (rows.x + rows.w - left.x).max(40.0),
+            );
         }
         rows.y += CTRL_H + 8.0;
 
@@ -840,6 +884,7 @@ impl Ctx<'_> {
                 tr(zh, "录制时按键照常生效", "Let keys through while recording"),
             ),
         ] {
+            wrap(ui, rows, &mut left, t);
             let (changed, w) = ui.checkbox(left, on, t);
             sync |= changed;
             left.x += w + 12.0;
@@ -1084,6 +1129,7 @@ impl Ctx<'_> {
                     (&mut s.up, tr(zh, "松开", "Up")),
                     (&mut s.extended, tr(zh, "扩展键", "Extended")),
                 ] {
+                    wrap(ui, rows, &mut left, t);
                     let (changed, w) = ui.checkbox(left, on, t);
                     left.x += w + 12.0;
                     if changed {
@@ -1108,6 +1154,10 @@ impl Ctx<'_> {
                     let r = slot(left.x, 112.0);
                     ui.select("step-anchor", r, &mut s.anchor, &anchors);
                     left.x = r.max.x + 12.0;
+                }
+                if left.x + 200.0 > rows.x + rows.w {
+                    rows.y += CTRL_H + 8.0;
+                    left = pos2(rows.x, left.y + CTRL_H + 8.0);
                 }
                 ui.labeled_int("X", &mut left, &mut s.x, (-16000, 16000), "");
                 ui.labeled_int("Y", &mut left, &mut s.y, (-16000, 16000), "");

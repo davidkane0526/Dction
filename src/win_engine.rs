@@ -13,6 +13,7 @@
 //! - 合成输入批量 SendInput 并检查插入数；组合键发送前抬起用户物理
 //!   按住的非目标修饰键，发送后按重新采样的物理状态恢复。
 
+use crate::gesture::{Dir, Recognizer};
 use crate::keys::{extended_matches, InputKey, ModifierFlags};
 use crate::model::{
     ActionKind, ActionNode, AppConfig, AppOptions, ConditionSpec, CornerAnchor, CursorMoveMode,
@@ -39,6 +40,8 @@ pub const INJECTED_EXTRA_INFO: usize = 0xFE99;
 const REPLAY_EXTRA_INFO: usize = 0xFE98;
 /// 吞掉的按键最多按这么久；再久就当作漏掉了松开（长按上限为 5 秒）。
 const SWALLOWED_MAX_MS: u64 = 10_000;
+/// 按下后这么久还没开始画，就当作普通的按住。
+const GESTURE_IDLE_MS: u64 = 450;
 const DIRECT_REMAP_EXTRA_INFO: usize = 0xFE95;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[cfg(not(test))]
@@ -577,6 +580,7 @@ struct Candidate {
     second_press: Option<InputKey>,
     long_press: bool,
     long_press_tacts: u32,
+    gesture: Vec<Dir>,
     condition: ConditionSpec,
     ignore_mods: bool,
     is_direct_remap: bool,
@@ -607,15 +611,20 @@ fn collect_candidates(nodes: &[ActionNode], depth: usize, out: &mut Vec<Arc<Cand
         if !n.enabled || n.kind.is_separator() {
             continue;
         }
-        if let Some(trig_key) = n.trigger.key {
-            let ignore_mods = matches!(
-                n.kind,
-                ActionKind::KeyBlocking { full_block: true }
-                    | ActionKind::KeyCombination {
-                        direct_global_remap: true,
-                        ..
-                    }
-            );
+        // 还没填完的动作不占用按键；它的子项照常
+        let ready = !n.kind.is_incomplete() || !n.extra.is_empty();
+        if let Some(trig_key) = n.trigger.key.filter(|_| ready) {
+            // 后面还跟着别的动作时，屏蔽和直接替换都按普通动作执行
+            let single = n.extra.is_empty();
+            let ignore_mods = single
+                && matches!(
+                    n.kind,
+                    ActionKind::KeyBlocking { full_block: true }
+                        | ActionKind::KeyCombination {
+                            direct_global_remap: true,
+                            ..
+                        }
+                );
             out.push(Arc::new(Candidate {
                 node: Arc::new(n.clone()),
                 trigger_key: trig_key,
@@ -624,16 +633,22 @@ fn collect_candidates(nodes: &[ActionNode], depth: usize, out: &mut Vec<Arc<Cand
                 second_press: n.trigger.second_press,
                 long_press: n.trigger.long_press,
                 long_press_tacts: n.trigger.long_press_tacts.clamp(1, 50),
+                gesture: if trig_key.can_draw_gesture() {
+                    n.trigger.gesture.clone()
+                } else {
+                    Vec::new()
+                },
                 condition: n.condition.clone(),
                 ignore_mods,
-                is_direct_remap: matches!(
-                    n.kind,
-                    ActionKind::KeyCombination {
-                        direct_global_remap: true,
-                        ..
-                    }
-                ),
-                is_blocking: matches!(n.kind, ActionKind::KeyBlocking { .. }),
+                is_direct_remap: single
+                    && matches!(
+                        n.kind,
+                        ActionKind::KeyCombination {
+                            direct_global_remap: true,
+                            ..
+                        }
+                    ),
+                is_blocking: single && matches!(n.kind, ActionKind::KeyBlocking { .. }),
                 allow_when_paused: matches!(
                     n.kind,
                     ActionKind::KeyManagerControl {
@@ -727,6 +742,45 @@ struct HoldEntry {
     down_pos: (i32, i32),
 }
 
+/// 按住鼠标键画手势；没画就松开则按单击处理。
+struct GestureEntry {
+    path: Recognizer,
+    candidates: Vec<Arc<Candidate>>,
+    /// 同一个键上的普通动作，没画手势时执行。
+    fallback: Option<Arc<Candidate>>,
+    extended: bool,
+    down_pos: (i32, i32),
+    down_ms: u64,
+}
+
+impl GestureEntry {
+    /// 把吞掉的按下还给系统。
+    fn press(&self, key: InputKey) -> ReplayEvent {
+        ReplayEvent {
+            key,
+            pressed: true,
+            extended: self.extended,
+            pos: Some(self.down_pos),
+            restore_cursor: false,
+        }
+    }
+
+    /// 一直不动时该放手的时刻：有长按动作就到点触发，什么都没有就还给系统，
+    /// 这样按住一会儿再拖仍是普通的拖动。
+    fn due_ms(&self) -> Option<u64> {
+        if self.path.moved() {
+            return None;
+        }
+        match &self.fallback {
+            Some(c) if c.long_press => {
+                Some(self.down_ms + mouse_hold_threshold_ms(c.long_press_tacts))
+            }
+            Some(_) => None,
+            None => Some(self.down_ms + GESTURE_IDLE_MS),
+        }
+    }
+}
+
 struct PendingSecond {
     machine: SecondPressMachine,
     candidates: Vec<Arc<Candidate>>,
@@ -742,6 +796,8 @@ struct Tracker {
     suppressed: HashMap<InputKey, Instant>,
     /// 长按多槽位：每键独立跟踪
     holds: HashMap<InputKey, HoldEntry>,
+    /// 正在画的手势
+    gesture: Option<(InputKey, GestureEntry)>,
     /// 二次按键待定第一键
     pending: Option<PendingSecond>,
     /// 捕获模式下先按下的修饰键（松开未组合 = 捕获纯修饰键）
@@ -810,6 +866,15 @@ enum RepeatPolicy {
     CapPending(usize),
     /// 同一动作排队中或执行中时丢弃新派发（启动程序等）
     Debounce,
+}
+
+fn node_policy(node: &ActionNode) -> RepeatPolicy {
+    if node.extra.is_empty() {
+        repeat_policy(&node.kind)
+    } else {
+        // 一串动作没跑完之前不重复触发
+        RepeatPolicy::Debounce
+    }
 }
 
 fn repeat_policy(kind: &ActionKind) -> RepeatPolicy {
@@ -945,7 +1010,7 @@ impl Shared {
                 .filter(|j| j.node_id == Some(node.id))
                 .count();
             let same_running = inner.running.values().any(|r| r.node_id == Some(node.id));
-            match repeat_policy(&node.kind) {
+            match node_policy(&node) {
                 RepeatPolicy::Debounce if same_queued > 0 || same_running => {
                     return false;
                 }
@@ -1050,7 +1115,7 @@ impl Shared {
     /// 派发一个动作节点：KeyManagerControl 立即执行（Stop 必须能打断
     /// 正在执行的长动作，不能排在它后面），其余进串行队列。
     fn dispatch_node(self: &Arc<Self>, node: Arc<ActionNode>) {
-        if matches!(node.kind, ActionKind::KeyManagerControl { .. }) {
+        if matches!(node.kind, ActionKind::KeyManagerControl { .. }) && node.extra.is_empty() {
             let stop = Arc::new(AtomicBool::new(false));
             execute_action_node(&node, &self.state, &stop);
         } else {
@@ -1100,6 +1165,16 @@ impl Shared {
                     tr.suppressed.insert(key, Instant::now());
                 }
             }
+            if let Some((key, g)) = tr.gesture.take() {
+                if tr.pressed.contains(&key) {
+                    if replay && !g.path.moved() {
+                        tr.passthrough.insert(key);
+                        events.push(g.press(key));
+                    } else {
+                        tr.suppressed.insert(key, Instant::now());
+                    }
+                }
+            }
             if let Some(pending) = tr.pending.take() {
                 if let Some(first) = pending.machine.first_key {
                     if replay {
@@ -1143,6 +1218,7 @@ impl Shared {
             tr.pressed.clear();
             tr.suppressed.clear();
             tr.holds.clear();
+            tr.gesture = None;
             tr.pending = None;
             tr.capture_pending_modifier = None;
             tr.passthrough.clear();
@@ -1547,6 +1623,27 @@ pub fn execute_action_node(
     state: &Arc<Mutex<EngineState>>,
     stop: &Arc<AtomicBool>,
 ) {
+    execute_single(node, state, stop);
+    for step in node.extra.iter().filter(|s| !s.disabled) {
+        if step.delay_ms > 0 {
+            sleep_interruptible(step.delay_ms as u64, stop);
+        }
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let next = ActionNode {
+            id: node.id,
+            enabled: true,
+            name: step.kind.auto_name(&[], true),
+            kind: step.kind.clone(),
+            ..Default::default()
+        };
+        execute_single(&next, state, stop);
+    }
+}
+
+/// 执行节点的主动作，不含后续步骤。
+fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc<AtomicBool>) {
     let shared = shared_for_state(state);
     let (opts, active_profile_idx, profile_names, ext_slots) = match &shared {
         Some(s) => {
@@ -2708,7 +2805,8 @@ mod win_impl {
                 let tr = lock_tracker(shared);
                 let holds = tr.holds.values().filter_map(|h| h.machine.due_ms());
                 let second = tr.pending.as_ref().map(|p| p.machine.deadline_ms);
-                holds.chain(second).min()
+                let gesture = tr.gesture.as_ref().and_then(|(_, g)| g.due_ms());
+                holds.chain(second).chain(gesture).min()
             };
             if self.handle.is_null() || next == self.armed {
                 return;
@@ -2771,6 +2869,25 @@ mod win_impl {
             for entry in tr.holds.values_mut() {
                 if entry.machine.on_tick(now_ms) {
                     fire_nodes.push(entry.node.clone());
+                }
+            }
+            if tr
+                .gesture
+                .as_ref()
+                .and_then(|(_, g)| g.due_ms())
+                .is_some_and(|t| t <= now_ms)
+            {
+                if let Some((key, g)) = tr.gesture.take() {
+                    match &g.fallback {
+                        Some(c) => {
+                            tr.suppressed.insert(key, Instant::now());
+                            fire_nodes.push(c.node.clone());
+                        }
+                        None => {
+                            tr.passthrough.insert(key);
+                            pending_replay.push(g.press(key));
+                        }
+                    }
                 }
             }
             let pending_expired = tr
@@ -2958,14 +3075,16 @@ mod win_impl {
             // 否则正按着的长按会被当成短按。超过时限才当作漏掉了松开。
             let now_ms = monotonic_ms();
             let now = Instant::now();
-            let swallowed = |tr: &Tracker, k: &InputKey| {
-                tr.holds
-                    .get(k)
-                    .is_some_and(|h| now_ms.saturating_sub(h.machine.down_ms) < SWALLOWED_MAX_MS)
-                    || tr.suppressed.get(k).is_some_and(|t| {
+            let swallowed =
+                |tr: &Tracker, k: &InputKey| {
+                    tr.holds.get(k).is_some_and(|h| {
+                        now_ms.saturating_sub(h.machine.down_ms) < SWALLOWED_MAX_MS
+                    }) || tr.gesture.as_ref().is_some_and(|(g, e)| {
+                        g == k && now_ms.saturating_sub(e.down_ms) < SWALLOWED_MAX_MS
+                    }) || tr.suppressed.get(k).is_some_and(|t| {
                         now.duration_since(*t) < Duration::from_millis(SWALLOWED_MAX_MS)
                     })
-            };
+                };
             // pressed 中物理已松开的键：移除；若有长按条目按松开处置
             let stale: Vec<InputKey> = tr
                 .pressed
@@ -2976,6 +3095,9 @@ mod win_impl {
             for key in stale {
                 tr.pressed.remove(&key);
                 tr.passthrough.remove(&key);
+                if tr.gesture.as_ref().is_some_and(|(g, _)| *g == key) {
+                    tr.gesture = None;
+                }
                 if let Some(mut entry) = tr.holds.remove(&key) {
                     match entry.machine.on_up(monotonic_ms()) {
                         HoldRelease::Replay => {
@@ -3204,6 +3326,9 @@ mod win_impl {
         let mut replay: Vec<ReplayEvent> = Vec::new();
         {
             let mut tr = lock_tracker(shared);
+            if let Some((_, g)) = &mut tr.gesture {
+                g.path.push(pos);
+            }
             let drag_key = tr.holds.iter().find_map(|(key, entry)| {
                 if key.is_mouse_button()
                     && !entry.machine.fired
@@ -3581,6 +3706,60 @@ mod win_impl {
         )
     }
 
+    /// 松开手势键：画了就找对应的动作，没画就按单击处理。
+    fn finish_gesture(
+        shared: &Arc<Shared>,
+        snapshot: &ConfigSnapshot,
+        key: InputKey,
+        g: &GestureEntry,
+    ) {
+        if g.path.moved() {
+            let hit = g.path.strokes().and_then(|s| {
+                let ok = |c: &&Arc<Candidate>| !snapshot.paused || c.allow_when_paused;
+                g.candidates.iter().filter(ok).find(|c| c.gesture == s)
+            });
+            if let Some(c) = hit {
+                shared.dispatch_node(c.node.clone());
+            }
+            return;
+        }
+        match &g.fallback {
+            // 长按没按够，和没有普通动作一样，还回一次单击
+            Some(c) if !c.long_press => fire_plain(shared, c),
+            _ => {
+                let down = ReplayEvent {
+                    restore_cursor: true,
+                    ..g.press(key)
+                };
+                let up = ReplayEvent {
+                    pressed: false,
+                    ..g.press(key)
+                };
+                shared.enqueue_replay(vec![down, up]);
+            }
+        }
+    }
+
+    /// 执行一个普通触发的动作。
+    fn fire_plain(shared: &Arc<Shared>, cand: &Candidate) {
+        if cand.is_blocking {
+            return;
+        }
+        match &cand.node.kind {
+            ActionKind::KeyCombination {
+                key: Some(key),
+                modifiers,
+                extended,
+                ..
+            } if cand.is_direct_remap => shared.enqueue_gate_job(JobKind::InjectCombo {
+                key: *key,
+                modifiers: *modifiers,
+                extended: *extended,
+            }),
+            _ => shared.dispatch_node(cand.node.clone()),
+        }
+    }
+
     fn handle_key_up(
         shared: &Arc<Shared>,
         snapshot: &ConfigSnapshot,
@@ -3590,6 +3769,19 @@ mod win_impl {
         injected: bool,
         pos: (i32, i32),
     ) -> bool {
+        let drawn = {
+            let mut tr = lock_tracker(shared);
+            match &tr.gesture {
+                Some((g, _)) if *g == key => tr.gesture.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, mut g)) = drawn {
+            g.path.push(pos);
+            finish_gesture(shared, snapshot, key, &g);
+            return true;
+        }
+
         // 长按松开判定（多槽位按key取）
         let hold = lock_tracker(shared).holds.remove(&key);
         if let Some(mut entry) = hold {
@@ -3846,32 +4038,65 @@ mod win_impl {
 
         // 收集全部命中的二次按键候选（同一第一键可对应多个第二键）
         let mut second_candidates: Vec<Arc<Candidate>> = Vec::new();
-
-        for cand in candidates {
+        let mut hits = |cand: &Candidate| {
             if snapshot.paused && !cand.allow_when_paused {
-                continue;
+                return false;
             }
             if extra_info == DIRECT_REMAP_EXTRA_INFO && cand.is_direct_remap {
-                continue;
+                return false;
             }
-            if extra_info == REPLAY_EXTRA_INFO && cand.long_press {
-                continue;
+            if extra_info == REPLAY_EXTRA_INFO && (cand.long_press || !cand.gesture.is_empty()) {
+                return false;
             }
             if cand.trigger_key != key {
-                continue;
+                return false;
             }
             if !extended_matches(key, cand.extended, extended) {
-                continue;
+                return false;
             }
             if !cand.ignore_mods && cand.modifiers != mods {
-                continue;
+                return false;
             }
             // 条件最后查；前台信息只取一次（缓存命中时零 OpenProcess）
             let fg = fg_cache.get_or_insert_with(get_foreground_info_cached);
-            if !condition_matches(&cand.condition, &snapshot.exceptions, fg.as_ref(), locks) {
+            condition_matches(&cand.condition, &snapshot.exceptions, fg.as_ref(), locks)
+        };
+
+        // 手势优先于同键的普通动作，不论谁排在前面：没画就松开时再执行普通动作
+        if !injected && candidates.iter().any(|c| !c.gesture.is_empty()) {
+            let gestures: Vec<_> = candidates
+                .iter()
+                .filter(|c| !c.gesture.is_empty() && hits(c))
+                .cloned()
+                .collect();
+            if !gestures.is_empty() {
+                let fallback = candidates
+                    .iter()
+                    .find(|c| c.gesture.is_empty() && c.second_press.is_none() && hits(c))
+                    .cloned();
+                let entry = GestureEntry {
+                    path: Recognizer::new(pos),
+                    candidates: gestures,
+                    fallback,
+                    extended,
+                    down_pos: pos,
+                    down_ms: monotonic_ms(),
+                };
+                let mut tr = lock_tracker(shared);
+                // 另一个键的手势画到一半：放弃它，等它松开时吞掉
+                if let Some((old, _)) = tr.gesture.replace((key, entry)) {
+                    if old != key {
+                        tr.suppressed.insert(old, Instant::now());
+                    }
+                }
+                return true;
+            }
+        }
+
+        for cand in candidates {
+            if !cand.gesture.is_empty() || !hits(cand) {
                 continue;
             }
-
             if cand.second_press.is_some() {
                 second_candidates.push(cand.clone());
                 continue;
@@ -3900,7 +4125,7 @@ mod win_impl {
             }
 
             // 普通触发：自动重复按动作类型限流
-            if is_repeat && matches!(repeat_policy(&cand.node.kind), RepeatPolicy::Debounce) {
+            if is_repeat && matches!(node_policy(&cand.node), RepeatPolicy::Debounce) {
                 return true;
             }
             if !key.is_mouse_wheel() {
@@ -4750,6 +4975,9 @@ mod win_impl {
                         return;
                     }
                     match op {
+                        ActiveWindowOp::Place(p) => crate::snap::place(hwnd, *p),
+                        ActiveWindowOp::NextMonitor => crate::snap::next_monitor(hwnd),
+                        ActiveWindowOp::ToggleTopmost => crate::snap::toggle_topmost(hwnd),
                         ActiveWindowOp::Close => {
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }
@@ -5794,6 +6022,110 @@ mod win_impl {
             assert!(late[5] < 115.0, "{late:?}");
         }
 
+        fn button(id: u64, gesture: &[Dir]) -> ActionNode {
+            ActionNode {
+                id,
+                enabled: true,
+                kind: ActionKind::OpenWebPage {
+                    url: "https://a.b".into(),
+                    show_mode: Default::default(),
+                },
+                trigger: crate::model::TriggerSpec {
+                    key: Some(InputKey::MouseX1),
+                    gesture: gesture.to_vec(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+
+        /// 只走到“派发”为止：队列停在工作线程之前，不真的执行。
+        fn gesture_shared(items: Vec<ActionNode>) -> Arc<Shared> {
+            let mut cfg = AppConfig::default();
+            cfg.profiles[0].items = items;
+            let shared = Shared::new(cfg);
+            shared.worker_running.store(true, Ordering::SeqCst);
+            shared
+        }
+
+        fn queued(shared: &Shared) -> Vec<String> {
+            let mut q = shared.dispatch.lock().unwrap();
+            q.queue
+                .drain(..)
+                .map(|j| match j.kind {
+                    JobKind::Action(n) => n.id.to_string(),
+                    JobKind::Replay(ev) => format!("replay{}", ev.len()),
+                    _ => "other".into(),
+                })
+                .collect()
+        }
+
+        fn press_and_draw(shared: &Arc<Shared>, path: &[(i32, i32)]) -> bool {
+            let key = InputKey::MouseX1;
+            let end = *path.last().unwrap();
+            let down = handle_input_event(shared, key, true, false, false, 0, path[0]);
+            for p in &path[1..] {
+                handle_mouse_move(shared, *p);
+            }
+            let up = handle_input_event(shared, key, false, false, false, 0, end);
+            assert_eq!(down, up, "按下和松开必须一起吞或一起放");
+            down
+        }
+
+        #[test]
+        fn gestures_beat_plain_actions_and_fall_back_to_them() {
+            let shared = gesture_shared(vec![
+                button(1, &[]),
+                button(2, &[Dir::Down]),
+                button(3, &[Dir::Down, Dir::Right]),
+            ]);
+            assert!(press_and_draw(&shared, &[(0, 0), (2, 80)]));
+            assert_eq!(queued(&shared), ["2"]);
+            assert!(press_and_draw(&shared, &[(0, 0), (0, 80), (90, 80)]));
+            assert_eq!(queued(&shared), ["3"]);
+            // 没画就是普通动作；画了没有的手势什么都不做
+            assert!(press_and_draw(&shared, &[(0, 0), (3, 3)]));
+            assert_eq!(queued(&shared), ["1"]);
+            assert!(press_and_draw(&shared, &[(0, 0), (0, -80)]));
+            assert!(queued(&shared).is_empty());
+        }
+
+        #[test]
+        fn a_click_without_a_plain_action_is_given_back() {
+            let shared = gesture_shared(vec![button(2, &[Dir::Down])]);
+            assert!(press_and_draw(&shared, &[(0, 0), (3, 3)]));
+            assert_eq!(queued(&shared), ["replay2"]);
+        }
+
+        #[test]
+        fn holding_still_becomes_a_normal_drag() {
+            let shared = gesture_shared(vec![button(2, &[Dir::Down])]);
+            let key = InputKey::MouseX1;
+            assert!(handle_input_event(
+                &shared,
+                key,
+                true,
+                false,
+                false,
+                0,
+                (0, 0)
+            ));
+            fire_due(&shared);
+            assert!(lock_tracker(&shared).gesture.is_some());
+            std::thread::sleep(Duration::from_millis(GESTURE_IDLE_MS + 20));
+            fire_due(&shared);
+            assert_eq!(queued(&shared), ["replay1"]);
+            assert!(!handle_input_event(
+                &shared,
+                key,
+                false,
+                false,
+                false,
+                0,
+                (0, 0)
+            ));
+        }
+
         /// 每秒的对账不能把正按着的长按当成已松开。
         #[test]
         fn reconcile_keeps_a_held_long_press() {
@@ -6096,6 +6428,7 @@ mod tests {
                 kind: ActionKind::KeyBlocking { full_block: false },
                 children: Vec::new(),
                 expanded: false,
+                extra: Vec::new(),
             }),
             trigger_key: trigger.key.unwrap(),
             modifiers: trigger.modifiers,
@@ -6103,6 +6436,7 @@ mod tests {
             second_press: trigger.second_press,
             long_press: trigger.long_press,
             long_press_tacts: trigger.long_press_tacts,
+            gesture: Vec::new(),
             condition: ConditionSpec::default(),
             ignore_mods: false,
             is_direct_remap: false,
@@ -6196,6 +6530,45 @@ mod tests {
             st.push_ui_event(EngineUiEvent::SetPaused(true));
         }
         assert!(st.ui_events.len() <= MAX_UI_EVENTS);
+    }
+
+    #[test]
+    fn steps_run_in_order_and_stop_cuts_the_wait() {
+        let control = |disabled, delay_ms, i: usize| crate::model::ActionStep {
+            disabled,
+            delay_ms,
+            kind: ActionKind::default_for_index(i),
+        };
+        let mut st = EngineState::new(AppConfig::default());
+        st.config.profiles.clear();
+        let state = Arc::new(Mutex::new(st));
+        let node = ActionNode {
+            name: "first".into(),
+            kind: ActionKind::MenuSeparator,
+            extra: vec![
+                control(false, 40, 2),
+                control(true, 0, 2),
+                control(false, 0, 2),
+            ],
+            ..Default::default()
+        };
+        let lines = |state: &Arc<Mutex<EngineState>>| {
+            let mut st = state.lock().unwrap();
+            let n = st
+                .ui_events
+                .iter()
+                .filter(|e| matches!(e, EngineUiEvent::Log(l) if l.contains("执行动作")))
+                .count();
+            st.ui_events.clear();
+            n
+        };
+        lines(&state);
+        let start = Instant::now();
+        execute_action_node(&node, &state, &Arc::new(AtomicBool::new(false)));
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        assert_eq!(lines(&state), 3);
+        execute_action_node(&node, &state, &Arc::new(AtomicBool::new(true)));
+        assert_eq!(lines(&state), 1);
     }
 
     #[test]

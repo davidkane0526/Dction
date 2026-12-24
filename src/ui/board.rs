@@ -1,0 +1,975 @@
+//! 主界面：顶栏加四列——应用、触发器、动作、配置。
+//!
+//! 选中的触发器在右侧直接编辑，改动随手写回配置，停顿片刻后落盘并交给引擎。
+
+use std::time::{Duration, Instant};
+
+use emath::{pos2, vec2, Pos2, Rect, Vec2};
+
+use super::actions::{Act, New};
+use super::app::{App, Confirm, Dialog, Tone};
+use super::dialogs::{ProfileState, RuleState};
+use super::editor::{Ctx, Editor};
+use super::gfx::font;
+use super::icons::Icon;
+use super::state::Page;
+use super::text::TextOpt;
+use super::tr;
+use super::tree::{find_node, node_has_parent, replace_node};
+use super::ui::{id, vk, Look, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
+use super::validate::{takes_left_click, validate_action};
+use super::widgets::Note;
+use crate::model::{
+    ActionKind, ActionNode, ActionStep, ExceptionMode, ExceptionScope, MAX_EXTRA_STEPS,
+};
+
+const GAP: f32 = 8.0;
+const HEAD: f32 = 44.0;
+const FOOT: f32 = 44.0;
+const STEP_H: f32 = 52.0;
+const EDIT_DELAY: Duration = Duration::from_millis(500);
+
+/// 列表只看哪一种触发器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Keyboard,
+    Mouse,
+    Gesture,
+}
+
+impl Filter {
+    /// 还没设触发键的总是显示，否则刚建好就找不到了。
+    pub fn admits(self, n: &ActionNode) -> bool {
+        let Some(key) = n.trigger.key else {
+            return true;
+        };
+        let gesture = !n.trigger.gesture.is_empty();
+        match self {
+            Filter::All => true,
+            Filter::Keyboard => !key.is_mouse(),
+            Filter::Mouse => key.is_mouse() && !gesture,
+            Filter::Gesture => gesture,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Tab {
+    #[default]
+    Trigger,
+    Action,
+}
+
+/// 右侧正在编辑的触发器。
+pub struct Inspect {
+    /// 配置里的样子；对不上时说明别处改过，要重新取。
+    base: ActionNode,
+    /// 0 是主动作，之后是追加的步骤。
+    pub step: usize,
+    pub tab: Tab,
+    /// 编辑第几步，`node.kind` 就是第几步的内容。
+    pub ed: Editor,
+    /// 这次选中以来已经记过一次撤销。
+    noted: bool,
+}
+
+/// 把第 `step` 步换到主动作的位置，再调一次就换回来。
+fn swap_step(n: &mut ActionNode, step: usize) {
+    if let Some(s) = step.checked_sub(1).and_then(|i| n.extra.get_mut(i)) {
+        std::mem::swap(&mut n.kind, &mut s.kind);
+    }
+}
+
+impl Inspect {
+    fn new(base: ActionNode, in_menu: bool, step: usize, tab: Tab) -> Self {
+        let step = step.min(base.extra.len());
+        let mut node = base.clone();
+        swap_step(&mut node, step);
+        Self {
+            base,
+            step,
+            tab,
+            ed: Editor::edit(node, in_menu),
+            noted: false,
+        }
+    }
+
+    /// 编辑后的完整触发器。
+    fn result(&self) -> ActionNode {
+        let mut n = self.ed.node.clone();
+        swap_step(&mut n, self.step);
+        n
+    }
+}
+
+/// 一列：标题在上，操作在下，中间是内容。
+struct Column {
+    card: Rect,
+    head: Pos2,
+    body: Rect,
+    foot: Pos2,
+}
+
+fn column(ui: &mut Ui, r: Rect, title: &str, count: usize) -> Column {
+    let pal = ui.pal;
+    ui.fill(r, 12.0, pal.card);
+    ui.stroke(r, 12.0, 1.0, pal.border);
+    let head = pos2(r.min.x + 16.0, r.min.y + HEAD / 2.0);
+    let w = ui.text(head, title, font(13.0), pal.text_muted, r.width() - 32.0);
+    if count > 0 {
+        let c = pal.text_hint;
+        ui.text(
+            head + vec2(w + 8.0, 0.0),
+            &count.to_string(),
+            font(12.0),
+            c,
+            40.0,
+        );
+    }
+    Column {
+        card: r,
+        head,
+        body: Rect::from_min_max(
+            pos2(r.min.x + 6.0, r.min.y + HEAD),
+            pos2(r.max.x - 6.0, r.max.y - FOOT),
+        ),
+        foot: pos2(r.min.x + 8.0, r.max.y - FOOT / 2.0),
+    }
+}
+
+/// 列底部从左往右的一个小按钮。
+fn foot_tool(ui: &mut Ui, at: &mut Pos2, icon: Icon, on: bool, tip: &str) -> bool {
+    let r = Rect::from_min_size(pos2(at.x, at.y - 16.0), Vec2::splat(CTRL_H));
+    at.x += CTRL_H + 2.0;
+    ui.tool(tip, r, icon, on, tip)
+}
+
+impl App {
+    pub(super) fn actions_page(&mut self, ui: &mut Ui, full: Rect) {
+        self.refresh_search();
+        self.keep_selection_visible();
+        self.sync_inspect();
+        let mut acts = Vec::new();
+        self.topbar(ui, full, &mut acts);
+
+        let area = Rect::from_min_max(
+            pos2(full.min.x + 12.0, full.min.y + 88.0),
+            pos2(full.max.x - 12.0, full.max.y - 12.0),
+        );
+        let w = area.width() - GAP * 3.0;
+        let apps = (w * 0.16).clamp(148.0, 220.0);
+        let steps = (w * 0.2).clamp(188.0, 270.0);
+        let config = (w * 0.34).clamp(340.0, 470.0);
+        let list = w - apps - steps - config;
+        let mut x = area.min.x;
+        let mut next = |w: f32| {
+            let r = Rect::from_min_size(pos2(x, area.min.y), vec2(w, area.height()));
+            x += w + GAP;
+            r
+        };
+        let (apps, list, steps, config) = (next(apps), next(list), next(steps), next(config));
+        ui.scoped("apps", |ui| self.apps(ui, apps, &mut acts));
+        ui.scoped("list", |ui| self.triggers(ui, list, &mut acts));
+        ui.scoped("steps", |ui| self.steps(ui, steps, &mut acts));
+        ui.scoped("config", |ui| self.inspector(ui, config, &mut acts));
+        self.commit_inspect(ui);
+        if !ui.modal_open() {
+            let target = self.selected_folder();
+            self.action_keys(ui, target, &mut acts);
+        }
+        for a in acts {
+            self.act(a);
+            ui.redo();
+        }
+    }
+
+    // ------------------------------------------------------------ 顶栏
+
+    fn topbar(&mut self, ui: &mut Ui, full: Rect, acts: &mut Vec<Act>) {
+        let zh = self.zh();
+        let cy = full.min.y + 60.0;
+        let left = self.profile_controls(ui, pos2(full.min.x + 16.0, cy), acts);
+        let kinds = [
+            (Filter::All, tr(zh, "全部", "All")),
+            (Filter::Keyboard, tr(zh, "键盘", "Keyboard")),
+            (Filter::Mouse, tr(zh, "鼠标", "Mouse")),
+            (Filter::Gesture, tr(zh, "鼠标手势", "Gestures")),
+        ];
+        let at = pos2(left + 14.0, cy);
+        if ui.segmented_left("filter", at, &mut self.actions.filter, &kinds) {
+            ui.redo();
+        }
+
+        let mut right = pos2(full.max.x - 16.0, cy);
+        self.running_switch(ui, right);
+        right.x -= 54.0;
+        let (dot, text, err) = self.status(ui);
+        let w = ui.g.text_width(text, font(12.0));
+        ui.text(
+            pos2(right.x - w, cy),
+            text,
+            font(12.0),
+            ui.pal.text,
+            w + 1.0,
+        );
+        ui.circle(pos2(right.x - w - 10.0, cy), 3.5, dot);
+        if let Some(e) = err {
+            let r = Rect::from_min_max(
+                pos2(right.x - w - 16.0, cy - 12.0),
+                pos2(right.x, cy + 12.0),
+            );
+            let resp = ui.interact(id("hook-error"), r, false);
+            ui.tooltip(&resp, r, &e);
+        }
+        right.x -= w + 28.0;
+        let mut slot = |right: &mut Pos2| {
+            right.x -= CTRL_H;
+            let r = Rect::from_min_size(pos2(right.x, cy - 16.0), Vec2::splat(CTRL_H));
+            right.x -= 2.0;
+            r
+        };
+        let r = slot(&mut right);
+        self.app_menu(ui, r);
+        for (page, icon, tip) in [
+            (Page::Options, Icon::Sliders, tr(zh, "设置", "Settings")),
+            (Page::Snap, Icon::Snap, Page::Snap.title(zh)),
+        ] {
+            let r = slot(&mut right);
+            if ui.icon_button(page.as_key(), r, icon, false, tip).clicked {
+                self.go(page);
+            }
+        }
+        right.x -= 10.0;
+        self.search_box(ui, right, 220.0, acts);
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, right: Pos2, w: f32, acts: &mut Vec<Act>) {
+        let zh = self.zh();
+        let segs = 520.0_f32.min(ui.size.x * 0.52);
+        let w = w.min(right.x - segs).max(110.0);
+        let r = Rect::from_min_size(pos2(right.x - w, right.y - 16.0), vec2(w, CTRL_H));
+        let filled = !self.actions.search.is_empty();
+        let clear = Rect::from_center_size(pos2(r.max.x - 16.0, r.center().y), Vec2::splat(24.0));
+        if filled {
+            let tip = tr(zh, "清除搜索", "Clear search");
+            if ui
+                .icon_button("clear-search", clear, Icon::Close, false, tip)
+                .clicked
+            {
+                acts.push(Act::ClearSearch);
+            }
+        }
+        let opt = TextOpt {
+            hint: tr(zh, "搜索", "Search"),
+            icon: Some(Icon::Search),
+            right: if filled { 20.0 } else { 40.0 },
+            ..Default::default()
+        };
+        let out = ui.text_box("search", r, &mut self.actions.search, opt);
+        if !filled && !out.focused {
+            let c = ui.pal.text_hint;
+            ui.text_right(pos2(r.max.x - 12.0, r.center().y), "Ctrl F", font(11.0), c);
+        }
+        if out.changed {
+            self.refresh_search();
+            ui.redo();
+        }
+        if out.focused && ui.input.take_if(|k| k.vk == vk::ESCAPE).is_some() {
+            self.actions.search.clear();
+            ui.blur();
+        }
+    }
+
+    /// 返回右边缘。
+    fn profile_controls(&mut self, ui: &mut Ui, left: Pos2, acts: &mut Vec<Act>) -> f32 {
+        let zh = self.zh();
+        let names: Vec<String> = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let options: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
+        let mut sel = self.config.active_profile_idx;
+        let r = Rect::from_min_size(pos2(left.x, left.y - 16.0), vec2(160.0, CTRL_H));
+        if ui.select("profile", r, &mut sel, &options) {
+            self.config.active_profile_idx = sel;
+            self.select_first();
+            self.persist_and_sync();
+            ui.redo();
+        }
+        let r = Rect::from_min_size(pos2(r.max.x + 4.0, r.min.y), Vec2::splat(CTRL_H));
+        let tip = tr(zh, "管理配置", "Manage profile");
+        let more = ui.icon_button("profile-menu", r, Icon::More, false, tip);
+        let any = !self.config.active_profile().items.is_empty();
+        let many = names.len() > 1;
+        let items = || {
+            let item = |i, cn, en| MenuItem::new(tr(zh, cn, en)).icon(i);
+            vec![
+                item(Icon::Plus, "新建配置", "New profile"),
+                item(Icon::Pencil, "重命名", "Rename"),
+                item(Icon::Duplicate, "复制为菜单", "Copy as a menu")
+                    .note("Ctrl+Shift+C")
+                    .enabled(any),
+                MenuItem::separator(),
+                item(Icon::Eraser, "清空全部触发器", "Remove all triggers")
+                    .note("Ctrl+Del")
+                    .enabled(any)
+                    .danger(),
+                item(Icon::Trash, "删除这个配置", "Delete this profile")
+                    .enabled(many)
+                    .danger(),
+            ]
+        };
+        match ui.menu(&more, r, items, None, 248.0) {
+            Some(0) => {
+                let n = tr(zh, "配置", "Profile");
+                self.dialog = Some(Dialog::Profile(ProfileState::new(
+                    format!("{n} {}", names.len() + 1),
+                    false,
+                )));
+            }
+            Some(1) => {
+                let name = self.config.active_profile().name.clone();
+                self.dialog = Some(Dialog::Profile(ProfileState::new(name, true)));
+            }
+            Some(2) => acts.push(Act::CopyProfile),
+            Some(4) => self.confirm = Some(Confirm::DeleteAll),
+            Some(5) => self.confirm = Some(Confirm::DeleteProfile),
+            _ => {}
+        }
+        r.max.x
+    }
+
+    // ------------------------------------------------------------ 应用
+
+    fn apps(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
+        let zh = self.zh();
+        let col = column(ui, r, tr(zh, "应用", "Apps"), 0);
+        let filter = self.actions.filter;
+        let items = &self.config.active_profile().items;
+        let count = |app: Option<u64>| {
+            let hit = |n: &&ActionNode| {
+                !n.kind.is_separator() && filter.admits(n) && self.config.app_of(n) == app
+            };
+            items.iter().filter(hit).count()
+        };
+        let mut rows = vec![(None, tr(zh, "所有应用", "All apps").to_owned(), false)];
+        rows.extend(self.config.exceptions.iter().map(|e| {
+            (
+                Some(e.id),
+                app_name(&e.name).to_owned(),
+                e.mode == ExceptionMode::ExceptIn,
+            )
+        }));
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|(app, name, except)| (app, name, except, count(app)))
+            .collect();
+        // 只有顶层的触发器能换应用
+        let dragging = self
+            .actions
+            .dragging()
+            .filter(|i| items.iter().any(|n| n.id == *i));
+        let now = self.actions.app;
+        let mut edit = None;
+        let mut menu = None;
+        ui.scroll_box("list", col.body, |ui, top| {
+            for (i, (app, name, except, n)) in rows.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    top + vec2(0.0, i as f32 * 54.0),
+                    vec2(col.body.width() - 8.0, 52.0),
+                );
+                let n = match (n, zh) {
+                    (0, true) => "没有触发器".to_owned(),
+                    (0, false) => "No triggers".to_owned(),
+                    (n, true) => format!("{n} 个触发器"),
+                    (1, false) => "1 trigger".to_owned(),
+                    (n, false) => format!("{n} triggers"),
+                };
+                let sub = if *except {
+                    format!("{} · {n}", tr(zh, "除此之外", "Except in"))
+                } else {
+                    n
+                };
+                let icon = if app.is_some() {
+                    Icon::Launch
+                } else {
+                    Icon::Web
+                };
+                let resp = ui.list_item(("app", app), r, Some(icon), name, &sub, now == *app);
+                if resp.pressed || resp.right {
+                    acts.push(Act::App(*app));
+                }
+                if resp.double {
+                    edit = *app;
+                }
+                if resp.right && app.is_some() {
+                    menu = *app;
+                }
+                if let Some(d) = dragging.filter(|_| ui.pointer_in(r)) {
+                    ui.stroke(r.shrink(1.0), CTRL_RADIUS, 2.0, ui.pal.accent);
+                    if ui.input.released {
+                        acts.push(Act::Rescope(d, *app));
+                    }
+                }
+            }
+            rows.len() as f32 * 54.0
+        });
+
+        let owner = id("app-menu");
+        if let Some(i) = menu {
+            self.actions.app_menu = Some(i);
+            let at = ui.input.mouse.unwrap_or(r.min);
+            let items = vec![
+                MenuItem::new(tr(zh, "编辑应用规则", "Edit rule")).icon(Icon::Pencil),
+                MenuItem::new(tr(zh, "删除", "Delete"))
+                    .icon(Icon::Trash)
+                    .danger(),
+            ];
+            ui.open_popup(
+                owner,
+                Rect::from_min_size(at, Vec2::ZERO),
+                items,
+                None,
+                200.0,
+            );
+        }
+        let mut delete = None;
+        match (ui.take_pick(owner), self.actions.app_menu) {
+            (Some(0), i) => edit = i,
+            (Some(1), i) => delete = i,
+            _ => {}
+        }
+        let mut at = col.foot;
+        if foot_tool(ui, &mut at, Icon::Plus, true, tr(zh, "添加应用", "Add app")) {
+            self.rule_for_trigger = false;
+            let i = self.config.alloc_id();
+            self.dialog = Some(Dialog::Rule(RuleState::new(i)));
+            ui.redo();
+        }
+        let tip = tr(zh, "编辑应用规则", "Edit rule");
+        if foot_tool(ui, &mut at, Icon::Pencil, now.is_some(), tip) {
+            edit = now;
+        }
+        let tip = tr(zh, "删除应用规则", "Delete rule");
+        if foot_tool(ui, &mut at, Icon::Trash, now.is_some(), tip) {
+            delete = now;
+        }
+        if let Some(i) = delete {
+            self.confirm = Some(Confirm::DeleteRule(i));
+            ui.redo();
+        }
+        let rule = edit.and_then(|i| self.config.exceptions.iter().find(|e| e.id == i));
+        if let Some(rule) = rule.cloned() {
+            self.rule_for_trigger = false;
+            self.dialog = Some(Dialog::Rule(RuleState::edit(rule)));
+            ui.redo();
+        }
+    }
+
+    // ------------------------------------------------------------ 触发器
+
+    fn triggers(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
+        let zh = self.zh();
+        let n = match &self.actions.cache {
+            Some(c) => c.matched.len(),
+            None => {
+                let roots = self.rows();
+                let root = |(n, d): &&(&ActionNode, usize)| *d == 0 && !n.kind.is_separator();
+                roots.iter().filter(root).count()
+            }
+        };
+        let title = if self.actions.cache.is_some() {
+            tr(zh, "搜索结果", "Results")
+        } else {
+            tr(zh, "触发器", "Triggers")
+        };
+        let col = column(ui, r, title, n);
+        self.list(ui, col.body, acts);
+
+        let sel = self
+            .actions
+            .selected
+            .and_then(|i| find_node(&self.config.active_profile().items, i))
+            .map(|n| (n.id, n.kind.is_separator()));
+        let target = self.selected_folder();
+        let i = sel.map_or(0, |s| s.0);
+        let has = sel.is_some();
+        let mut at = col.foot;
+        let plus = Rect::from_min_size(pos2(at.x, at.y - 16.0), Vec2::splat(CTRL_H));
+        at.x += CTRL_H + 2.0;
+        let tip = tr(zh, "新建", "New");
+        let more = ui.icon_button("new", plus, Icon::Plus, false, tip);
+        let inside = target.is_some();
+        let items = || {
+            let item = |i, cn, en, key| MenuItem::new(tr(zh, cn, en)).icon(i).note(key);
+            let mut v = vec![
+                item(
+                    Icon::Keyboard,
+                    "键盘或鼠标触发器",
+                    "Keyboard or mouse trigger",
+                    "",
+                ),
+                item(Icon::Gesture, "鼠标手势", "Mouse gesture", ""),
+                item(Icon::Folder, "弹出菜单", "Popup menu", ""),
+            ];
+            if inside {
+                v.push(MenuItem::separator());
+                v.push(item(
+                    Icon::Plus,
+                    "选中菜单里的动作",
+                    "Action in this menu",
+                    "Insert",
+                ));
+                v.push(item(
+                    Icon::Separator,
+                    "选中菜单里的分隔线",
+                    "Separator in this menu",
+                    "Alt+Insert",
+                ));
+            }
+            v
+        };
+        match ui.menu(&more, plus, items, None, 280.0) {
+            Some(0) => acts.push(Act::New(None, New::Action)),
+            Some(1) => acts.push(Act::New(None, New::Gesture)),
+            Some(2) => acts.push(Act::New(None, New::Menu)),
+            Some(4) => acts.push(Act::New(target, New::Action)),
+            Some(5) => acts.push(Act::New(target, New::Separator)),
+            _ => {}
+        }
+        if foot_tool(
+            ui,
+            &mut at,
+            Icon::Trash,
+            has,
+            tr(zh, "删除 (Del)", "Delete (Del)"),
+        ) {
+            acts.push(Act::Delete(i));
+        }
+        let tip = tr(zh, "复制 (Ctrl+C)", "Copy (Ctrl+C)");
+        if foot_tool(ui, &mut at, Icon::Copy, has, tip) {
+            acts.push(Act::Copy(i));
+        }
+        let paste = self.actions.clip.is_some();
+        let tip = tr(zh, "粘贴 (Ctrl+V)", "Paste (Ctrl+V)");
+        if foot_tool(ui, &mut at, Icon::Paste, paste, tip) {
+            acts.push(Act::Paste(target));
+        }
+    }
+
+    // ------------------------------------------------------------ 动作
+
+    fn steps(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
+        let zh = self.zh();
+        let n = self.inspect.as_ref().map_or(0, |i| i.base.extra.len() + 1);
+        let col = column(ui, r, tr(zh, "依次执行的动作", "Actions, in order"), n);
+        let mods = self.config.user_mod_names();
+        let Some(ins) = &self.inspect else {
+            let t = tr(zh, "先选一个触发器", "Select a trigger");
+            ui.text_center(col.card.center(), t, font(13.0), ui.pal.text_hint);
+            return;
+        };
+        let (node, now) = (ins.result(), ins.step);
+        let on_action = ins.tab == Tab::Action;
+        let owner = node.id;
+        ui.scroll_box("list", col.body, |ui, top| {
+            let w = col.body.width() - 8.0;
+            let pal = ui.pal;
+            for k in 0..=node.extra.len() {
+                let r = Rect::from_min_size(
+                    top + vec2(0.0, k as f32 * (STEP_H + 2.0)),
+                    vec2(w, STEP_H),
+                );
+                let step = k.checked_sub(1).map(|k| &node.extra[k]);
+                let kind = step.map_or(&node.kind, |s| &s.kind);
+                let on = step.is_none_or(|s| !s.disabled);
+                let sw =
+                    Rect::from_center_size(pos2(r.max.x - 30.0, r.center().y), vec2(42.0, 24.0));
+                let resp = if step.is_some() && ui.pointer_in(sw) {
+                    Default::default()
+                } else {
+                    ui.interact(id(("step", owner, k)), r, false)
+                };
+                if resp.pressed {
+                    acts.push(Act::Step(k));
+                }
+                if k == now && on_action {
+                    ui.fill(r, CTRL_RADIUS, pal.selected);
+                } else if ui.pointer_in(r) {
+                    ui.fill(r, CTRL_RADIUS, pal.hover);
+                }
+                let cy = r.center().y;
+                let fg = if on { pal.text } else { pal.text_hint };
+                ui.icon(
+                    Icon::for_action(kind),
+                    pos2(r.min.x + 20.0, cy),
+                    18.0,
+                    pal.text_muted,
+                );
+                let x = r.min.x + 40.0;
+                let right = if step.is_some() {
+                    sw.min.x - 8.0
+                } else {
+                    r.max.x - 10.0
+                };
+                let (name, sub, warn) = if kind.is_incomplete() {
+                    let t = ActionKind::type_name_by_index(kind.type_index(), zh).to_owned();
+                    (t, tr(zh, "还没填完", "Not set up yet").to_owned(), true)
+                } else {
+                    let wait = step.map_or(0, |s| s.delay_ms);
+                    let sub = match (wait, zh) {
+                        (0, _) => ActionKind::type_name_by_index(kind.type_index(), zh).to_owned(),
+                        (ms, true) => format!("等 {ms} 毫秒后执行"),
+                        (ms, false) => format!("After {ms} ms"),
+                    };
+                    (kind.auto_name(&mods, zh), sub, false)
+                };
+                let c = if warn { pal.warning } else { pal.text_hint };
+                ui.text(pos2(x, cy - 9.0), &name, font(14.0), fg, right - x);
+                ui.text(pos2(x, cy + 10.0), &sub, font(12.0), c, right - x);
+                if let Some(s) = step {
+                    let mut v = !s.disabled;
+                    let tip = tr(zh, "启用这一步", "Enable this step");
+                    if ui.quiet_switch(("step-on", k), pos2(sw.max.x, cy), &mut v, tip) {
+                        acts.push(Act::StepOn(k, v));
+                    }
+                }
+            }
+            (node.extra.len() + 1) as f32 * (STEP_H + 2.0)
+        });
+
+        let len = node.extra.len();
+        let mut at = col.foot;
+        let plus = Rect::from_min_size(pos2(at.x, at.y - 16.0), Vec2::splat(CTRL_H));
+        at.x += CTRL_H + 2.0;
+        let tip = tr(zh, "再加一个动作", "Add another action");
+        let more = ui.icon_button("add-step", plus, Icon::Plus, false, tip);
+        let kinds = extra_kinds();
+        let items = || {
+            let item = |i: &usize| {
+                let icon = Icon::for_action(&ActionKind::default_for_index(*i));
+                MenuItem::new(ActionKind::type_name_by_index(*i, zh))
+                    .icon(icon)
+                    .enabled(len < MAX_EXTRA_STEPS)
+            };
+            kinds.iter().map(item).collect()
+        };
+        if let Some(i) = ui.menu(&more, plus, items, None, 248.0) {
+            acts.push(Act::AddStep(kinds[i]));
+        }
+        // 菜单本身带着子项，位置不能换
+        let folder = node.kind.is_folder();
+        let first = usize::from(folder);
+        let can_delete = len > 0 && now >= first;
+        if foot_tool(
+            ui,
+            &mut at,
+            Icon::Trash,
+            can_delete,
+            tr(zh, "删除这一步", "Delete step"),
+        ) {
+            acts.push(Act::DeleteStep(now));
+        }
+        if foot_tool(
+            ui,
+            &mut at,
+            Icon::ArrowUp,
+            now > first,
+            tr(zh, "上移", "Move up"),
+        ) {
+            acts.push(Act::SwapStep(now - 1, now));
+        }
+        let down = now >= first && now < len;
+        if foot_tool(
+            ui,
+            &mut at,
+            Icon::ArrowDown,
+            down,
+            tr(zh, "下移", "Move down"),
+        ) {
+            acts.push(Act::SwapStep(now + 1, now));
+        }
+        let tip = tr(zh, "立即执行一次", "Run once now");
+        if foot_tool(ui, &mut at, Icon::Play, true, tip) {
+            acts.push(Act::Run(owner));
+        }
+    }
+
+    pub(super) fn change_step(&mut self, k: usize) {
+        if self
+            .inspect
+            .as_ref()
+            .is_some_and(|i| i.step == k && i.tab == Tab::Action)
+        {
+            return;
+        }
+        self.change_steps(k, |_| {});
+    }
+
+    /// 选中项直接显示动作页。
+    pub(super) fn show_action_tab(&mut self) {
+        self.sync_inspect();
+        self.change_steps(0, |_| {});
+    }
+
+    /// 刚新建的：先设触发键；菜单里的直接设动作。
+    pub(super) fn show_trigger_tab(&mut self, in_menu: bool) {
+        self.sync_inspect();
+        if let Some(i) = &mut self.inspect {
+            i.step = 0;
+            i.tab = if in_menu { Tab::Action } else { Tab::Trigger };
+        }
+    }
+
+    /// 改动选中触发器的步骤，改完停在第 `at` 步。
+    pub(super) fn change_steps(&mut self, at: usize, f: impl FnOnce(&mut ActionNode)) {
+        let Some(ins) = &mut self.inspect else { return };
+        let mut n = ins.result();
+        f(&mut n);
+        ins.step = at.min(n.extra.len());
+        swap_step(&mut n, ins.step);
+        // 步骤换了位置，各类型留着的草稿不再对得上
+        let in_menu = node_has_parent(&self.config.active_profile().items, n.id);
+        ins.ed.cleanup(&self.engine);
+        ins.ed = Editor::edit(n, in_menu);
+        ins.tab = Tab::Action;
+    }
+
+    // ------------------------------------------------------------ 配置
+
+    fn inspector(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
+        let zh = self.zh();
+        let Some(mut ins) = self.inspect.take() else {
+            column(ui, r, tr(zh, "配置", "Settings"), 0);
+            return;
+        };
+        let col = column(ui, r, "", 0);
+        let tabs = [
+            (Tab::Trigger, tr(zh, "触发器", "Trigger")),
+            (Tab::Action, tr(zh, "动作", "Action")),
+        ];
+        let before = ins.tab;
+        ui.segmented_left("tab", col.head - vec2(4.0, 0.0), &mut ins.tab, &tabs);
+        if ins.tab != before {
+            ins.ed.stop_capture(&self.engine);
+            ui.redo();
+        }
+        let b = Rect::from_min_size(
+            pos2(r.max.x - 8.0 - CTRL_H, col.head.y - 16.0),
+            Vec2::splat(CTRL_H),
+        );
+        let tip = tr(
+            zh,
+            "在大窗口里编辑 (Enter)",
+            "Open in a larger editor (Enter)",
+        );
+        if ui
+            .icon_button("expand", b, Icon::Expand, false, tip)
+            .clicked
+        {
+            acts.push(Act::Edit(ins.base.id));
+        }
+
+        let cx = Ctx {
+            cfg: &self.config,
+            engine: &self.engine,
+            mods: self.config.user_mod_names(),
+            zh,
+        };
+        ins.ed.take_recorded(&self.engine);
+        let view = Rect::from_min_max(
+            pos2(r.min.x + 16.0, r.min.y + HEAD + 4.0),
+            pos2(r.max.x - 6.0, r.max.y - 10.0),
+        );
+        let (step, tab) = (ins.step, ins.tab);
+        let whole = ins.result();
+        ui.scoped((ins.base.id, step, tab), |ui| {
+            ui.scroll_box("detail", view, |ui, top| {
+                let mut rows = Rows::new(top, view.width() - 14.0);
+                let in_menu = node_has_parent(&cx.cfg.active_profile().items, whole.id);
+                let left = takes_left_click(&whole);
+                let note = match validate_action(&ins.ed.node, cx.cfg, in_menu, zh) {
+                    _ if left => Some(
+                        tr(
+                            zh,
+                            "启用后，鼠标左键在所有程序里都不能点击。请加上修饰键，或在左侧选定应用。",
+                            "Once enabled, the left button stops clicking everywhere. Add a modifier or limit it to an app.",
+                        )
+                        .to_owned(),
+                    ),
+                    Ok(w) => (!w.is_empty()).then(|| w.join("\n")),
+                    Err(e) => Some(e),
+                };
+                if let Some(t) = note {
+                    rows.y += ui.banner(rows.at(), rows.w, Note::Warning, &t) + 16.0;
+                }
+                match tab {
+                    Tab::Trigger => cx.trigger_tab(ui, &mut rows, &mut ins.ed),
+                    Tab::Action => {
+                        let kinds = if step > 0 {
+                            extra_kinds()
+                        } else {
+                            (0..13).collect()
+                        };
+                        cx.action_tab(ui, &mut rows, &mut ins.ed, &kinds);
+                        if let Some(s) = step.checked_sub(1).and_then(|k| ins.ed.node.extra.get_mut(k)) {
+                            cx.wait(ui, &mut rows, &mut s.delay_ms);
+                        }
+                    }
+                }
+                rows.y - top.y + 8.0
+            });
+        });
+        let asks = std::mem::take(&mut ins.ed.asks);
+        self.inspect = Some(ins);
+        self.rule_for_trigger |= !asks.is_empty();
+        self.answer(ui, asks);
+    }
+
+    /// 选中项换了，或者别处改过它：重新取一份来编辑。
+    fn sync_inspect(&mut self) {
+        let items = &self.config.active_profile().items;
+        let node = self
+            .actions
+            .selected
+            .and_then(|i| find_node(items, i))
+            .filter(|n| !n.kind.is_separator());
+        if self.inspect.as_ref().map(|i| &i.base) == node {
+            return;
+        }
+        let new = node.map(|n| {
+            let (step, tab) = match &self.inspect {
+                Some(i) if i.base.id == n.id => (i.step, i.tab),
+                Some(i) => (0, i.tab),
+                None => Default::default(),
+            };
+            Inspect::new(n.clone(), node_has_parent(items, n.id), step, tab)
+        });
+        if let Some(mut old) = std::mem::replace(&mut self.inspect, new) {
+            old.ed.cleanup(&self.engine);
+        }
+    }
+
+    /// 把右侧的改动写回配置。
+    pub(super) fn commit_inspect(&mut self, ui: &mut Ui) {
+        let Some(ins) = &mut self.inspect else { return };
+        let mut n = ins.result();
+        // 名字只在内容变了时才重新生成，光是看一眼不改动配置
+        if n.auto_name && (n.kind != ins.base.kind || !ins.base.auto_name) {
+            n.name = n.kind.auto_name(&self.config.user_mod_names(), ui.zh);
+        }
+        if n == ins.base {
+            return;
+        }
+        let left = takes_left_click(&n) && !takes_left_click(&ins.base);
+        if left {
+            n.enabled = false;
+        }
+        let unpacked = !n.kind.is_folder() && !ins.base.children.is_empty();
+        let count = n.children.len();
+        let note = !std::mem::replace(&mut ins.noted, true) || unpacked;
+        let (i, scope) = (n.id, n.condition.scope != ins.base.condition.scope);
+        let zh = self.zh();
+        if note {
+            let name = self.node_name(i);
+            self.push_undo(if zh {
+                format!("修改“{name}”")
+            } else {
+                format!("Edit \"{name}\"")
+            });
+        }
+        replace_node(&mut self.config.active_profile_mut().items, n);
+        let items = &self.config.active_profile().items;
+        let (Some(ins), Some(now)) = (&mut self.inspect, find_node(items, i)) else {
+            return;
+        };
+        ins.base = now.clone();
+        ins.ed.node = now.clone();
+        swap_step(&mut ins.ed.node, ins.step);
+        if scope && !node_has_parent(items, i) {
+            // 换了应用就跟过去，免得从列表里消失
+            self.actions.app = self.config.app_of(now);
+        }
+        self.version += 1;
+        self.edit_at = Some(Instant::now() + EDIT_DELAY);
+        if unpacked {
+            self.toast_undo(if zh {
+                format!("菜单里的 {count} 个动作移到了上一级")
+            } else {
+                format!("{count} action(s) moved out of the menu")
+            });
+        }
+        if left {
+            let t = tr(
+                zh,
+                "这会占用鼠标左键，已先停用",
+                "This takes over the left button, so it was turned off",
+            );
+            self.toast(Tone::Warning, t.into());
+        }
+        ui.redo();
+    }
+
+    /// 把还没落盘的编辑写下去。
+    pub(super) fn flush_edits(&mut self) {
+        if self.edit_at.take().is_some() {
+            self.persist_and_sync();
+        }
+    }
+}
+
+/// 追加的步骤能用的类型：弹出菜单要带子项，屏蔽按键只对触发键有意义。
+fn extra_kinds() -> Vec<usize> {
+    (1..13).filter(|i| *i != 2).collect()
+}
+
+pub(super) fn new_step(kind: usize) -> ActionStep {
+    ActionStep {
+        kind: ActionKind::default_for_index(kind),
+        ..Default::default()
+    }
+}
+
+/// 交换两步的内容；第 0 步不能停用，换到那里就启用。
+pub(super) fn swap_steps(n: &mut ActionNode, a: usize, b: usize) {
+    let (a, b) = (a.min(b), a.max(b));
+    if b == 0 || b > n.extra.len() {
+        return;
+    }
+    if a == 0 {
+        swap_step(n, b);
+        n.extra[b - 1].disabled = false;
+    } else {
+        n.extra.swap(a - 1, b - 1);
+    }
+}
+
+pub(super) fn delete_step(n: &mut ActionNode, at: usize) {
+    if at == 0 && !n.extra.is_empty() {
+        n.kind = n.extra.remove(0).kind;
+    } else if at > 0 && at <= n.extra.len() {
+        n.extra.remove(at - 1);
+    }
+}
+
+/// 自动生成的规则名以“Only in”开头，列里很窄，只留程序名。
+fn app_name(name: &str) -> &str {
+    let s = name
+        .strip_prefix("Only in ")
+        .or(name.strip_prefix("Except "))
+        .unwrap_or(name);
+    if s.is_empty() {
+        name
+    } else {
+        s
+    }
+}
+
+/// 新触发器放在哪个应用下。
+pub(super) fn scope_of(app: Option<u64>) -> ExceptionScope {
+    app.map_or(ExceptionScope::Everywhere, ExceptionScope::Exception)
+}

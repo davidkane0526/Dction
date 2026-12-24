@@ -14,10 +14,11 @@ use super::tr;
 use super::ui::{Look, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use super::validate::validate_action;
 use super::widgets::Note;
+use crate::gesture::{arrows, Dir, MAX_STROKES};
 use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{
     ActionKind, ActionNode, AppConfig, CornerAnchor, CursorMoveMode, ExceptionScope,
-    ScreenModeCondition, TriState,
+    ScreenModeCondition, TriState, MAX_STEP_DELAY_MS,
 };
 use crate::win_engine::{CapturedInput, KeyManagerEngine};
 
@@ -96,6 +97,7 @@ impl Editor {
             kind,
             children: Vec::new(),
             expanded: true,
+            extra: Vec::new(),
         };
         Self {
             is_new: true,
@@ -159,6 +161,21 @@ impl Editor {
         } else {
             self.capture = Some(target);
             engine.start_capture();
+        }
+    }
+
+    pub(super) fn stop_capture(&mut self, engine: &KeyManagerEngine) {
+        if self.capture.take().is_some() {
+            engine.cancel_capture();
+        }
+    }
+
+    /// 录制中的步骤不断流入。
+    pub(super) fn take_recorded(&mut self, engine: &KeyManagerEngine) {
+        if let ActionKind::KeySequence { steps, .. } = &mut self.node.kind {
+            if let Ok(mut st) = engine.state.lock() {
+                steps.append(&mut st.recorded_steps);
+            }
         }
     }
 
@@ -298,6 +315,11 @@ impl App {
                 ui.redo();
             }
         }
+        self.rule_for_trigger = false;
+        self.answer(ui, asks);
+    }
+
+    pub(super) fn answer(&mut self, ui: &mut Ui, asks: Vec<Ask>) {
         for a in asks {
             ui.redo();
             match a {
@@ -319,12 +341,7 @@ impl App {
 impl Ctx<'_> {
     fn show(&self, ui: &mut Ui, ed: &mut Editor) -> Out {
         let zh = self.zh;
-        // 录制中的步骤不断流入
-        if let ActionKind::KeySequence { steps, .. } = &mut ed.node.kind {
-            if let Ok(mut st) = self.engine.state.lock() {
-                steps.append(&mut st.recorded_steps);
-            }
-        }
+        ed.take_recorded(self.engine);
         if ed.node.auto_name {
             ed.node.name = ed.node.kind.auto_name(&self.mods, zh);
         }
@@ -460,6 +477,48 @@ impl Ctx<'_> {
             self.conditions(ui, &mut rows, ed);
             rows.y - top.y + 4.0
         });
+    }
+
+    /// 配置栏里的触发器一页。
+    pub(super) fn trigger_tab(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
+        self.trigger(ui, rows, ed);
+        rows.y += GAP;
+        self.conditions(ui, rows, ed);
+        rows.y += GAP;
+        self.name(ui, rows, ed);
+    }
+
+    /// 配置栏里的动作一页，`kinds` 是可选的类型。
+    pub(super) fn action_tab(
+        &self,
+        ui: &mut Ui,
+        rows: &mut Rows,
+        ed: &mut Editor,
+        kinds: &[usize],
+    ) {
+        let zh = self.zh;
+        rows.y += ui.label(rows.at(), tr(zh, "动作类型", "Action type"));
+        let mut i = ed.node.kind.type_index();
+        let options: Vec<_> = kinds
+            .iter()
+            .map(|k| (*k, ActionKind::type_name_by_index(*k, zh)))
+            .collect();
+        let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+        if ui.select("type", r, &mut i, &options) {
+            ed.switch_kind(i);
+            ui.redo();
+        }
+        rows.y += CTRL_H + GAP;
+        ui.scoped(("kind", i), |ui| self.kind(ui, rows, ed));
+    }
+
+    /// 上一步之后等多久。
+    pub(super) fn wait(&self, ui: &mut Ui, rows: &mut Rows, ms: &mut u32) {
+        let zh = self.zh;
+        rows.y += 8.0;
+        let t = tr(zh, "执行前等待", "Wait before this step");
+        let mut right = ui.row(rows, t, "", 140.0);
+        ui.number("wait", &mut right, ms, MAX_STEP_DELAY_MS, " ms");
     }
 
     fn name(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
@@ -612,6 +671,18 @@ impl Ctx<'_> {
         rows.y += 6.0;
 
         let mut sub = Rows::new(rows.at(), rows.w);
+        if !key.is_some_and(|k| k.can_draw_gesture()) {
+            ed.node.trigger.gesture.clear();
+        } else {
+            self.gesture(ui, &mut sub, ed);
+            if !ed.node.trigger.gesture.is_empty() {
+                // 手势与长按、二次按键不能同时用
+                ed.node.trigger.second_press = None;
+                ed.node.trigger.long_press = false;
+                rows.y = sub.y;
+                return;
+            }
+        }
         let t = tr(zh, "随后再按一个键", "Then press another key");
         let d = tr(
             zh,
@@ -644,7 +715,12 @@ impl Ctx<'_> {
             "按住达到设定拍数后执行，一拍约等于一次键盘重复",
             "Runs after holding for the set number of key repeats",
         );
-        let mut right = ui.row(&mut sub, t, d, 208.0);
+        let reserve = if ed.node.trigger.long_press {
+            208.0
+        } else {
+            48.0
+        };
+        let mut right = ui.row(&mut sub, t, d, reserve);
         let trig = &mut ed.node.trigger;
         if ui.switch("long", right, &mut trig.long_press, "") {
             ui.redo();
@@ -662,6 +738,46 @@ impl Ctx<'_> {
             trig.long_press_tacts = n as u32;
         }
         rows.y = sub.y;
+    }
+
+    /// 按住触发键画出的方向。
+    fn gesture(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
+        let zh = self.zh;
+        let t = tr(zh, "按住并画出方向", "Hold and draw");
+        let d = tr(
+            zh,
+            "点箭头依次加入，松开触发键时执行；不画就还是普通单击",
+            "Add strokes with the arrows. Runs on release; a plain click still works",
+        );
+        let right = ui.row(rows, t, d, 96.0);
+        let g = &mut ed.node.trigger.gesture;
+        if g.is_empty() {
+            let c = ui.pal.text_hint;
+            ui.text_right(right, tr(zh, "未使用", "Off"), font(13.0), c);
+        } else {
+            let r =
+                Rect::from_min_size(pos2(right.x - CTRL_H, right.y - 16.0), Vec2::splat(CTRL_H));
+            let c = ui.pal.accent;
+            ui.text_right(pos2(r.min.x - 6.0, right.y), &arrows(g), strong(16.0), c);
+            let tip = tr(zh, "去掉最后一笔", "Remove last stroke");
+            if ui.tool("undo-stroke", r, Icon::Close, true, tip) {
+                g.pop();
+                ed.recheck();
+                ui.redo();
+                return;
+            }
+        }
+        let chips = Dir::ALL.map(|d| (d.arrow(), false));
+        let (hit, h) = ui.chips("stroke", rows.at(), rows.w, &chips);
+        rows.y += h + 12.0;
+        if let Some(d) = hit.map(|i| Dir::ALL[i]) {
+            // 连着两笔同方向画不出来
+            if g.len() < MAX_STROKES && g.last() != Some(&d) {
+                g.push(d);
+                ed.recheck();
+            }
+            ui.redo();
+        }
     }
 
     fn conditions(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
@@ -684,8 +800,13 @@ impl Ctx<'_> {
         }
 
         let gutter = 16.0;
-        let half = (rows.w - gutter) / 2.0;
-        let (a, b) = (rows.at(), pos2(rows.x + half + gutter, rows.y));
+        let narrow = rows.w < 440.0;
+        let half = if narrow {
+            rows.w
+        } else {
+            (rows.w - gutter) / 2.0
+        };
+        let a = rows.at();
         let h = ui.label(a, tr(zh, "生效范围", "Applies to"));
         let options: Vec<(usize, &str)> = scopes.iter().map(|s| s.1.as_str()).enumerate().collect();
         let mut i = scopes.iter().position(|(s, _)| *s == c.scope).unwrap_or(0);
@@ -729,6 +850,12 @@ impl Ctx<'_> {
             }
         }
 
+        let b = if narrow {
+            rows.y += h + CTRL_H + 12.0;
+            rows.at()
+        } else {
+            pos2(rows.x + half + gutter, rows.y)
+        };
         ui.label(b, tr(zh, "键盘布局", "Keyboard layout"));
         let mut layouts = vec![
             ("", tr(zh, "任意布局", "Any layout")),
@@ -770,8 +897,16 @@ impl Ctx<'_> {
             ),
             (ScreenModeCondition::Windowed, tr(zh, "窗口时", "Windowed")),
         ];
-        let q = (rows.w - gutter * 3.0) / 4.0;
-        let cell = |i: usize| pos2(rows.x + (q + gutter) * i as f32, rows.y);
+        let cols = if narrow { 2 } else { 4 };
+        let q = (rows.w - gutter * (cols - 1) as f32) / cols as f32;
+        let line = h + CTRL_H + 12.0;
+        let (x, y) = (rows.x, rows.y);
+        let cell = |i: usize| {
+            pos2(
+                x + (q + gutter) * (i % cols) as f32,
+                y + line * (i / cols) as f32,
+            )
+        };
         for (i, (name, v)) in [
             ("Caps Lock", &mut c.caps_lock),
             ("Num Lock", &mut c.num_lock),
@@ -787,7 +922,7 @@ impl Ctx<'_> {
         ui.label(cell(3), tr(zh, "前台程序", "Foreground app"));
         let r = Rect::from_min_size(cell(3) + vec2(0.0, h), vec2(q, CTRL_H));
         ui.select("screen", r, &mut c.fullscreen, &screens);
-        rows.y += h + CTRL_H;
+        rows.y += line * (4 / cols) as f32 - 12.0;
     }
 }
 

@@ -199,7 +199,8 @@ pub fn replace_node(nodes: &mut Vec<ActionNode>, updated: ActionNode) -> bool {
                         nodes[i].children = old_children;
                     }
                 } else if was_folder && !old_children.is_empty() {
-                    // 子项移到上一级
+                    // 子项移到上一级，自己身上不再留一份
+                    nodes[i].children.clear();
                     let mut tail: Vec<ActionNode> = nodes.drain(i + 1..).collect();
                     nodes.extend(old_children);
                     nodes.append(&mut tail);
@@ -269,7 +270,12 @@ pub fn move_node(nodes: &mut Vec<ActionNode>, id: u64, delta: i32) -> bool {
 }
 
 /// 拖拽移动：把 src 移到 target 前/后/内部（文件夹）。
-pub fn move_node_to(nodes: &mut Vec<ActionNode>, src_id: u64, target_id: u64, pos: DropPos) -> bool {
+pub fn move_node_to(
+    nodes: &mut Vec<ActionNode>,
+    src_id: u64,
+    target_id: u64,
+    pos: DropPos,
+) -> bool {
     let Some(node) = remove_node(nodes, src_id) else {
         return false;
     };

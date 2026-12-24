@@ -6,6 +6,15 @@ use crate::model::{
     KmControlKind, UserModifier, EXTENDED_CLIPBOARD_SLOTS,
 };
 
+/// 启用后鼠标左键会在所有程序里失灵，不能不声不响地生效。
+pub fn takes_left_click(n: &ActionNode) -> bool {
+    n.trigger.key == Some(InputKey::MouseLeft)
+        && n.trigger.modifiers.is_empty()
+        && n.trigger.second_press.is_none()
+        && !n.trigger.long_press
+        && n.condition.scope == ExceptionScope::Everywhere
+}
+
 /// 校验动作；Ok(warnings) 中 warnings 非空时需用户确认后保存。
 pub fn validate_action(
     node: &ActionNode,
@@ -222,11 +231,7 @@ pub fn validate_action(
     }
 
     // 全局左键重映射警告
-    if node.trigger.key == Some(InputKey::MouseLeft)
-        && node.trigger.modifiers.is_empty()
-        && node.trigger.second_press.is_none()
-        && !node.trigger.long_press
-        && node.condition.scope == ExceptionScope::Everywhere
+    if takes_left_click(node)
         && matches!(
             node.kind,
             ActionKind::KeyCombination { .. } | ActionKind::KeyBlocking { .. }
@@ -251,6 +256,7 @@ pub fn validate_action(
             let same_trigger = other.trigger.key == node.trigger.key
                 && other.trigger.modifiers == node.trigger.modifiers
                 && other.trigger.second_press == node.trigger.second_press
+                && other.trigger.gesture == node.trigger.gesture
                 && other.trigger.long_press == node.trigger.long_press;
             if !same_trigger {
                 continue;

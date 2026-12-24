@@ -1472,6 +1472,7 @@ fn build_trigger_and_condition(
         second_press,
         long_press,
         long_press_tacts,
+        ..Default::default()
     };
     let condition = ConditionSpec {
         scope,
@@ -1795,6 +1796,7 @@ fn apply_profiles(
                 kind,
                 children: Vec::new(),
                 expanded: false,
+                extra: Vec::new(),
             });
             imported_actions += 1;
             profile_imported += 1;

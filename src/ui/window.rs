@@ -54,8 +54,8 @@ const WM_WAKE: u32 = WM_APP + 1;
 const WM_HIDDEN: u32 = WM_APP + 2;
 const WM_FRAME: u32 = WM_APP + 3;
 const TIMER: usize = 1;
-const DEFAULT_SIZE: [f32; 2] = [1060.0, 740.0];
-const MIN_SIZE: [f32; 2] = [820.0, 580.0];
+const DEFAULT_SIZE: [f32; 2] = [1200.0, 760.0];
+const MIN_SIZE: [f32; 2] = [980.0, 600.0];
 const EDGE: f32 = 5.0;
 const RADIUS: f32 = 8.0;
 
