@@ -11,7 +11,7 @@ use super::actions::{Act, New};
 use super::apps::Pic;
 use super::app::{App, Confirm, Dialog, Tone};
 use super::dialogs::{ProfileState, RuleState};
-use super::editor::{Ctx, Editor};
+use super::editor::{new_special, way_name, Ctx, Editor, WAYS};
 use super::gfx::font;
 use super::icons::Icon;
 use super::state::Page;
@@ -21,8 +21,9 @@ use super::tree::{find_node, node_has_parent, replace_node};
 use super::ui::{id, vk, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use super::validate::{takes_left_click, validate_action};
 use super::widgets::Note;
+use crate::flow::Blocks;
 use crate::model::{
-    ActionKind, ActionNode, ActionStep, ExceptionMode, ExceptionScope, MAX_EXTRA_STEPS,
+    ActionKind, ActionNode, ActionStep, ExceptionMode, ExceptionScope, Special, MAX_EXTRA_STEPS,
 };
 
 const GAP: f32 = 8.0;
@@ -44,6 +45,18 @@ pub enum Filter {
 impl Filter {
     /// 还没设触发键的总是显示，否则刚建好就找不到了。
     pub fn admits(self, n: &ActionNode) -> bool {
+        if let Some(s) = &n.trigger.special {
+            return match s {
+                Special::DoubleTap { .. } | Special::Typed { .. } => {
+                    matches!(self, Filter::All | Filter::Keyboard)
+                }
+                Special::Corner { .. } | Special::HoldWheel { .. } => {
+                    matches!(self, Filter::All | Filter::Mouse)
+                }
+                Special::Touch { .. } => matches!(self, Filter::All | Filter::Gesture),
+                Special::External => self == Filter::All,
+            };
+        }
         let Some(key) = n.trigger.key else {
             return true;
         };
@@ -206,7 +219,7 @@ impl App {
             (Filter::All, tr(zh, "全部", "All")),
             (Filter::Keyboard, tr(zh, "键盘", "Keyboard")),
             (Filter::Mouse, tr(zh, "鼠标", "Mouse")),
-            (Filter::Gesture, tr(zh, "鼠标手势", "Gestures")),
+            (Filter::Gesture, tr(zh, "手势", "Gestures")),
         ];
         let at = pos2(left + 14.0, cy);
         let icons = [Icon::Layers, Icon::Keyboard, Icon::Mouse, Icon::Gesture];
@@ -245,7 +258,7 @@ impl App {
             ui.tooltip(&resp, r, &e);
         }
         right.x -= w + 28.0;
-        let mut slot = |right: &mut Pos2| {
+        let slot = |right: &mut Pos2| {
             right.x -= CTRL_H;
             let r = Rect::from_min_size(pos2(right.x, cy - 16.0), Vec2::splat(CTRL_H));
             right.x -= 2.0;
@@ -532,8 +545,12 @@ impl App {
                     "",
                 ),
                 item(Icon::Gesture, "鼠标手势", "Mouse gesture", ""),
-                item(Icon::Folder, "弹出菜单", "Popup menu", ""),
             ];
+            v.extend((1..WAYS).filter_map(|i| {
+                let icon = Icon::for_special(&new_special(i)?);
+                Some(MenuItem::new(way_name(i, zh)).icon(icon))
+            }));
+            v.push(item(Icon::Folder, "弹出菜单", "Popup menu", ""));
             if inside {
                 v.push(MenuItem::separator());
                 v.push(item(
@@ -554,9 +571,11 @@ impl App {
         match ui.menu(&more, plus, items, None, 280.0) {
             Some(0) => acts.push(Act::New(None, New::Action)),
             Some(1) => acts.push(Act::New(None, New::Gesture)),
-            Some(2) => acts.push(Act::New(None, New::Menu)),
-            Some(4) => acts.push(Act::New(target, New::Action)),
-            Some(5) => acts.push(Act::New(target, New::Separator)),
+            // 前两项之后是其余触发方式，再往后隔着一条线
+            Some(i) if i <= WAYS => acts.push(Act::New(None, New::Way(i - 1))),
+            Some(i) if i == WAYS + 1 => acts.push(Act::New(None, New::Menu)),
+            Some(i) if i == WAYS + 3 => acts.push(Act::New(target, New::Action)),
+            Some(i) if i == WAYS + 4 => acts.push(Act::New(target, New::Separator)),
             _ => {}
         }
         if foot_tool(
@@ -594,6 +613,7 @@ impl App {
         let (node, now) = (ins.result(), ins.step);
         let on_action = ins.tab == Tab::Action;
         let owner = node.id;
+        let depth = Blocks::new(&step_kinds(&node)).depth;
         ui.scroll_box("list", col.body, |ui, top| {
             let w = col.body.width() - 8.0;
             let pal = ui.pal;
@@ -628,8 +648,10 @@ impl App {
                     ActionKind::LaunchProgram { path, .. } if !path.trim().is_empty() => Pic::App(path, glyph),
                     _ => Pic::Glyph(glyph),
                 };
-                ui.pic(pic, pos2(r.min.x + 20.0, cy), 22.0, pal.text_muted);
-                let x = r.min.x + 40.0;
+                // 列很窄，缩进到第三层为止
+                let indent = depth[k].min(3) as f32 * 14.0;
+                ui.pic(pic, pos2(r.min.x + 20.0 + indent, cy), 22.0, pal.text_muted);
+                let x = r.min.x + 40.0 + indent;
                 let right = if step.is_some() {
                     sw.min.x - 8.0
                 } else {
@@ -641,6 +663,7 @@ impl App {
                 } else {
                     let wait = step.map_or(0, |s| s.delay_ms);
                     let sub = match (wait, zh) {
+                        (0, _) if kind.is_flow() => flow_note(kind, zh).to_owned(),
                         (0, _) => ActionKind::type_name_by_index(kind.type_index(), zh).to_owned(),
                         (ms, true) => format!("等 {ms} 毫秒后执行"),
                         (ms, false) => format!("After {ms} ms"),
@@ -835,7 +858,7 @@ impl App {
                         let kinds = if step > 0 {
                             extra_kinds()
                         } else {
-                            (0..13).collect()
+                            main_kinds()
                         };
                         cx.action_tab(ui, &mut rows, &mut ins.ed, &kinds);
                         if let Some(s) = step.checked_sub(1).and_then(|k| ins.ed.node.extra.get_mut(k)) {
@@ -946,10 +969,56 @@ impl App {
 
 /// 追加的步骤能用的类型：弹出菜单要带子项，屏蔽按键只对触发键有意义。
 fn extra_kinds() -> Vec<usize> {
-    (1..13).filter(|i| *i != 2).collect()
+    (1..ActionKind::COUNT).filter(|i| *i != 2).collect()
 }
 
-pub(super) fn new_step(kind: usize) -> ActionStep {
+/// 第一个动作能用的类型。
+pub(super) fn main_kinds() -> Vec<usize> {
+    (0..ActionKind::COUNT)
+        .filter(|i| !ActionKind::needs_opening(*i))
+        .collect()
+}
+
+fn step_kinds(n: &ActionNode) -> Vec<&ActionKind> {
+    std::iter::once(&n.kind)
+        .chain(n.extra.iter().map(|s| &s.kind))
+        .collect()
+}
+
+fn flow_note(kind: &ActionKind, zh: bool) -> &'static str {
+    match kind {
+        ActionKind::If { .. } => tr(zh, "成立时执行下面的动作", "Runs the steps below if true"),
+        ActionKind::Else => tr(zh, "不成立时执行下面的动作", "Runs the steps below if not"),
+        ActionKind::Repeat { .. } => tr(zh, "反复执行下面的动作", "Repeats the steps below"),
+        _ => tr(zh, "到这里为止", "The block ends here"),
+    }
+}
+
+impl App {
+    /// 新加的动作放在哪：选中的在“如果”或“重复”里面，就接在它后面，否则放到最后。
+    pub(super) fn step_after(&self) -> usize {
+        let Some(ins) = &self.inspect else { return 1 };
+        let n = ins.result();
+        let blocks = Blocks::new(&step_kinds(&n));
+        let k = ins.step.min(n.extra.len());
+        if blocks.starting(k).is_some() || blocks.depth[k] > 0 || blocks.is_else(k) {
+            k + 1
+        } else {
+            n.extra.len() + 1
+        }
+    }
+}
+
+/// 把新动作放在第 `at` 步；“如果”和“重复”连同“结束”一起加。
+pub(super) fn insert_step(n: &mut ActionNode, at: usize, kind: usize) {
+    let at = at.clamp(1, n.extra.len() + 1) - 1;
+    n.extra.insert(at, new_step(kind));
+    if matches!(kind, 15 | 17) && n.extra.len() < MAX_EXTRA_STEPS {
+        n.extra.insert(at + 1, new_step(18));
+    }
+}
+
+fn new_step(kind: usize) -> ActionStep {
     ActionStep {
         kind: ActionKind::default_for_index(kind),
         ..Default::default()

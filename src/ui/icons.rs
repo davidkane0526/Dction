@@ -1,7 +1,7 @@
 //! 线性图标：路径数据取自 Lucide（ISC License，24×24 网格），运行时解析一次并缓存为折线，
 //! 再以统一线宽 + 圆头线帽描边。不引入 SVG 渲染依赖。
 
-use crate::model::ActionKind;
+use crate::model::{ActionKind, Special};
 use emath::{pos2, vec2, Pos2, Vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -95,9 +95,31 @@ pub enum Icon {
     Steps,
     Browse,
     Keep,
+    // 脚本、流程与触发方式
+    Terminal,
+    Variable,
+    Branch,
+    Otherwise,
+    Repeat,
+    BlockEnd,
+    Touchpad,
+    Corner,
+    Abbrev,
+    Link,
 }
 
 impl Icon {
+    pub fn for_special(s: &Special) -> Icon {
+        match s {
+            Special::DoubleTap { .. } => Icon::ModifierKey,
+            Special::Corner { .. } => Icon::Corner,
+            Special::HoldWheel { .. } => Icon::Mouse,
+            Special::Typed { .. } => Icon::Abbrev,
+            Special::Touch { .. } => Icon::Touchpad,
+            Special::External => Icon::Link,
+        }
+    }
+
     pub fn for_action(kind: &ActionKind) -> Icon {
         match kind {
             ActionKind::PopupMenu { .. } => Icon::Folder,
@@ -114,6 +136,12 @@ impl Icon {
             ActionKind::SystemCommand { .. } => Icon::System,
             ActionKind::KeyManagerControl { .. } => Icon::Control,
             ActionKind::ExtendedClipboard { .. } => Icon::ExtClipboard,
+            ActionKind::RunScript { .. } => Icon::Terminal,
+            ActionKind::SetVariable { .. } => Icon::Variable,
+            ActionKind::If { .. } => Icon::Branch,
+            ActionKind::Else => Icon::Otherwise,
+            ActionKind::Repeat { .. } => Icon::Repeat,
+            ActionKind::End => Icon::BlockEnd,
         }
     }
 }
@@ -122,6 +150,46 @@ impl Icon {
 #[rustfmt::skip]
 fn path_data(icon: Icon) -> &'static str {
     match icon {
+        // lucide: terminal
+        Icon::Terminal => {
+            "M12 19h8 M4 17l6-6-6-6"
+        }
+        // lucide: variable
+        Icon::Variable => {
+            "M8 21s-4-3-4-9 4-9 4-9 M16 3s4 3 4 9-4 9-4 9 M15 9L9 15 M9 9L15 15"
+        }
+        // lucide: git-branch
+        Icon::Branch => {
+            "M15 6a9 9 0 0 0-9 9V3 M15 6a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M3 18a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z"
+        }
+        // lucide: corner-down-right
+        Icon::Otherwise => {
+            "M15 10l5 5-5 5 M4 4v7a4 4 0 0 0 4 4h12"
+        }
+        // lucide: repeat
+        Icon::Repeat => {
+            "M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3"
+        }
+        // lucide: corner-down-left
+        Icon::BlockEnd => {
+            "M20 4v7a4 4 0 0 1-4 4H4 M9 10l-5 5 5 5"
+        }
+        // lucide: touchpad
+        Icon::Touchpad => {
+            "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z M2 14h20 M12 20v-6"
+        }
+        // lucide: square-arrow-up-left
+        Icon::Corner => {
+            "M15 15 9 9 M9 15V9h6 M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z"
+        }
+        // lucide: text-cursor-input
+        Icon::Abbrev => {
+            "M12 20h-1a2 2 0 0 1-2-2 2 2 0 0 1-2 2H6 M13 8h7a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-7 M5 16H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h1 M6 4h1a2 2 0 0 1 2 2 2 2 0 0 1 2-2h1 M9 6v12"
+        }
+        // lucide: link
+        Icon::Link => {
+            "M11 6l1.5-1.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5L18 13 M13 18l-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11 M9 15l6-6"
+        }
         // lucide: layout-grid
         Icon::Apps => {
             "M4 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z M15 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z M15 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z M4 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z"
@@ -692,8 +760,8 @@ mod tests {
 
     #[test]
     fn every_action_icon_parses_inside_the_grid() {
-        for idx in 0..13 {
-            let icon = Icon::for_action(&ActionKind::default_for_index(idx));
+        let kinds = (0..ActionKind::COUNT).map(|i| Icon::for_action(&ActionKind::default_for_index(i)));
+        for icon in kinds.chain([Icon::Corner, Icon::Abbrev, Icon::Touchpad, Icon::Link]) {
             let b = bounds(icon);
             assert!(b.min.x >= 0.9 && b.min.y >= 0.9, "{icon:?} {b:?}");
             assert!(b.max.x <= 23.1 && b.max.y <= 23.1, "{icon:?} {b:?}");

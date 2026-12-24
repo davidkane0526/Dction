@@ -1,4 +1,4 @@
-//! 动作编辑器里 13 种类型各自的参数。
+//! 动作编辑器里各种类型的参数。
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
@@ -13,7 +13,8 @@ use crate::keys::vk_name;
 use crate::model::{
     ActionKind, ActiveWindowOp, CornerAnchor, CursorMoveMode, ExtClipboardOp, ImageFormatKind,
     KmControlKind, MenuPosition, MonitorOp, PasteFormat, Placement, PowerOp, ScreenshotSource,
-    SequenceStep, SoundOp, SysCommandKind, WindowShowMode, EXTENDED_CLIPBOARD_SLOTS,
+    ScriptLang, ScriptOutput, SequenceStep, SoundOp, SysCommandKind, VarOp, WindowShowMode,
+    EXTENDED_CLIPBOARD_SLOTS, MAX_REPEAT, MAX_SCRIPT_S,
 };
 use crate::templates::{expand_templates, preset_templates};
 
@@ -308,6 +309,159 @@ impl Ctx<'_> {
                 let empty = tr(zh, "这个槽位是空的", "This slot is empty");
                 area(ui, rows, "slot-text", &mut s, empty, 3.0, false);
                 rows.y -= 12.0;
+            }
+            ActionKind::RunScript {
+                lang,
+                code,
+                visible,
+                limit_s,
+                output,
+                var,
+            } => {
+                let langs = [ScriptLang::PowerShell, ScriptLang::Batch, ScriptLang::Python]
+                    .map(|l| (l, l.label()));
+                let left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+                ui.name_next(tr(zh, "语言", "Language"));
+                ui.segmented_left("lang", left, lang, &langs, &[]);
+                rows.y += CTRL_H + 10.0;
+                let hint = match lang {
+                    ScriptLang::PowerShell => "Get-Date -Format 'yyyy-MM-dd'",
+                    ScriptLang::Batch => "echo %DATE%",
+                    ScriptLang::Python => "print('hello')",
+                };
+                ui.name_next(tr(zh, "脚本", "Script"));
+                area(ui, rows, "code", code, hint, 9.0, true);
+                rows.y -= 4.0;
+                let (sel, clip, name) = match (*lang, zh) {
+                    (ScriptLang::PowerShell, true) => {
+                        ("$env:DCTION_SELECTION", "$env:DCTION_CLIPBOARD", "${env:DCTION_VAR_名称}")
+                    }
+                    (ScriptLang::PowerShell, false) => {
+                        ("$env:DCTION_SELECTION", "$env:DCTION_CLIPBOARD", "${env:DCTION_VAR_name}")
+                    }
+                    (ScriptLang::Batch, true) => {
+                        ("%DCTION_SELECTION%", "%DCTION_CLIPBOARD%", "%DCTION_VAR_名称%")
+                    }
+                    (ScriptLang::Batch, false) => {
+                        ("%DCTION_SELECTION%", "%DCTION_CLIPBOARD%", "%DCTION_VAR_name%")
+                    }
+                    _ => (
+                        "os.environ['DCTION_SELECTION']",
+                        "os.environ['DCTION_CLIPBOARD']",
+                        "os.environ['DCTION_VAR_…']",
+                    ),
+                };
+                let t = if zh {
+                    format!("选中的文本 {sel}\n剪贴板 {clip}\n变量 {name}")
+                } else {
+                    format!("Selected text {sel}\nClipboard {clip}\nVariable {name}")
+                };
+                rows.y += ui.hint(rows.at(), rows.w, &t) + 8.0;
+                if *lang == ScriptLang::Python {
+                    let t = tr(
+                        zh,
+                        "需要这台电脑装好 Python，并能在命令行里直接运行 python。",
+                        "Needs Python installed and available as \"python\" on the command line.",
+                    );
+                    rows.y += ui.hint(rows.at(), rows.w, t) + 8.0;
+                }
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let outs = [
+                    (ScriptOutput::Ignore, tr(zh, "不使用", "Ignore it")),
+                    (ScriptOutput::Paste, tr(zh, "粘贴到当前位置", "Paste it")),
+                    (ScriptOutput::Clipboard, tr(zh, "放进剪贴板", "Copy to clipboard")),
+                    (ScriptOutput::Variable, tr(zh, "存进变量", "Store in a variable")),
+                ];
+                if *visible {
+                    let t = tr(zh, "脚本的输出", "Script output");
+                    let d = tr(zh, "显示窗口时收不到输出", "Not available while the window is shown");
+                    ui.row(&mut sub, t, d, 0.0);
+                } else {
+                    choose(ui, &mut sub, tr(zh, "脚本的输出", "Script output"), output, &outs);
+                }
+                if *output == ScriptOutput::Variable {
+                    let right = ui.row(&mut sub, tr(zh, "变量名", "Variable name"), "", 256.0);
+                    let r = Rect::from_min_size(
+                        pos2(right.x - 248.0, right.y - CTRL_H / 2.0),
+                        vec2(248.0, CTRL_H),
+                    );
+                    ui.text_box("out-var", r, var, TextOpt::default());
+                }
+                let t = tr(zh, "显示控制台窗口", "Show the console window");
+                toggle(ui, &mut sub, t, "", visible);
+                let t = tr(zh, "最长运行", "Time limit");
+                let d = tr(
+                    zh,
+                    "到时间就结束脚本，0 为不限；运行期间其他动作会排队",
+                    "The script is ended after this; 0 means no limit. Other actions wait meanwhile",
+                );
+                let mut right = ui.row(&mut sub, t, d, 140.0);
+                ui.number("limit", &mut right, limit_s, MAX_SCRIPT_S, tr(zh, " 秒", " s"));
+                rows.y = sub.y;
+            }
+            ActionKind::SetVariable { name, op, value } => {
+                field(ui, rows, tr(zh, "变量名", "Variable name"), name, tr(zh, "例如 计数", "e.g. count"));
+                let left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+                let ops = [
+                    (VarOp::Set, tr(zh, "设为", "Set to")),
+                    (VarOp::Add, tr(zh, "加上", "Add")),
+                    (VarOp::Toggle, tr(zh, "在 1 和 0 之间切换", "Toggle 1 and 0")),
+                ];
+                ui.name_next(tr(zh, "怎么改", "Operation"));
+                if ui.segmented_left("var-op", left, op, &ops, &[]) {
+                    ui.redo();
+                }
+                rows.y += CTRL_H + 12.0;
+                if *op != VarOp::Toggle {
+                    let hint = match op {
+                        VarOp::Add => tr(zh, "数字，减去就写负数", "A number; negative to subtract"),
+                        _ => tr(zh, "留空就是清除", "Blank clears it"),
+                    };
+                    field(ui, rows, tr(zh, "值", "Value"), value, hint);
+                }
+                let t = if zh {
+                    "其他动作的文本里写 %km_var{变量名} 就能用到它。退出 Dction 后变量会清空。"
+                } else {
+                    "Use %km_var{name} in the text of other actions. Variables are cleared when Dction quits."
+                };
+                rows.y += ui.hint(rows.at(), rows.w, t);
+            }
+            ActionKind::If { test } => {
+                self.test(ui, rows, test, false);
+                let t = tr(
+                    zh,
+                    "成立时执行后面的动作，直到“否则”或“结束”；不成立时跳过它们。",
+                    "If true, the following steps run up to Else or End; otherwise they are skipped.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t);
+            }
+            ActionKind::Repeat { times } => {
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let mut right = ui.row(&mut sub, tr(zh, "重复次数", "Times"), "", 140.0);
+                ui.number("times", &mut right, times, MAX_REPEAT, tr(zh, " 次", ""));
+                rows.y = sub.y + 4.0;
+                let t = tr(
+                    zh,
+                    "反复执行到“结束”为止的动作。中途想停，可以给“控制 Dction → 中止当前动作”设一个触发键。",
+                    "Repeats the steps up to End. To stop midway, bind a key to Dction control, Stop current action.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t);
+            }
+            ActionKind::Else => {
+                let t = tr(
+                    zh,
+                    "上面的“如果”不成立时，从这里往下执行到“结束”。",
+                    "When the If above is false, the steps from here to End run instead.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t);
+            }
+            ActionKind::End => {
+                let t = tr(
+                    zh,
+                    "“如果”或“重复”到这里为止，后面的动作照常执行。",
+                    "The If or Repeat block ends here. Later steps run as usual.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t);
             }
             ActionKind::MenuSeparator => {
                 let t = tr(

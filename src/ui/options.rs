@@ -13,6 +13,7 @@ use super::ui::{Look, Rows, Ui, CTRL_H};
 use super::widgets::Note;
 use crate::keys::vk_name;
 use crate::model::{AppConfig, AppOptions, UiLanguage};
+use crate::remote;
 use crate::updater::{self, UpdateChannel};
 use crate::win_engine::apply_startup_registry;
 
@@ -113,6 +114,7 @@ impl App {
             at.y = self.recording(ui, at, w, zh);
             at.y = self.delays(ui, at, w, zh);
             at.y = self.remapping(ui, at, w, zh);
+            at.y = self.external(ui, at, w, zh);
             at.y = self.backup(ui, at, w, zh);
             at.y = self.update_group(ui, at, w, zh);
             at.y - top.y
@@ -363,6 +365,19 @@ impl App {
         })
     }
 
+    fn external(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
+        let o = &mut self.options.opts;
+        ui.group(tr(zh, "外部调用", "External calls"), at, w, |ui, rows| {
+            let t = tr(zh, "允许用 dction:// 网址触发", "Allow dction:// links");
+            let d = tr(
+                zh,
+                "打开后，网页和其他程序都能用网址触发；只对触发方式选了“外部调用”的动作有效",
+                "Web pages and other programs can then start actions whose trigger is \"External call\"",
+            );
+            ui.switch_row(rows.icon(Icon::Link), t, d, &mut o.allow_links);
+        })
+    }
+
     fn backup(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
         ui.group(tr(zh, "备份", "Backup"), at, w, |ui, rows| {
             let d = tr(
@@ -484,6 +499,16 @@ impl App {
                     format!("自启动设置失败，选项未保存：{e}")
                 } else {
                     format!("Failed to update startup entry; options not saved: {e}")
+                });
+                return;
+            }
+        }
+        if new.allow_links != self.config.options.allow_links {
+            if let Err(e) = remote::register(new.allow_links) {
+                self.options.error = Some(if zh {
+                    format!("登记 dction:// 网址失败，选项未保存：{e}")
+                } else {
+                    format!("Failed to register dction:// links; options not saved: {e}")
                 });
                 return;
             }

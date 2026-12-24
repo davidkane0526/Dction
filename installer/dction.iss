@@ -87,4 +87,9 @@ begin
     if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Dction', Value) then
       if Pos(Lowercase(ExpandConstant('{app}\dction.exe')), Lowercase(Value)) > 0 then
         RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Dction');
+  // dction:// 网址同样只清除指向这里的
+  if CurUninstallStep = usUninstall then
+    if RegQueryStringValue(HKCU, 'Software\Classes\dction\shell\open\command', '', Value) then
+      if Pos(Lowercase(ExpandConstant('{app}\dction.exe')), Lowercase(Value)) > 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\dction');
 end;

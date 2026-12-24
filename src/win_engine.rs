@@ -13,17 +13,22 @@
 //! - 合成输入批量 SendInput 并检查插入数；组合键发送前抬起用户物理
 //!   按住的非目标修饰键，发送后按重新采样的物理状态恢复。
 
+use crate::flow::{self, Next, Walk};
 use crate::gesture::{Dir, Recognizer};
 use crate::keys::{extended_matches, InputKey, ModifierFlags};
 use crate::model::{
     ActionKind, ActionNode, AppConfig, AppOptions, ConditionSpec, CornerAnchor, CursorMoveMode,
     ExceptionEntry, ExceptionMode, ExceptionScope, ExtClipboardOp, ImageFormatKind, KmControlKind,
-    MenuPosition, PasteFormat, ScreenModeCondition, ScreenshotSource, SequenceStep, SysCommandKind,
-    TriState, UserModifier, KB_REPEAT_CAP, KB_REPEAT_RESET, MOUSE_TACT_DURATION_MS,
+    MenuPosition, PasteFormat, ScreenModeCondition, ScreenshotSource, ScriptOutput, SequenceStep,
+    Special, SysCommandKind, Test, TriState, UserModifier, KB_REPEAT_CAP, KB_REPEAT_RESET,
+    MOUSE_TACT_DURATION_MS,
 };
+use crate::remote::{Call, Reply, Request};
+use crate::script::{self, End, Script};
 use crate::templates::{
     expand_templates, expand_to_tokens, needs_clipboard_text, needs_selected_text, TypeToken,
 };
+use crate::triggers::{CornerWatch, TapWatch, Typed};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(windows)]
 use std::sync::atomic::AtomicU32;
@@ -456,6 +461,9 @@ pub fn condition_matches(
     {
         return false;
     }
+    if cond.variable.as_ref().is_some_and(|t| !flow::var_holds(t)) {
+        return false;
+    }
 
     let needs_fg = cond.fullscreen != ScreenModeCondition::Ignore
         || !cond.keyboard_layout.trim().is_empty()
@@ -588,6 +596,14 @@ struct Candidate {
     allow_when_paused: bool,
 }
 
+/// 按键以外的触发器。
+struct SpecialCandidate {
+    special: Special,
+    node: Arc<ActionNode>,
+    condition: ConditionSpec,
+    allow_when_paused: bool,
+}
+
 /// 配置的不可变快照。回调克隆 Arc 后无锁读取；sync_config 整体替换。
 #[derive(Clone)]
 struct ConfigSnapshot {
@@ -598,12 +614,27 @@ struct ConfigSnapshot {
     /// 触发键 → 候选（保持配置中的先后顺序，先匹配者胜）。
     /// 二次按键候选同时索引在第一键与第二键下。
     index: HashMap<InputKey, Vec<Arc<Candidate>>>,
+    specials: Arc<Vec<SpecialCandidate>>,
     active_profile_idx: usize,
     profile_names: Vec<String>,
     extended_clipboard: Vec<String>,
 }
 
-fn collect_candidates(nodes: &[ActionNode], depth: usize, out: &mut Vec<Arc<Candidate>>) {
+fn runs_when_paused(kind: &ActionKind) -> bool {
+    matches!(
+        kind,
+        ActionKind::KeyManagerControl {
+            control: KmControlKind::PauseToggle | KmControlKind::Unpause
+        }
+    )
+}
+
+fn collect_candidates(
+    nodes: &[ActionNode],
+    depth: usize,
+    out: &mut Vec<Arc<Candidate>>,
+    specials: &mut Vec<SpecialCandidate>,
+) {
     if depth > MAX_TREE_DEPTH {
         return;
     }
@@ -613,7 +644,16 @@ fn collect_candidates(nodes: &[ActionNode], depth: usize, out: &mut Vec<Arc<Cand
         }
         // 还没填完的动作不占用按键；它的子项照常
         let ready = !n.kind.is_incomplete() || !n.extra.is_empty();
-        if let Some(trig_key) = n.trigger.key.filter(|_| ready) {
+        if let Some(special) = &n.trigger.special {
+            if ready && special.is_ready() {
+                specials.push(SpecialCandidate {
+                    special: special.clone(),
+                    node: Arc::new(n.clone()),
+                    condition: n.condition.clone(),
+                    allow_when_paused: runs_when_paused(&n.kind),
+                });
+            }
+        } else if let Some(trig_key) = n.trigger.key.filter(|_| ready) {
             // 后面还跟着别的动作时，屏蔽和直接替换都按普通动作执行
             let single = n.extra.is_empty();
             let ignore_mods = single
@@ -649,27 +689,28 @@ fn collect_candidates(nodes: &[ActionNode], depth: usize, out: &mut Vec<Arc<Cand
                         }
                     ),
                 is_blocking: single && matches!(n.kind, ActionKind::KeyBlocking { .. }),
-                allow_when_paused: matches!(
-                    n.kind,
-                    ActionKind::KeyManagerControl {
-                        control: KmControlKind::PauseToggle | KmControlKind::Unpause
-                    }
-                ),
+                allow_when_paused: runs_when_paused(&n.kind),
             }));
         }
         if !n.children.is_empty() {
-            collect_candidates(&n.children, depth + 1, out);
+            collect_candidates(&n.children, depth + 1, out, specials);
         }
     }
 }
 
 fn build_snapshot(cfg: &AppConfig) -> ConfigSnapshot {
     let mut candidates = Vec::new();
+    let mut specials = Vec::new();
     if !cfg.profiles.is_empty() {
         let idx = cfg
             .active_profile_idx
             .min(cfg.profiles.len().saturating_sub(1));
-        collect_candidates(&cfg.profiles[idx].items, 0, &mut candidates);
+        collect_candidates(
+            &cfg.profiles[idx].items,
+            0,
+            &mut candidates,
+            &mut specials,
+        );
     }
     let mut index: HashMap<InputKey, Vec<Arc<Candidate>>> = HashMap::new();
     for cand in candidates {
@@ -689,6 +730,7 @@ fn build_snapshot(cfg: &AppConfig) -> ConfigSnapshot {
         user_modifiers: cfg.user_modifiers.clone(),
         exceptions: Arc::new(cfg.exceptions.clone()),
         index,
+        specials: Arc::new(specials),
         active_profile_idx: cfg.active_profile_idx,
         profile_names: cfg.profiles.iter().map(|p| p.name.clone()).collect(),
         extended_clipboard: cfg.extended_clipboard.clone(),
@@ -751,6 +793,10 @@ struct GestureEntry {
     extended: bool,
     down_pos: (i32, i32),
     down_ms: u64,
+    /// 这个键还等着和滚轮一起用。
+    wheel: bool,
+    /// 已经和滚轮一起用过，松开时不再算单击。
+    used: bool,
 }
 
 impl GestureEntry {
@@ -768,7 +814,7 @@ impl GestureEntry {
     /// 一直不动时该放手的时刻：有长按动作就到点触发，什么都没有就还给系统，
     /// 这样按住一会儿再拖仍是普通的拖动。
     fn due_ms(&self) -> Option<u64> {
-        if self.path.moved() {
+        if self.path.moved() || self.used {
             return None;
         }
         match &self.fallback {
@@ -776,8 +822,15 @@ impl GestureEntry {
                 Some(self.down_ms + mouse_hold_threshold_ms(c.long_press_tacts))
             }
             Some(_) => None,
+            None if self.wheel => None,
             None => Some(self.down_ms + GESTURE_IDLE_MS),
         }
+    }
+
+    /// 只等滚轮的键移动了就是普通拖动，要还给系统。
+    fn is_drag(&self, at: (i32, i32)) -> bool {
+        let far = (at.0 - self.down_pos.0).abs().max((at.1 - self.down_pos.1).abs()) > 8;
+        far && !self.used && self.candidates.is_empty() && self.fallback.is_none()
     }
 }
 
@@ -810,6 +863,11 @@ struct Tracker {
     passthrough: HashSet<InputKey>,
     /// 录制中已录下 down 的键（只录对应的 up，避免孤儿步骤）
     recorded_down: HashSet<InputKey>,
+    taps: TapWatch,
+    corners: CornerWatch,
+    /// 刚打出的字，以及打在哪个窗口里
+    typed: Typed,
+    typed_in: isize,
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +938,7 @@ fn node_policy(node: &ActionNode) -> RepeatPolicy {
 fn repeat_policy(kind: &ActionKind) -> RepeatPolicy {
     match kind {
         ActionKind::KeyCombination { .. } => RepeatPolicy::CapPending(4),
+        ActionKind::SetVariable { .. } => RepeatPolicy::CapPending(16),
         ActionKind::TypeText { .. }
         | ActionKind::PasteText { .. }
         | ActionKind::KeySequence { .. } => RepeatPolicy::CapPending(1),
@@ -1167,7 +1226,7 @@ impl Shared {
             }
             if let Some((key, g)) = tr.gesture.take() {
                 if tr.pressed.contains(&key) {
-                    if replay && !g.path.moved() {
+                    if replay && !g.path.moved() && !g.used {
                         tr.passthrough.insert(key);
                         events.push(g.press(key));
                     } else {
@@ -1223,6 +1282,8 @@ impl Shared {
             tr.capture_pending_modifier = None;
             tr.passthrough.clear();
             tr.recorded_down.clear();
+            tr.taps = TapWatch::default();
+            tr.typed.clear();
         }
         self.stop_all_actions();
     }
@@ -1532,6 +1593,40 @@ impl KeyManagerEngine {
         self.shared.dispatch_node(Arc::new(node));
     }
 
+    /// 处理命令行或网址送来的要求。
+    pub fn call(&self, r: &Request) -> Reply {
+        let name = match &r.call {
+            _ if r.web && !self.shared.snapshot().options.allow_links => return Reply::NotAllowed,
+            Call::Run(name) => name.trim(),
+            _ if r.web => return Reply::NotAllowed,
+            Call::Set(name, value) => {
+                return match flow::set_var(name, value) {
+                    true => Reply::Done,
+                    false => Reply::Failed,
+                }
+            }
+            Call::Pause(on) => {
+                self.set_paused(*on);
+                return Reply::Done;
+            }
+        };
+        let found = {
+            let Ok(st) = self.state.lock() else {
+                return Reply::Failed;
+            };
+            find_callable(&st.config.active_profile().items, name, r.web).cloned()
+        };
+        let node = match found {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if self.is_paused() && !runs_when_paused(&node.kind) {
+            return Reply::Paused;
+        }
+        self.shared.dispatch_node(Arc::new(node));
+        Reply::Done
+    }
+
     /// 停止全部排队中与执行中的动作（托盘/界面“停止”入口）。
     pub fn stop_all_actions(&self) {
         self.shared.stop_all_actions();
@@ -1595,6 +1690,26 @@ impl Drop for KeyManagerEngine {
     }
 }
 
+/// 按 `#编号` 或名称找启用的动作，重名时取最前面的。来自网址的只认选了“外部调用”的。
+fn find_callable<'a>(roots: &'a [ActionNode], name: &str, web: bool) -> Result<&'a ActionNode, Reply> {
+    let id = name.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
+    let mut stack: Vec<&ActionNode> = roots.iter().rev().collect();
+    let mut miss = Reply::NotFound;
+    while let Some(n) = stack.pop() {
+        if !n.enabled || n.kind.is_separator() {
+            continue;
+        }
+        if id == Some(n.id) || n.name.trim() == name {
+            if !web || n.trigger.special == Some(Special::External) {
+                return Ok(n);
+            }
+            miss = Reply::NotAllowed;
+        }
+        stack.extend(n.children.iter().rev());
+    }
+    Err(miss)
+}
+
 /// 找到与 `state` 对应的共享核心（execute_action_node 的自由函数入口用）。
 fn shared_for_state(state: &Arc<Mutex<EngineState>>) -> Option<Arc<Shared>> {
     let shared = global_shared()?;
@@ -1612,7 +1727,7 @@ fn log_to_state(state: &Arc<Mutex<EngineState>>, msg: String) {
 }
 
 // ---------------------------------------------------------------------------
-// 动作执行（工作线程；全部 13 种动作类型）
+// 动作执行（工作线程；全部动作类型）
 // ---------------------------------------------------------------------------
 
 /// 执行单个动作节点（在工作线程中运行）。
@@ -1623,23 +1738,135 @@ pub fn execute_action_node(
     state: &Arc<Mutex<EngineState>>,
     stop: &Arc<AtomicBool>,
 ) {
-    execute_single(node, state, stop);
-    for step in node.extra.iter().filter(|s| !s.disabled) {
-        if step.delay_ms > 0 {
-            sleep_interruptible(step.delay_ms as u64, stop);
-        }
-        if stop.load(Ordering::SeqCst) {
+    if node.extra.is_empty() && !node.kind.is_flow() {
+        return execute_single(node, state, stop);
+    }
+    let mut kinds = vec![&node.kind];
+    kinds.extend(node.extra.iter().map(|s| &s.kind));
+    let step = |i: usize| i.checked_sub(1).map(|i| &node.extra[i]);
+    let mut walk = Walk::new(&kinds);
+    loop {
+        let next = walk.next(|i| step(i).is_some_and(|s| s.disabled));
+        let (Next::Run(i) | Next::Ask(i)) = next else {
+            return;
+        };
+        sleep_interruptible(step(i).map_or(0, |s| s.delay_ms) as u64, stop);
+        if i > 0 && stop.load(Ordering::SeqCst) {
             return;
         }
-        let next = ActionNode {
-            id: node.id,
-            enabled: true,
-            name: step.kind.auto_name(&[], true),
-            kind: step.kind.clone(),
-            ..Default::default()
-        };
-        execute_single(&next, state, stop);
+        match (step(i), kinds[i]) {
+            (_, ActionKind::If { test }) => {
+                let yes = test_holds(test, state, stop);
+                log_to_state(
+                    state,
+                    format!("{}：{}", kinds[i].auto_name(&[], true), if yes { "是" } else { "否" }),
+                );
+                walk.decide(i, yes);
+            }
+            (None, _) => execute_single(node, state, stop),
+            (Some(_), kind) => {
+                let next = ActionNode {
+                    id: node.id,
+                    enabled: true,
+                    name: kind.auto_name(&[], true),
+                    kind: kind.clone(),
+                    ..Default::default()
+                };
+                execute_single(&next, state, stop);
+            }
+        }
     }
+}
+
+/// 判断条件时现查现用。
+struct System;
+
+impl flow::World for System {
+    fn app(&self) -> String {
+        foreground_info().map(|f| f.exe_path).unwrap_or_default()
+    }
+    fn title(&self) -> String {
+        foreground_info().map(|f| f.title).unwrap_or_default()
+    }
+    fn clipboard(&self) -> String {
+        get_clipboard_text().unwrap_or_default()
+    }
+    fn running(&self) -> Vec<String> {
+        running_programs()
+    }
+    fn exists(&self, path: &str) -> bool {
+        std::path::Path::new(path).exists()
+    }
+    fn minute(&self) -> u32 {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        now.hour() * 60 + now.minute()
+    }
+}
+
+fn options_of(state: &Arc<Mutex<EngineState>>) -> AppOptions {
+    match state.lock() {
+        Ok(st) => st.config.options.clone(),
+        Err(p) => p.into_inner().config.options.clone(),
+    }
+}
+
+/// 没填完的条件当作不成立。
+fn test_holds(t: &Test, state: &Arc<Mutex<EngineState>>, stop: &Arc<AtomicBool>) -> bool {
+    let o = options_of(state);
+    let (cb, sel) = resolve_template_sources(&t.value, o.restore_clipboard, o.paste_delay_ms, stop);
+    t.is_ready() && flow::holds(t, &expand_templates(&t.value, &cb, &sel), &System)
+}
+
+/// 经剪贴板粘贴一段文字。
+fn paste_text(
+    text: &str,
+    format: PasteFormat,
+    backup: Option<String>,
+    opts: &AppOptions,
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+) {
+    let written = match format {
+        PasteFormat::PlainText => set_clipboard_text(text),
+        // 纯文本格式写纯文本，RTF 格式写转义生成的 RTF 文档
+        PasteFormat::RtfText => set_clipboard_rtf_and_text(text),
+    };
+    if !written {
+        // 写入失败绝不发 Ctrl+V，避免把旧剪贴板内容粘出去
+        log_to_state(state, "粘贴文本写入剪贴板失败，已取消粘贴".into());
+        return;
+    }
+    sleep_interruptible(opts.paste_delay_ms.clamp(20, 10000) as u64, stop);
+    if stop.load(Ordering::SeqCst) {
+        if let Some(old) = backup {
+            let _ = set_clipboard_text(&old);
+        }
+        return;
+    }
+    send_ctrl_combo(0x56); // Ctrl+V
+    if let Some(old) = backup {
+        sleep_interruptible(opts.paste_delay_ms.clamp(50, 10000) as u64, stop);
+        let _ = set_clipboard_text(&old);
+    }
+}
+
+/// 脚本能读到的环境变量。选中文本要模拟复制，用到才取。
+fn script_env(code: &str, opts: &AppOptions, stop: &Arc<AtomicBool>) -> Vec<(String, String)> {
+    let mut env: Vec<_> = flow::all_vars()
+        .into_iter()
+        .map(|(k, v)| (format!("DCTION_VAR_{k}"), v))
+        .collect();
+    if code.contains("DCTION_CLIPBOARD") {
+        let v = get_clipboard_text().unwrap_or_default();
+        env.push(("DCTION_CLIPBOARD".into(), v));
+    }
+    if code.contains("DCTION_SELECTION") {
+        let (restore, delay) = (opts.restore_clipboard, opts.paste_delay_ms);
+        let (_, sel) = resolve_template_sources("%km_seltext", restore, delay, stop);
+        env.push(("DCTION_SELECTION".into(), sel));
+    }
+    env
 }
 
 /// 执行节点的主动作，不含后续步骤。
@@ -1689,6 +1916,69 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
             }
         }
         ActionKind::MenuSeparator | ActionKind::KeyBlocking { .. } => {}
+        // 走向由 execute_action_node 决定
+        ActionKind::If { .. } | ActionKind::Else | ActionKind::Repeat { .. } | ActionKind::End => {}
+        ActionKind::SetVariable { name, op, value } => {
+            let (cb, sel) =
+                resolve_template_sources(value, opts.restore_clipboard, opts.paste_delay_ms, stop);
+            let value = expand_templates(value, &cb, &sel);
+            if !flow::set_var(name, &flow::changed(*op, &flow::var(name), &value)) {
+                log_to_state(state, format!("变量名不能用，或变量太多: {name}"));
+            }
+        }
+        ActionKind::RunScript {
+            lang,
+            code,
+            visible,
+            limit_s,
+            output,
+            var,
+        } => {
+            let s = Script {
+                lang: *lang,
+                code,
+                env: script_env(code, &opts, stop),
+                visible: *visible,
+                limit: (*limit_s > 0).then(|| Duration::from_secs(*limit_s as u64)),
+            };
+            let r = match script::run(&s, stop) {
+                Ok(r) => r,
+                Err(e) => {
+                    log_to_state(state, format!("无法运行 {}: {e}", lang.label()));
+                    return;
+                }
+            };
+            match r.end {
+                End::Stopped => return log_to_state(state, "脚本已中止".into()),
+                End::TimedOut => {
+                    return log_to_state(state, format!("脚本超过 {limit_s} 秒，已结束"));
+                }
+                End::Exit(0) => {}
+                End::Exit(n) => {
+                    let why: String = r.err.lines().next().unwrap_or("").chars().take(200).collect();
+                    log_to_state(state, format!("脚本返回 {n} {why}"));
+                }
+            }
+            match output {
+                ScriptOutput::Ignore => {}
+                ScriptOutput::Paste if r.out.is_empty() => {}
+                ScriptOutput::Paste => {
+                    let backup = opts.restore_clipboard.then(get_clipboard_text).flatten();
+                    let text = r.out.replace('\n', "\r\n");
+                    paste_text(&text, PasteFormat::PlainText, backup, &opts, state, stop);
+                }
+                ScriptOutput::Clipboard => {
+                    if !set_clipboard_text(&r.out.replace('\n', "\r\n")) {
+                        log_to_state(state, "脚本输出没能写入剪贴板".into());
+                    }
+                }
+                ScriptOutput::Variable => {
+                    if !flow::set_var(var, &r.out) {
+                        log_to_state(state, format!("变量名不能用，或变量太多: {var}"));
+                    }
+                }
+            }
+        }
         ActionKind::KeyCombination {
             key,
             modifiers,
@@ -1816,28 +2106,7 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
             };
             let (cb, sel) = resolve_template_sources(text, false, opts.paste_delay_ms, stop);
             let expanded = expand_templates(text, &cb, &sel);
-            let written = match format {
-                PasteFormat::PlainText => set_clipboard_text(&expanded),
-                // 纯文本格式写纯文本，RTF 格式写转义生成的 RTF 文档
-                PasteFormat::RtfText => set_clipboard_rtf_and_text(&expanded),
-            };
-            if !written {
-                // 写入失败绝不发 Ctrl+V，避免把旧剪贴板内容粘出去
-                log_to_state(state, "粘贴文本写入剪贴板失败，已取消粘贴".into());
-                return;
-            }
-            sleep_interruptible(opts.paste_delay_ms.clamp(20, 10000) as u64, stop);
-            if stop.load(Ordering::SeqCst) {
-                if let Some(old) = backup {
-                    let _ = set_clipboard_text(&old);
-                }
-                return;
-            }
-            send_ctrl_combo(0x56); // Ctrl+V
-            if let Some(old) = backup {
-                sleep_interruptible(opts.paste_delay_ms.clamp(50, 10000) as u64, stop);
-                let _ = set_clipboard_text(&old);
-            }
+            paste_text(&expanded, *format, backup, &opts, state, stop);
         }
         ActionKind::LaunchProgram {
             path,
@@ -2395,6 +2664,15 @@ fn send_key_combination_with_extra(
 }
 
 /// 抬起全部物理按住的标准修饰键，返回被抬起的 VK 列表。
+fn foreground_info() -> Option<ForegroundInfo> {
+    win_impl::get_foreground_info_cached()
+}
+
+/// 正在运行的程序的文件名。
+fn running_programs() -> Vec<String> {
+    win_impl::running_programs()
+}
+
 fn lift_physical_modifiers() -> Vec<u16> {
     #[cfg(windows)]
     {
@@ -2539,6 +2817,8 @@ mod win_impl {
     use super::*;
     use crate::keys::vk_from_scan;
     use crate::model::{ActiveWindowOp, MonitorOp, PowerOp, SoundOp};
+    use crate::touchpad;
+    use crate::triggers::same_modifier;
     use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -2584,8 +2864,8 @@ mod win_impl {
         PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MapVirtualKeyW, ReleaseCapture,
-        SendInput, SetCapture, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, MapVirtualKeyW,
+        ReleaseCapture, SendInput, SetCapture, ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
@@ -2698,6 +2978,7 @@ mod win_impl {
             // 钩子回调排在别的线程后面，整个系统的鼠标键盘都会跟着慢
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             let mut due = DueTimer::new();
+            let mut pads = TouchSwitch::default();
             let mut msg: MSG = std::mem::zeroed();
             'run: loop {
                 // 钩子回调在取消息时执行，每轮都按最新的长按重新定时
@@ -2719,6 +3000,7 @@ mod win_impl {
                             &mut probe_sent_at,
                             &mut last_probe,
                         );
+                        pads.update(&shared);
                         if shared.shutdown_requested.load(Ordering::SeqCst) {
                             break 'run;
                         }
@@ -2769,6 +3051,241 @@ mod win_impl {
                 st.notify_ui();
             }
         }
+    }
+
+    /// 有触控板手势时才监听触控板。
+    #[derive(Default)]
+    struct TouchSwitch {
+        on: Option<touchpad::Listener>,
+        failed: Option<Instant>,
+    }
+
+    impl TouchSwitch {
+        fn update(&mut self, shared: &Arc<Shared>) {
+            let snap = shared.snapshot();
+            let touch = |c: &SpecialCandidate| matches!(c.special, Special::Touch { .. });
+            if snap.paused || !snap.specials.iter().any(touch) {
+                self.on = None;
+                return;
+            }
+            let wait = Duration::from_secs(10);
+            if self.on.is_some() || self.failed.is_some_and(|t| t.elapsed() < wait) {
+                return;
+            }
+            let weak = Arc::downgrade(shared);
+            self.on = touchpad::Listener::start(Box::new(move |fingers, motion| {
+                let Some(shared) = weak.upgrade() else { return };
+                let want = Special::Touch { fingers, motion };
+                if !busy_with_ui(&shared) {
+                    fire_special(&shared, |s| *s == want);
+                }
+            }));
+            if self.on.is_none() {
+                self.failed = Some(Instant::now());
+                shared.log("监听触控板失败，稍后再试".into());
+            }
+        }
+    }
+
+    /// 正在捕获或录制按键，或引擎自己弹着窗口。
+    fn busy_with_ui(shared: &Shared) -> bool {
+        let mode = mode_snapshot(shared).is_some_and(|m| m.capture || m.record.active);
+        mode || shared.modal_passthrough.load(Ordering::SeqCst)
+    }
+
+    /// 第一个合条件的触发器。
+    fn find_special(
+        shared: &Shared,
+        snapshot: &ConfigSnapshot,
+        want: impl Fn(&Special) -> bool,
+    ) -> Option<Arc<ActionNode>> {
+        let mut locks = None;
+        let mut fg = None;
+        let hit = snapshot.specials.iter().find(|c| {
+            if !want(&c.special) || (snapshot.paused && !c.allow_when_paused) {
+                return false;
+            }
+            let locks = *locks.get_or_insert_with(|| lock_tracker(shared).locks);
+            let fg = fg.get_or_insert_with(get_foreground_info_cached);
+            condition_matches(&c.condition, &snapshot.exceptions, fg.as_ref(), locks)
+        });
+        hit.map(|c| c.node.clone())
+    }
+
+    fn fire_special(shared: &Arc<Shared>, want: impl Fn(&Special) -> bool) -> bool {
+        let node = find_special(shared, &shared.snapshot(), want);
+        let hit = node.is_some();
+        if let Some(n) = node {
+            shared.dispatch_node(n);
+        }
+        hit
+    }
+
+    /// 光标在屏幕角落停够了时间。
+    fn check_corners(shared: &Arc<Shared>, pos: (i32, i32), screen: (i32, i32, i32, i32), ms: u64) {
+        let snap = shared.snapshot();
+        let mut waits: Vec<u32> = Vec::new();
+        for c in snap.specials.iter() {
+            if let Special::Corner { wait_ms, .. } = c.special {
+                waits.push(wait_ms);
+            }
+        }
+        if waits.is_empty() {
+            return;
+        }
+        waits.sort_unstable();
+        waits.dedup();
+        let due = {
+            let mut tr = lock_tracker(shared);
+            if tr.pressed.iter().any(|k| k.is_mouse_button()) {
+                return tr.corners.reset();
+            }
+            let Some((corner, held)) = tr.corners.on(pos, screen, ms) else {
+                return;
+            };
+            waits.retain(|w| held >= *w as u64 && tr.corners.take(*w));
+            corner
+        };
+        for w in waits {
+            let want = Special::Corner {
+                at: due,
+                wait_ms: w,
+            };
+            fire_special(shared, |s| *s == want);
+        }
+    }
+
+    fn cursor_and_screen() -> Option<((i32, i32), (i32, i32, i32, i32))> {
+        unsafe {
+            let mut p: POINT = std::mem::zeroed();
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let ok = GetCursorPos(&mut p) != 0
+                && GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi) != 0;
+            let r = mi.rcMonitor;
+            ok.then_some(((p.x, p.y), (r.left, r.top, r.right, r.bottom)))
+        }
+    }
+
+    /// 按住鼠标键滚动滚轮。返回是否用掉了这一格。
+    fn wheel_with_button(shared: &Arc<Shared>, snapshot: &ConfigSnapshot, up: bool) -> bool {
+        let held = match &lock_tracker(shared).gesture {
+            Some((key, g)) if g.wheel => *key,
+            _ => return false,
+        };
+        let want = Special::HoldWheel { button: held, up };
+        let Some(node) = find_special(shared, snapshot, |s| *s == want) else {
+            return false;
+        };
+        if let Some((_, g)) = &mut lock_tracker(shared).gesture {
+            g.used = true;
+        }
+        shared.dispatch_node(node);
+        true
+    }
+
+    /// 这个键按现在的键盘布局打出什么字；快捷键和功能键没有。
+    fn typed_char(vk: u16, shift: bool, caps: bool, alt_gr: bool, layout: isize) -> Option<char> {
+        unsafe {
+            let mut keys = [0u8; 256];
+            let mut hold = |on: bool, vks: &[usize]| {
+                vks.iter().filter(|_| on).for_each(|k| keys[*k] = 0x80);
+            };
+            hold(shift, &[0x10, 0xA0]);
+            hold(alt_gr, &[0x11, 0x12, 0xA2, 0xA5]);
+            keys[0x14] = u8::from(caps);
+            let scan = MapVirtualKeyExW(vk as u32, 0, layout as _);
+            let mut buf = [0u16; 8];
+            // 第 2 位：不改动系统里的死键状态，否则会打断用户正在输入的重音字母
+            let n = ToUnicodeEx(vk as u32, scan, keys.as_ptr(), buf.as_mut_ptr(), 8, 4, layout as _);
+            if n != 1 {
+                return None;
+            }
+            char::from_u32(buf[0] as u32).filter(|c| !c.is_control())
+        }
+    }
+
+    /// 记下刚打的字，返回刚打完的缩写的动作和缩写的长度。
+    fn note_typed(
+        shared: &Shared,
+        snapshot: &ConfigSnapshot,
+        c: char,
+    ) -> Option<(Arc<ActionNode>, usize)> {
+        let mut done: Vec<&str> = {
+            let mut tr = lock_tracker(shared);
+            tr.typed.push(c);
+            let ends = |c: &'_ SpecialCandidate| matches!(&c.special, Special::Typed { text } if tr.typed.ends_with(text.trim()));
+            let hits = snapshot.specials.iter().filter(|c| ends(c));
+            hits.filter_map(|c| match &c.special {
+                Special::Typed { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+        };
+        // 几个都对得上时取最长的
+        done.sort_by_key(|t| std::cmp::Reverse(t.trim().chars().count()));
+        let (node, n) = done.into_iter().find_map(|t| {
+            let hit = |s: &Special| matches!(s, Special::Typed { text } if text == t);
+            Some((find_special(shared, snapshot, hit)?, t.trim().chars().count()))
+        })?;
+        lock_tracker(shared).typed.clear();
+        Some((node, n))
+    }
+
+    /// 缩写的最后一个字不送出去，前面的用退格删掉，再执行动作。
+    fn handle_typing(shared: &Arc<Shared>, snapshot: &ConfigSnapshot, key: InputKey) -> bool {
+        let InputKey::VirtualKey(vk) = key else {
+            return false;
+        };
+        let typed = |c: &SpecialCandidate| matches!(c.special, Special::Typed { .. });
+        if snapshot.paused || key.is_standard_modifier() || !snapshot.specials.iter().any(typed) {
+            return false;
+        }
+        let (hwnd, layout, own) = unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0;
+            let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+            (hwnd as isize, GetKeyboardLayout(tid) as isize, pid == std::process::id())
+        };
+        let m = current_modifiers(shared, snapshot, key);
+        let (ctrl, alt) = (m.l_ctrl || m.r_ctrl, m.l_alt || m.r_alt);
+        let alt_gr = ctrl && m.r_alt;
+        let shortcut = (ctrl || alt) && !alt_gr || m.l_win || m.r_win;
+        let caps = {
+            let mut tr = lock_tracker(shared);
+            // 在 Dction 自己的窗口里正填着缩写呢
+            if own || shortcut || std::mem::replace(&mut tr.typed_in, hwnd) != hwnd {
+                tr.typed.clear();
+            }
+            if own || shortcut {
+                return false;
+            }
+            tr.locks.0
+        };
+        if vk == 0x08 {
+            lock_tracker(shared).typed.back();
+            return false;
+        }
+        let Some(c) = typed_char(vk, m.l_shift || m.r_shift, caps, alt_gr, layout) else {
+            // 光标可能已经挪走，之前打的不作数
+            if !matches!(vk, 0x14 | 0x90 | 0x91) {
+                lock_tracker(shared).typed.clear();
+            }
+            return false;
+        };
+        let Some((node, n)) = note_typed(shared, snapshot, c) else {
+            return false;
+        };
+        lock_tracker(shared).suppressed.insert(key, Instant::now());
+        let erase: Vec<INPUT> = (1..n)
+            .flat_map(|_| [true, false])
+            .map(|down| make_key_input(0x08, down, false, INJECTED_EXTRA_INFO))
+            .collect();
+        if !erase.is_empty() && send_input_batch(&erase).is_err() {
+            shared.log_try("没能删掉缩写（可能被提权窗口拒绝）".into());
+        }
+        shared.dispatch_node(node);
+        true
     }
 
     /// 长按与二次按键的到点唤醒。50ms 的轮询会让 100ms 的长按拖到 150ms 以上，
@@ -2945,6 +3462,9 @@ mod win_impl {
         last_probe: &mut Instant,
     ) {
         fire_due(shared);
+        if let Some((pos, screen)) = cursor_and_screen().filter(|_| !busy_with_ui(shared)) {
+            check_corners(shared, pos, screen, monotonic_ms());
+        }
 
         // 捕获超时自动取消
         let capture_expired = {
@@ -3329,6 +3849,12 @@ mod win_impl {
             if let Some((_, g)) = &mut tr.gesture {
                 g.path.push(pos);
             }
+            if tr.gesture.as_ref().is_some_and(|(_, g)| g.is_drag(pos)) {
+                if let Some((key, g)) = tr.gesture.take() {
+                    tr.passthrough.insert(key);
+                    replay.push(g.press(key));
+                }
+            }
             let drag_key = tr.holds.iter().find_map(|(key, entry)| {
                 if key.is_mouse_button()
                     && !entry.machine.fired
@@ -3465,6 +3991,21 @@ mod win_impl {
                 false
             }
         };
+        if !injected && !is_repeat {
+            let tapped = {
+                let mut tr = lock_tracker(shared);
+                if is_down && key.is_mouse_button() {
+                    tr.typed.clear();
+                }
+                tr.taps.on(key, is_down, monotonic_ms())
+            };
+            if let Some(k) = tapped.filter(|_| !busy_with_ui(shared)) {
+                fire_special(shared, |s| match s {
+                    Special::DoubleTap { key, side } => same_modifier(k, *key, *side),
+                    _ => false,
+                });
+            }
+        }
 
         // 2. 安全复位组合：清全部状态并放行
         if is_down && !injected {
@@ -3700,10 +4241,10 @@ mod win_impl {
             }
         }
 
-        // 10. 常规触发匹配
+        // 10. 常规触发匹配；没用上的按键再看是不是在打缩写
         handle_trigger_match(
             shared, &snapshot, key, extended, injected, extra_info, pos, is_repeat,
-        )
+        ) || (!injected && handle_typing(shared, &snapshot, key))
     }
 
     /// 松开手势键：画了就找对应的动作，没画就按单击处理。
@@ -3713,7 +4254,10 @@ mod win_impl {
         key: InputKey,
         g: &GestureEntry,
     ) {
-        if g.path.moved() {
+        if g.used {
+            return;
+        }
+        if g.path.moved() && !g.candidates.is_empty() {
             let hit = g.path.strokes().and_then(|s| {
                 let ok = |c: &&Arc<Candidate>| !snapshot.paused || c.allow_when_paused;
                 g.candidates.iter().filter(ok).find(|c| c.gesture == s)
@@ -4025,9 +4569,23 @@ mod win_impl {
         pos: (i32, i32),
         is_repeat: bool,
     ) -> bool {
-        let Some(candidates) = snapshot.index.get(&key) else {
+        if !injected && matches!(key, InputKey::MouseWheelUp | InputKey::MouseWheelDown) {
+            let up = key == InputKey::MouseWheelUp;
+            if wheel_with_button(shared, snapshot, up) {
+                return true;
+            }
+        }
+        // 这个键还要等着和滚轮一起用
+        let wheel = !injected
+            && key.can_draw_gesture()
+            && find_special(shared, snapshot, |s| {
+                matches!(s, Special::HoldWheel { button, .. } if *button == key)
+            })
+            .is_some();
+        let candidates = snapshot.index.get(&key).map_or(&[][..], Vec::as_slice);
+        if candidates.is_empty() && !wheel {
             return false;
-        };
+        }
         let mods = if injected {
             current_modifiers_async(shared, snapshot, key)
         } else {
@@ -4063,13 +4621,13 @@ mod win_impl {
         };
 
         // 手势优先于同键的普通动作，不论谁排在前面：没画就松开时再执行普通动作
-        if !injected && candidates.iter().any(|c| !c.gesture.is_empty()) {
+        if wheel || !injected && candidates.iter().any(|c| !c.gesture.is_empty()) {
             let gestures: Vec<_> = candidates
                 .iter()
                 .filter(|c| !c.gesture.is_empty() && hits(c))
                 .cloned()
                 .collect();
-            if !gestures.is_empty() {
+            if wheel || !gestures.is_empty() {
                 let fallback = candidates
                     .iter()
                     .find(|c| c.gesture.is_empty() && c.second_press.is_none() && hits(c))
@@ -4081,6 +4639,8 @@ mod win_impl {
                     extended,
                     down_pos: pos,
                     down_ms: monotonic_ms(),
+                    wheel,
+                    used: false,
                 };
                 let mut tr = lock_tracker(shared);
                 // 另一个键的手势画到一半：放弃它，等它松开时吞掉
@@ -4181,7 +4741,29 @@ mod win_impl {
             const { RefCell::new(None) };
     }
 
-    fn get_foreground_info_cached() -> Option<ForegroundInfo> {
+    pub fn running_programs() -> Vec<String> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        let mut out = Vec::new();
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if all == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut p: PROCESSENTRY32W = std::mem::zeroed();
+            p.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(all, &mut p);
+            while more != 0 {
+                let n = p.szExeFile.iter().position(|c| *c == 0);
+                out.push(String::from_utf16_lossy(&p.szExeFile[..n.unwrap_or(0)]));
+                more = Process32NextW(all, &mut p);
+            }
+            CloseHandle(all);
+        }
+        out
+    }
+
+    pub fn get_foreground_info_cached() -> Option<ForegroundInfo> {
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.is_null() {
@@ -5310,6 +5892,7 @@ mod win_impl {
                     let result = (|| -> bool {
                         // SAFETY: volume 是有效的 IAudioEndpointVolume 指针，
                         // vtable 槽位见上方注释；调用期间未 Release。
+                        #[allow(unused_unsafe)]
                         unsafe {
                             match op {
                                 SoundOp::ToggleMute | SoundOp::Mute | SoundOp::Unmute => {
@@ -5980,6 +6563,7 @@ mod win_impl {
     #[cfg(test)]
     mod record_tests {
         use super::*;
+        use crate::model::{CornerAnchor, ModKey, Side};
 
         /// 长按必须到点就触发，不能等下一次 50ms 轮询。
         #[test]
@@ -6124,6 +6708,140 @@ mod win_impl {
                 0,
                 (0, 0)
             ));
+        }
+
+        fn special(id: u64, s: Special) -> ActionNode {
+            let mut n = button(id, &[]);
+            n.trigger = crate::model::TriggerSpec {
+                special: Some(s),
+                ..Default::default()
+            };
+            n
+        }
+
+        fn wheel(shared: &Arc<Shared>, up: bool) -> bool {
+            let key = if up {
+                InputKey::MouseWheelUp
+            } else {
+                InputKey::MouseWheelDown
+            };
+            handle_input_event(shared, key, true, false, false, 0, (0, 0))
+        }
+
+        #[test]
+        fn wheel_works_only_while_the_button_is_held() {
+            let hold = |up| Special::HoldWheel {
+                button: InputKey::MouseX1,
+                up,
+            };
+            let shared = gesture_shared(vec![special(1, hold(true))]);
+            assert!(!wheel(&shared, true));
+            let x1 = |down| {
+                handle_input_event(&shared, InputKey::MouseX1, down, false, false, 0, (0, 0))
+            };
+            assert!(x1(true));
+            for _ in 0..2 {
+                assert!(wheel(&shared, true));
+                assert_eq!(queued(&shared), ["1"]);
+            }
+            assert!(!wheel(&shared, false), "没设的方向照常滚动");
+            assert!(x1(false));
+            // 滚过之后松开，不再补一次单击
+            assert!(queued(&shared).is_empty());
+            // 没滚就是普通单击
+            assert!(x1(true) && x1(false));
+            assert_eq!(queued(&shared), ["replay2"]);
+        }
+
+        #[test]
+        fn double_tap_leaves_the_key_alone() {
+            let tap = Special::DoubleTap {
+                key: ModKey::Ctrl,
+                side: Side::Left,
+            };
+            let shared = gesture_shared(vec![special(1, tap)]);
+            let send = |vk, down| {
+                let key = InputKey::VirtualKey(vk);
+                handle_input_event(&shared, key, down, false, false, 0, (-30000, -30000))
+            };
+            let tap = |vk| assert!(!send(vk, true) && !send(vk, false));
+            tap(0xA2);
+            assert!(queued(&shared).is_empty());
+            tap(0xA2);
+            assert_eq!(queued(&shared), ["1"]);
+            // 中间按过别的键，或者按的是右边，都不算
+            tap(0xA2);
+            tap(0x41);
+            tap(0xA2);
+            tap(0xA3);
+            tap(0xA3);
+            assert!(queued(&shared).is_empty());
+        }
+
+        #[test]
+        fn corners_fire_once_per_visit() {
+            let at = |wait_ms| Special::Corner {
+                at: CornerAnchor::UpperLeft,
+                wait_ms,
+            };
+            let shared = gesture_shared(vec![special(1, at(100)), special(2, at(500))]);
+            let screen = (0, 0, 1920, 1080);
+            let go = |pos, ms| check_corners(&shared, pos, screen, ms);
+            go((0, 0), 1000);
+            assert!(queued(&shared).is_empty());
+            go((0, 0), 1150);
+            go((0, 0), 1200);
+            assert_eq!(queued(&shared), ["1"]);
+            go((0, 0), 1600);
+            go((0, 0), 1700);
+            assert_eq!(queued(&shared), ["2"]);
+            go((500, 500), 1800);
+            go((0, 0), 1900);
+            go((0, 0), 2050);
+            assert_eq!(queued(&shared), ["1"]);
+        }
+
+        #[test]
+        fn abbreviations_match_the_longest_and_start_over() {
+            let abbr = |t: &str| Special::Typed { text: t.into() };
+            let shared = gesture_shared(vec![special(1, abbr("sig")), special(2, abbr(";sig"))]);
+            let snap = shared.snapshot();
+            let mut hits = Vec::new();
+            for c in "sig ;sig Sig;si".chars() {
+                hits.extend(note_typed(&shared, &snap, c).map(|(n, len)| (n.id, len)));
+            }
+            assert_eq!(hits, [(1, 3), (2, 4)]);
+        }
+
+        #[test]
+        fn calls_from_outside_respect_the_rules() {
+            let mut link = special(2, Special::External);
+            link.name = "link".into();
+            let mut plain = button(1, &[]);
+            plain.name = "plain".into();
+            let shared = gesture_shared(vec![plain, link]);
+            let engine = KeyManagerEngine {
+                state: shared.state.clone(),
+                shared: shared.clone(),
+                stop_action_flag: Default::default(),
+            };
+            let run = |name: &str, web| {
+                engine.call(&Request {
+                    call: Call::Run(name.into()),
+                    web,
+                })
+            };
+            assert_eq!(run("plain", false), Reply::Done);
+            assert_eq!(run("#2", false), Reply::Done);
+            assert_eq!(queued(&shared), ["1", "2"]);
+            assert_eq!(run("nope", false), Reply::NotFound);
+            assert_eq!(run("link", true), Reply::NotAllowed, "默认不收网址");
+            let mut cfg = shared.state.lock().unwrap().config.clone();
+            cfg.options.allow_links = true;
+            engine.sync_config(&cfg);
+            assert_eq!(run("link", true), Reply::Done);
+            assert_eq!(run("plain", true), Reply::NotAllowed);
+            assert_eq!(queued(&shared), ["2"]);
         }
 
         /// 每秒的对账不能把正按着的长按当成已松开。
@@ -6569,6 +7287,46 @@ mod tests {
         assert_eq!(lines(&state), 3);
         execute_action_node(&node, &state, &Arc::new(AtomicBool::new(true)));
         assert_eq!(lines(&state), 1);
+    }
+
+    #[test]
+    fn variables_branches_and_repeats_run_as_written() {
+        use crate::model::{CmpOp, Subject, Test, VarOp};
+        let var = |name: &str, op, value: &str| ActionKind::SetVariable {
+            name: name.into(),
+            op,
+            value: value.into(),
+        };
+        let test = Test {
+            subject: Subject::Variable,
+            name: "flow_n".into(),
+            op: CmpOp::Eq,
+            value: "3".into(),
+        };
+        let steps = [
+            ActionKind::Repeat { times: 3 },
+            var("flow_n", VarOp::Add, "1"),
+            ActionKind::End,
+            ActionKind::If { test },
+            var("flow_r", VarOp::Set, "yes %km_var{flow_n}"),
+            ActionKind::Else,
+            var("flow_r", VarOp::Set, "no"),
+            ActionKind::End,
+        ];
+        let step = |kind| crate::model::ActionStep {
+            kind,
+            ..Default::default()
+        };
+        let node = ActionNode {
+            kind: var("flow_n", VarOp::Set, "0"),
+            extra: steps.into_iter().map(step).collect(),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(EngineState::new(AppConfig::default())));
+        let go = AtomicBool::new(false);
+        execute_action_node(&node, &state, &Arc::new(go));
+        assert_eq!(flow::var("flow_n"), "3");
+        assert_eq!(flow::var("flow_r"), "yes 3");
     }
 
     #[test]

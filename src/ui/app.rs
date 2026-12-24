@@ -280,6 +280,15 @@ impl App {
                 app.toast(Tone::Error, msg);
             }
         }
+        if app.config.options.allow_links && !inert {
+            if let Err(e) = crate::remote::register(true) {
+                app.log(if zh {
+                    format!("登记 dction:// 网址失败：{e}")
+                } else {
+                    format!("Failed to register dction:// links: {e}")
+                });
+            }
+        }
         if let Some(d) = &launch.open_dialog {
             app.open_named(d);
         }
@@ -1486,7 +1495,7 @@ mod tests {
         a.editor = Some(Editor::edit(n, false));
         draw(&mut a, &mut u);
         // 用键盘焦点之外的真实点击逐个切换类型
-        for i in (0..13).chain([4]) {
+        for i in (0..ActionKind::COUNT).chain([4]) {
             let ed = a.editor.as_mut().unwrap();
             ed.switch_kind(i);
             draw(&mut a, &mut u);
@@ -1687,10 +1696,68 @@ mod tests {
         draw(&mut a, &mut u);
         a.inspect.as_mut().unwrap().tab = Tab::Action;
         for size in [(980, 600), (1800, 1000)] {
-            for i in 0..13 {
+            for i in 0..ActionKind::COUNT {
                 a.inspect.as_mut().unwrap().ed.switch_kind(i);
                 u.frame(size, 1.0, |ui| a.render(ui)).unwrap();
                 assert_eq!(root(&a, 2).kind.type_index(), i);
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_are_added_whole_and_filled_from_inside() {
+        let mut a = app("actions");
+        a.actions.selected = Some(13);
+        a.show_action_tab();
+        let kinds = |a: &App| -> Vec<usize> {
+            let n = a.inspect.as_ref().unwrap().ed.node.clone();
+            n.extra.iter().map(|s| s.kind.type_index()).collect()
+        };
+        a.act(super::super::actions::Act::AddStep(15));
+        assert_eq!(kinds(&a).len(), 2);
+        // 停在“如果”上，接着加的放进里面
+        assert_eq!(a.inspect.as_ref().unwrap().step, 1);
+        a.act(super::super::actions::Act::AddStep(14));
+        a.act(super::super::actions::Act::Step(0));
+        a.act(super::super::actions::Act::AddStep(9));
+        a.act(super::super::actions::Act::Step(0));
+        assert_eq!(kinds(&a), [15, 14, 18, 9]);
+    }
+
+    #[test]
+    fn trigger_types_keep_what_was_filled_in() {
+        use crate::model::Special;
+        let mut ed = Editor::edit(node(13, 4), false);
+        let key = ed.node.trigger.clone();
+        ed.switch_way(4);
+        assert!(ed.node.trigger.key.is_none());
+        ed.node.trigger.special = Some(Special::Typed { text: ";a".into() });
+        ed.switch_way(1);
+        ed.switch_way(4);
+        assert!(matches!(&ed.node.trigger.special, Some(Special::Typed { text }) if text == ";a"));
+        ed.switch_way(0);
+        assert_eq!(ed.node.trigger, key);
+    }
+
+    #[test]
+    fn every_trigger_type_draws_in_both_languages() {
+        for zh in [true, false] {
+            for i in 0..super::super::editor::WAYS {
+                let mut a = app("actions");
+                a.config.language = if zh { UiLanguage::Chinese } else { UiLanguage::English };
+                let mut n = node(13, 4);
+                if i > 0 {
+                    n.trigger = Default::default();
+                    n.trigger.special = super::super::editor::new_special(i);
+                }
+                n.condition.variable = Some(Default::default());
+                a.config.active_profile_mut().items = vec![n];
+                a.actions.selected = Some(13);
+                a.show_trigger_tab(false);
+                let mut u = testing::ui();
+                for _ in 0..3 {
+                    draw(&mut a, &mut u);
+                }
             }
         }
     }

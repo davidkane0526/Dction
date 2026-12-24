@@ -50,6 +50,7 @@ use super::ui::{Cursor, KeyPress, Next, Ui};
 use super::{first_frame, tr, LaunchOptions};
 use crate::keys::vk_from_scan;
 use crate::model::AppConfig;
+use crate::remote::{self, MAIN_CLASS};
 use crate::win_engine::PendingPopupMenu;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -182,7 +183,8 @@ pub fn run(config: AppConfig, state: UiStateFile, launch: LaunchOptions) -> Resu
 }
 
 fn create(app: &App, taskbar: bool) -> Result<HWND, String> {
-    let class = wide("DctionMain");
+    // 预览窗口另用一个类名，命令行和网址不会找错窗口
+    let class = wide(if app.inert { "DctionPreview" } else { MAIN_CLASS });
     let title = wide(MAIN_WINDOW_TITLE);
     let s = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
     let size = app.state.window_size.unwrap_or(DEFAULT_SIZE);
@@ -1024,6 +1026,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 frame();
             }
             return 0;
+        }
+        WM_COPYDATA => {
+            let Some(r) = remote::receive(lp) else { return 0 };
+            return match with(|w| w.app.engine.call(&r)) {
+                Some(reply) => reply.to_result(),
+                None => 0,
+            };
         }
         WM_REMOTE => {
             with(|w| {

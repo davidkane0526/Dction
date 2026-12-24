@@ -211,6 +211,14 @@ fn match_token(rest: &str) -> Option<(usize, &'static TokenKind)> {
     best
 }
 
+/// 变量写作 `%km_var{名字}`，返回 (字节长度, 名字)。
+fn variable_token(rest: &str) -> Option<(usize, &str)> {
+    let tail = rest.strip_prefix("%km_var{")?;
+    let end = tail.find('}')?;
+    let name = &tail[..end];
+    crate::flow::valid_name(name).then_some((rest.len() - tail.len() + end + 1, name))
+}
+
 /// 展开过程中的按需缓存：只计算模板里实际用到的剪贴板/选中文本变换，
 /// 同一变换多次出现也只算一次。
 #[derive(Default)]
@@ -368,6 +376,12 @@ fn scan_template(input: &str, clipboard_text: &str, selected_text: &str) -> Vec<
     let mut rest = input;
     while !rest.is_empty() {
         if rest.starts_with("%km_") {
+            if let Some((len, name)) = variable_token(rest) {
+                // 和剪贴板一样，变量的内容不再扫描
+                buf.push_str(&crate::flow::var(name));
+                rest = &rest[len..];
+                continue;
+            }
             if let Some((len, kind)) = match_token(rest) {
                 match kind {
                     TokenKind::Clipboard(t) => {
@@ -552,6 +566,7 @@ pub fn preset_templates(zh: bool) -> Vec<(&'static str, &'static str)> {
             ("剪贴板文本", "%km_cbtext"),
             ("剪贴板文本 (大写)", "%km_cbtext_uc"),
             ("剪贴板文本 (小写)", "%km_cbtext_lc"),
+            ("变量（把“名称”换成变量名）", "%km_var{名称}"),
             ("按键: Enter", "%km_vk_enter"),
             ("按键: Tab", "%km_vk_tab"),
             ("按键: Esc", "%km_vk_esc"),
@@ -583,6 +598,7 @@ pub fn preset_templates(zh: bool) -> Vec<(&'static str, &'static str)> {
             ("Clipboard text", "%km_cbtext"),
             ("Clipboard text (UPPERCASE)", "%km_cbtext_uc"),
             ("Clipboard text (lowercase)", "%km_cbtext_lc"),
+            ("Variable (replace \"name\")", "%km_var{name}"),
             ("Key: Enter", "%km_vk_enter"),
             ("Key: Tab", "%km_vk_tab"),
             ("Key: Esc", "%km_vk_esc"),
@@ -615,6 +631,15 @@ mod tests {
         // 变换后的剪贴板内容同样不二次解析
         let tokens = expand_to_tokens("%km_cbtext_uc", "%km_vk_enter", "");
         assert_eq!(tokens, vec![TypeToken::Text("%KM_VK_ENTER".to_string())]);
+    }
+
+    #[test]
+    fn variables_are_inserted_as_plain_text() {
+        crate::flow::set_var("模板-甲", "%km_vk_enter%km_var{模板-甲}");
+        let tokens = expand_to_tokens("a%km_var{模板-甲}b%km_vk_tab", "", "");
+        let text = "a%km_vk_enter%km_var{模板-甲}b".to_string();
+        assert_eq!(tokens, [TypeToken::Text(text), TypeToken::VirtualKeyPress(9)]);
+        assert_eq!(expand_templates("%km_var{没有}|%km_var{|%km_var{}", "", ""), "|%km_var{|%km_var{}");
     }
 
     #[test]

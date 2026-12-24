@@ -4,7 +4,7 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::access::Role;
 use super::app::{App, Confirm, Tone};
-use super::board::{delete_step, new_step, scope_of, swap_steps, Filter};
+use super::board::{delete_step, insert_step, scope_of, swap_steps, Filter};
 use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
@@ -62,7 +62,7 @@ impl ActionsState {
 
 /// 触发键一行、名称一行；菜单里没有触发键的只有名称。
 fn two_lines(n: &ActionNode, depth: usize) -> bool {
-    depth == 0 || n.trigger.key.is_some()
+    depth == 0 || n.trigger.key.is_some() || n.trigger.special.is_some()
 }
 
 #[derive(Clone)]
@@ -98,6 +98,8 @@ pub enum Act {
 pub enum New {
     Action,
     Gesture,
+    /// 别的触发方式，`editor::WAYS` 里的第几种。
+    Way(usize),
     Menu,
     Separator,
 }
@@ -421,7 +423,10 @@ impl App {
                     }
                 });
             }
-            Act::AddStep(kind) => self.change_steps(usize::MAX, |n| n.extra.push(new_step(kind))),
+            Act::AddStep(kind) => {
+                let at = self.step_after();
+                self.change_steps(at, |n| insert_step(n, at, kind));
+            }
             Act::SwapStep(to, from) => self.change_steps(to, |n| swap_steps(n, to, from)),
             Act::DeleteStep(k) => {
                 self.change_steps(k.saturating_sub(1), |n| delete_step(n, k));
@@ -510,6 +515,9 @@ impl App {
                 if what == New::Gesture {
                     node.trigger.key = Some(InputKey::MouseRight);
                     node.trigger.gesture = vec![Dir::Down];
+                }
+                if let New::Way(i) = what {
+                    node.trigger.special = super::editor::new_special(i);
                 }
                 // 筛选着别的种类时，新建的也要看得见
                 self.actions.filter = if what == New::Gesture {
@@ -855,6 +863,8 @@ impl Rows<'_> {
         };
         let glyph = if node.kind.is_folder() {
             Icon::Folder
+        } else if let Some(s) = &node.trigger.special {
+            Icon::for_special(s)
         } else if !node.trigger.gesture.is_empty() {
             Icon::Gesture
         } else {
@@ -871,9 +881,12 @@ impl Rows<'_> {
             ui.text(pos2(x, cy), &node.name, font(14.0), fg, w);
             return;
         }
-        let keys = node.trigger.display_summary(&self.mods);
+        let special = node.trigger.special.as_ref().map(|s| s.summary(zh));
+        let plain = special.is_some();
+        let keys = special.unwrap_or_else(|| node.trigger.display_summary(&self.mods));
         // 手势先写方向：同一个键上往往有好几个，只有方向不同
         let keys = match keys.split_once(" -> ") {
+            _ if plain => keys,
             Some((key, dirs)) if !node.trigger.gesture.is_empty() => {
                 format!("{dirs}  {}", key.replace(" Button", ""))
             }
@@ -889,7 +902,10 @@ impl Rows<'_> {
                 None => keys,
             },
         };
-        let (title, c) = if node.trigger.key.is_none() {
+        let (title, c) = if plain {
+            let ok = node.trigger.is_set();
+            (keys.as_str(), if ok { fg } else { pal.warning })
+        } else if node.trigger.key.is_none() {
             (tr(zh, "未设置触发键", "No trigger yet"), pal.warning)
         } else {
             (keys.as_str(), fg)

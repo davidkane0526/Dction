@@ -3,14 +3,19 @@
 #[cfg(not(windows))]
 compile_error!("Dction 只支持 Windows");
 
+mod flow;
 mod gesture;
 mod keys;
 mod legacy_import;
 mod model;
+mod remote;
+mod script;
 mod sha256;
 mod snap;
 mod storage;
 mod templates;
+mod touchpad;
+mod triggers;
 mod ui;
 mod updater;
 mod win_engine;
@@ -27,6 +32,8 @@ struct Cli {
     updated: bool,
     preview: bool,
     theme: Option<ThemeMode>,
+    /// 交给正在运行的 Dction 去做，做完就退出。
+    calls: Vec<remote::Request>,
 }
 
 const OPEN_DIALOGS: &[&str] = &[
@@ -53,7 +60,7 @@ const PAGES: &[&str] = &[
 
 fn print_usage() {
     eprintln!(
-        "Dction\n\nUsage: dction [--screenshot <file.png>] [--open-dialog <name>] [--page <name>] [--theme <light|dark>] [--preview] [--updated]\n\nOptions:\n  --screenshot <file.png>   Render the main window, save a PNG screenshot and exit\n                            (exit code 1 on failure)\n  --open-dialog <name>      Open a dialog at startup: {}\n  --page <name>             Open a sidebar page at startup: {}\n  --theme <light|dark>      Override the theme for this run\n  --preview                 Open the window without hooks, tray icon, updates\n                            or the single-instance lock (UI development)\n  --updated                 Show post-update confirmation toast\n  --help                    Show this help",
+        "Dction\n\nUsage: dction [--screenshot <file.png>] [--open-dialog <name>] [--page <name>] [--theme <light|dark>] [--preview] [--updated]\n       dction --run <action> | --set <name>=<value> | --pause | --resume\n\nOptions:\n  --run <action>            Run an enabled action by name or #id in the running Dction\n  --set <name>=<value>      Set a variable\n  --pause, --resume         Pause or resume triggers\n                            Exit codes: 0 ok, 1 failed, 3 not running, 4 not found,\n                            5 paused, 6 not allowed\n  --screenshot <file.png>   Render the main window, save a PNG screenshot and exit\n                            (exit code 1 on failure)\n  --open-dialog <name>      Open a dialog at startup: {}\n  --page <name>             Open a sidebar page at startup: {}\n  --theme <light|dark>      Override the theme for this run\n  --preview                 Open the window without hooks, tray icon, updates\n                            or the single-instance lock (UI development)\n  --updated                 Show post-update confirmation toast\n  --help                    Show this help",
         OPEN_DIALOGS.join(", "),
         PAGES.join(", ")
     );
@@ -67,7 +74,16 @@ fn parse_cli_args() -> Result<Cli, String> {
     let mut updated = false;
     let mut preview = false;
     let mut theme = None;
-    let mut args = std::env::args().skip(1);
+    let mut calls = Vec::new();
+    let mut all: Vec<String> = std::env::args().skip(1).collect();
+    // 网址来自外面，不许夹带别的参数
+    if let Some(url) = all.iter().find(|a| is_link(a)) {
+        let call = remote::parse_url(url).filter(|_| all.len() == 1);
+        calls.push(call.ok_or("invalid dction:// link")?);
+        all.clear();
+    }
+    let call = |call| remote::Request { call, web: false };
+    let mut args = all.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             let value = args
@@ -103,6 +119,19 @@ fn parse_cli_args() -> Result<Cli, String> {
             theme = Some(validate_theme(&value)?);
         } else if let Some(rest) = arg.strip_prefix("--theme=") {
             theme = Some(validate_theme(rest)?);
+        } else if arg == "--run" {
+            let name = args.next().filter(|n| !n.trim().is_empty());
+            let name = name.ok_or("--run requires an action name")?;
+            calls.push(call(remote::Call::Run(name)));
+        } else if arg == "--set" {
+            let v = args.next().unwrap_or_default();
+            let (name, value) = v.split_once('=').ok_or("--set requires name=value")?;
+            if !flow::valid_name(name) {
+                return Err(format!("invalid variable name: {name}"));
+            }
+            calls.push(call(remote::Call::Set(name.trim().into(), value.into())));
+        } else if arg == "--pause" || arg == "--resume" {
+            calls.push(call(remote::Call::Pause(arg == "--pause")));
         } else if arg == "--preview" {
             preview = true;
         } else if arg == updater::AFTER_UPDATE_ARG {
@@ -121,7 +150,13 @@ fn parse_cli_args() -> Result<Cli, String> {
         updated,
         preview,
         theme,
+        calls,
     })
+}
+
+fn is_link(arg: &str) -> bool {
+    let head = arg.trim().get(..remote::SCHEME.len() + 1);
+    head.is_some_and(|h| h.eq_ignore_ascii_case(&format!("{}:", remote::SCHEME)))
 }
 
 fn validate_theme(name: &str) -> Result<ThemeMode, String> {
@@ -163,6 +198,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+    for c in &cli.calls {
+        let reply = remote::send(c);
+        if reply != remote::Reply::Done {
+            eprintln!("Dction: {}", reply.message());
+            std::process::exit(reply as i32);
+        }
+    }
+    if !cli.calls.is_empty() {
+        return;
+    }
     let is_screenshot = cli.screenshot.is_some();
     let standalone = is_screenshot || cli.preview;
 
@@ -173,6 +218,7 @@ fn main() {
 
     if !standalone {
         updater::cleanup_stale_update_files();
+        script::clean_up();
     }
 
     let report = storage::load_config_detailed();
@@ -194,5 +240,16 @@ fn main() {
     if let Err(e) = result {
         eprintln!("Dction: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_link;
+
+    #[test]
+    fn only_our_own_links_count() {
+        assert!(is_link("dction://run/a") && is_link("DCTION:run/a"));
+        assert!(!is_link("--run") && !is_link("dctionx") && !is_link("网址"));
     }
 }

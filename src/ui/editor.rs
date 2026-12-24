@@ -17,9 +17,11 @@ use super::widgets::Note;
 use crate::gesture::{arrows, Dir, MAX_STROKES};
 use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{
-    ActionKind, ActionNode, AppConfig, CornerAnchor, CursorMoveMode, ExceptionScope,
-    ScreenModeCondition, TriState, MAX_STEP_DELAY_MS,
+    ActionKind, ActionNode, AppConfig, CmpOp, CornerAnchor, CursorMoveMode, ExceptionScope,
+    ModKey, ScreenModeCondition, Side, Special, Subject, Test, TouchMotion, TriState, TriggerSpec,
+    MAX_CORNER_WAIT_MS, MAX_STEP_DELAY_MS, MAX_TYPED,
 };
+use crate::{remote, touchpad};
 use crate::win_engine::{CapturedInput, KeyManagerEngine};
 
 const WIDTH: f32 = 864.0;
@@ -27,6 +29,59 @@ const TYPES_W: f32 = 184.0;
 /// 右侧各段之间的留白。
 pub(super) const GAP: f32 = 20.0;
 const PICK_W: f32 = 104.0;
+
+/// 触发方式的种数，第 0 种是按键或鼠标键。
+pub(super) const WAYS: usize = 7;
+
+pub(super) fn way_name(i: usize, zh: bool) -> &'static str {
+    match i {
+        1 => tr(zh, "双击修饰键", "Double-tap a modifier"),
+        2 => tr(zh, "屏幕角落", "Screen corner"),
+        3 => tr(zh, "按住鼠标键滚动", "Hold a button and scroll"),
+        4 => tr(zh, "输入缩写", "Typed abbreviation"),
+        5 => tr(zh, "触控板手势", "Touchpad gesture"),
+        6 => tr(zh, "外部调用", "External call"),
+        _ => tr(zh, "按键或鼠标键", "Key or mouse button"),
+    }
+}
+
+pub(super) fn new_special(i: usize) -> Option<Special> {
+    Some(match i {
+        1 => Special::DoubleTap {
+            key: ModKey::Ctrl,
+            side: Side::Any,
+        },
+        2 => Special::Corner {
+            at: CornerAnchor::UpperRight,
+            wait_ms: 300,
+        },
+        3 => Special::HoldWheel {
+            button: InputKey::MouseRight,
+            up: true,
+        },
+        4 => Special::Typed {
+            text: String::new(),
+        },
+        5 => Special::Touch {
+            fingers: 3,
+            motion: TouchMotion::Tap,
+        },
+        6 => Special::External,
+        _ => return None,
+    })
+}
+
+fn way_of(t: &TriggerSpec) -> usize {
+    match t.special {
+        None => 0,
+        Some(Special::DoubleTap { .. }) => 1,
+        Some(Special::Corner { .. }) => 2,
+        Some(Special::HoldWheel { .. }) => 3,
+        Some(Special::Typed { .. }) => 4,
+        Some(Special::Touch { .. }) => 5,
+        Some(Special::External) => 6,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -74,6 +129,8 @@ pub struct Editor {
     children: usize,
     /// 切走的类型仍保留参数，误点不丢。
     drafts: HashMap<usize, ActionKind>,
+    /// 切走的触发方式也一样。
+    old_ways: HashMap<usize, TriggerSpec>,
     pub capture: Option<Target>,
     pub error: Option<String>,
     /// 等待确认的警告。
@@ -115,6 +172,7 @@ impl Editor {
             children: node.children.len(),
             node,
             drafts: HashMap::new(),
+            old_ways: HashMap::new(),
             capture: None,
             error: None,
             warning: None,
@@ -211,6 +269,21 @@ impl Editor {
     fn recheck(&mut self) {
         self.confirmed = false;
         self.warning = None;
+    }
+
+    pub(super) fn switch_way(&mut self, to: usize) {
+        let from = way_of(&self.node.trigger);
+        if from == to {
+            return;
+        }
+        let next = self.old_ways.remove(&to).unwrap_or_else(|| TriggerSpec {
+            special: new_special(to),
+            ..Default::default()
+        });
+        let old = std::mem::replace(&mut self.node.trigger, next);
+        self.old_ways.insert(from, old);
+        self.error = None;
+        self.recheck();
     }
 
     pub(super) fn switch_kind(&mut self, to: usize) {
@@ -441,9 +514,10 @@ impl Ctx<'_> {
         let mut to = None;
         ui.scroll_box("types", left, |ui, top| {
             let cur = ed.node.kind.type_index();
-            for i in 0..13 {
+            let kinds = super::board::main_kinds();
+            for (row, i) in kinds.iter().copied().enumerate() {
                 let r = Rect::from_min_size(
-                    top + vec2(0.0, i as f32 * 36.0),
+                    top + vec2(0.0, row as f32 * 36.0),
                     vec2(TYPES_W - 4.0, 35.0),
                 );
                 let icon = Icon::for_action(&ActionKind::default_for_index(i));
@@ -456,7 +530,7 @@ impl Ctx<'_> {
                     ui.circle(pos2(r.max.x - 10.0, r.center().y), 2.5, ui.pal.accent);
                 }
             }
-            13.0 * 36.0 - 1.0
+            kinds.len() as f32 * 36.0 - 1.0
         });
         if let Some(i) = to {
             ed.switch_kind(i);
@@ -642,6 +716,26 @@ impl Ctx<'_> {
     fn trigger(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
         let zh = self.zh;
         section(ui, rows, tr(zh, "触发", "Trigger"));
+        let mut way = way_of(&ed.node.trigger);
+        let ways: Vec<_> = (0..WAYS).map(|i| (i, way_name(i, zh))).collect();
+        let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+        ui.name_next(tr(zh, "触发方式", "Trigger type"));
+        if ui.select("way", r, &mut way, &ways) {
+            ed.stop_capture(self.engine);
+            ed.switch_way(way);
+            ui.redo();
+        }
+        rows.y += CTRL_H + 12.0;
+        if let Some(mut s) = ed.node.trigger.special.take() {
+            let old = s.clone();
+            ui.scoped(("way", way), |ui| self.special(ui, rows, &mut s, &ed.node));
+            if s != old {
+                ed.recheck();
+                ui.redo();
+            }
+            ed.node.trigger.special = Some(s);
+            return;
+        }
         let (mut key, mut mods) = (ed.node.trigger.key, ed.node.trigger.modifiers);
         let hint = tr(zh, "点击录入触发键", "Click to record a trigger");
         let at = self.capture_row(
@@ -740,6 +834,238 @@ impl Ctx<'_> {
         rows.y = sub.y;
     }
 
+    /// 按键以外的触发方式各自的参数。
+    fn special(&self, ui: &mut Ui, rows: &mut Rows, s: &mut Special, node: &ActionNode) {
+        let zh = self.zh;
+        let hint = |ui: &mut Ui, rows: &mut Rows, cn, en| {
+            rows.y += ui.hint(rows.at(), rows.w, tr(zh, cn, en)) + 4.0;
+        };
+        let mut sub = Rows::new(rows.at(), rows.w);
+        match s {
+            Special::DoubleTap { key, side } => {
+                let right = ui.row(&mut sub, tr(zh, "修饰键", "Modifier"), "", 232.0);
+                let keys = [
+                    (ModKey::Ctrl, "Ctrl"),
+                    (ModKey::Shift, "Shift"),
+                    (ModKey::Alt, "Alt"),
+                    (ModKey::Win, "Win"),
+                ];
+                ui.segmented("mod", right, key, &keys);
+                let right = ui.row(&mut sub, tr(zh, "左右", "Side"), "", 200.0);
+                let sides = [
+                    (Side::Any, tr(zh, "不分", "Either")),
+                    (Side::Left, tr(zh, "左边", "Left")),
+                    (Side::Right, tr(zh, "右边", "Right")),
+                ];
+                ui.segmented("side", right, side, &sides);
+                rows.y = sub.y + 4.0;
+                hint(
+                    ui,
+                    rows,
+                    "快速单独按两下，第二下松开时执行。和别的键一起按不算，这个键原来的作用不变。",
+                    "Tap it twice quickly on its own; runs when released. Shortcuts using this key are unaffected.",
+                );
+            }
+            Special::Corner { at, wait_ms } => {
+                let corners = [
+                    (CornerAnchor::UpperLeft, tr(zh, "左上", "Top left")),
+                    (CornerAnchor::UpperRight, tr(zh, "右上", "Top right")),
+                    (CornerAnchor::LowerLeft, tr(zh, "左下", "Bottom left")),
+                    (CornerAnchor::LowerRight, tr(zh, "右下", "Bottom right")),
+                ];
+                let chips = corners.map(|(c, n)| (n, c == *at));
+                let (hit, h) = ui.chips("corner", rows.at(), rows.w, &chips);
+                if let Some(i) = hit {
+                    *at = corners[i].0;
+                }
+                rows.y += h + 10.0;
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let mut right = ui.row(&mut sub, tr(zh, "停留多久", "Stay for"), "", 140.0);
+                ui.number("stay", &mut right, wait_ms, MAX_CORNER_WAIT_MS, " ms");
+                rows.y = sub.y + 4.0;
+                hint(
+                    ui,
+                    rows,
+                    "光标推到角落并停够时间就执行，离开后才能再次触发。按着鼠标键拖动时不算。",
+                    "Runs once the pointer rests in the corner, and again only after it leaves. Ignored while dragging.",
+                );
+            }
+            Special::HoldWheel { button, up } => {
+                let right = ui.row(&mut sub, tr(zh, "按住", "Hold"), "", 208.0);
+                let buttons = [
+                    (InputKey::MouseRight, tr(zh, "右键", "Right button")),
+                    (InputKey::MouseMiddle, tr(zh, "中键", "Middle button")),
+                    (InputKey::MouseX1, tr(zh, "侧键 1", "Side button 1")),
+                    (InputKey::MouseX2, tr(zh, "侧键 2", "Side button 2")),
+                ];
+                ui.dropdown("button", right, 200.0, button, &buttons);
+                let right = ui.row(&mut sub, tr(zh, "滚轮方向", "Scroll"), "", 208.0);
+                let ways = [
+                    (true, tr(zh, "向上", "Up")),
+                    (false, tr(zh, "向下", "Down")),
+                ];
+                ui.segmented("up", right, up, &ways);
+                rows.y = sub.y + 4.0;
+                hint(
+                    ui,
+                    rows,
+                    "每滚一格执行一次。只按不滚时，这个键照常单击和拖动。",
+                    "Runs once per notch. Without scrolling, the button still clicks and drags as usual.",
+                );
+            }
+            Special::Typed { text } => {
+                rows.y += ui.label(rows.at(), tr(zh, "缩写", "Abbreviation"));
+                let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+                let opt = TextOpt {
+                    hint: tr(zh, "例如 ;sig", "e.g. ;sig"),
+                    accept: |c| !c.is_whitespace() && !c.is_control(),
+                    ..Default::default()
+                };
+                ui.text_box("typed", r, text, opt);
+                if text.chars().count() > MAX_TYPED {
+                    *text = text.chars().take(MAX_TYPED).collect();
+                }
+                rows.y += CTRL_H + 10.0;
+                hint(
+                    ui,
+                    rows,
+                    "在任何程序里打完这几个字，就把它们删掉并执行动作，区分大小写。用中文输入法时请选英文字母或符号；开头加个符号不容易误触。",
+                    "When you finish typing this in any app, it is erased and the action runs. Case matters. Starting with a symbol avoids accidents.",
+                );
+                hint(
+                    ui,
+                    rows,
+                    "为了认出缩写，会在内存里记住刚打的几十个字，不保存也不写日志。",
+                    "To spot it, the last few dozen characters are kept in memory only, never saved or logged.",
+                );
+            }
+            Special::Touch { fingers, motion } => {
+                if !touchpad::present() {
+                    let t = tr(
+                        zh,
+                        "没有检测到精确式触控板，这个触发器暂时不会起作用。",
+                        "No precision touchpad was found, so this trigger will not fire.",
+                    );
+                    rows.y += ui.banner(rows.at(), rows.w, Note::Warning, t) + 12.0;
+                }
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let right = ui.row(&mut sub, tr(zh, "手指", "Fingers"), "", 208.0);
+                ui.segmented("fingers", right, fingers, &[(3, "3"), (4, "4"), (5, "5")]);
+                let right = ui.row(&mut sub, tr(zh, "动作", "Motion"), "", 208.0);
+                let motions = [
+                    (TouchMotion::Tap, tr(zh, "轻点", "Tap")),
+                    (TouchMotion::Swipe(Dir::Up), tr(zh, "向上滑", "Swipe up")),
+                    (TouchMotion::Swipe(Dir::Down), tr(zh, "向下滑", "Swipe down")),
+                    (TouchMotion::Swipe(Dir::Left), tr(zh, "向左滑", "Swipe left")),
+                    (TouchMotion::Swipe(Dir::Right), tr(zh, "向右滑", "Swipe right")),
+                ];
+                ui.dropdown("motion", right, 200.0, motion, &motions);
+                rows.y = sub.y + 4.0;
+                hint(
+                    ui,
+                    rows,
+                    "Windows 自己的三指、四指手势会同时发生，Dction 拦不住。请在 Windows 设置的“触控板”里把同样的手势改成“无”。",
+                    "Windows' own three- and four-finger gestures still happen; Dction cannot block them. Set the same gesture to \"Nothing\" in Windows touchpad settings.",
+                );
+            }
+            Special::External => {
+                hint(
+                    ui,
+                    rows,
+                    "由别的程序、快捷方式或脚本来触发。Dction 要在运行，动作要启用。",
+                    "Started by another program, shortcut or script while Dction is running and the action is on.",
+                );
+                rows.y += 6.0;
+                let exe = std::env::current_exe().unwrap_or_default();
+                let name = node.name.replace('"', "");
+                let command = format!("\"{}\" --run \"{name}\"", exe.display());
+                let url = remote::run_url(&node.name);
+                for (key, title, value) in [
+                    ("command", tr(zh, "命令行", "Command line"), command),
+                    ("url", tr(zh, "网址", "Link"), url),
+                ] {
+                    rows.y += ui.label(rows.at(), title);
+                    let copy = tr(zh, "复制", "Copy");
+                    let w = ui.button_width(copy, false);
+                    let mut v = value.clone();
+                    let r = Rect::from_min_size(rows.at(), vec2(rows.w - w - 8.0, CTRL_H));
+                    let opt = TextOpt {
+                        enabled: false,
+                        ..Default::default()
+                    };
+                    ui.text_box(key, r, &mut v, opt);
+                    let mut left = pos2(r.max.x + 8.0, r.center().y);
+                    ui.scoped(key, |ui| {
+                        if ui.button_left(&mut left, copy, Look::Secondary, None) {
+                            (ui.clipboard.1)(&value);
+                        }
+                    });
+                    rows.y += CTRL_H + 12.0;
+                }
+                if !self.cfg.options.allow_links {
+                    hint(
+                        ui,
+                        rows,
+                        "网址现在不能用，要先在“选项 → 外部调用”里打开。",
+                        "Links are off. Turn them on in Options under External calls.",
+                    );
+                }
+            }
+        }
+    }
+
+    /// 编辑一个判断；`fixed` 时只能看变量。
+    pub(super) fn test(&self, ui: &mut Ui, rows: &mut Rows, t: &mut Test, fixed: bool) {
+        let zh = self.zh;
+        if !fixed {
+            let subjects = Subject::ALL.map(|s| (s, s.label(zh)));
+            let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+            ui.name_next(tr(zh, "判断什么", "Check"));
+            if ui.select("subject", r, &mut t.subject, &subjects) {
+                if !t.subject.ops().contains(&t.op) {
+                    t.op = CmpOp::Eq;
+                }
+                ui.redo();
+            }
+            rows.y += CTRL_H + 8.0;
+        }
+        if t.subject == Subject::Variable {
+            let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+            let hint = tr(zh, "变量名", "Variable name");
+            ui.name_next(hint);
+            let opt = TextOpt {
+                hint,
+                ..Default::default()
+            };
+            ui.text_box("var-name", r, &mut t.name, opt);
+            rows.y += CTRL_H + 8.0;
+        }
+        let ops: Vec<_> = (t.subject.ops().iter())
+            .map(|o| (*o, t.subject.op_label(*o, zh)))
+            .collect();
+        let w = 132.0;
+        let r = Rect::from_min_size(rows.at(), vec2(w, CTRL_H));
+        ui.name_next(tr(zh, "怎么比较", "Comparison"));
+        if ui.select("op", r, &mut t.op, &ops) {
+            ui.redo();
+        }
+        let r = Rect::from_min_size(rows.at() + vec2(w + 8.0, 0.0), vec2(rows.w - w - 8.0, CTRL_H));
+        let hint = match t.subject {
+            Subject::App | Subject::Running => tr(zh, "例如 chrome.exe", "e.g. chrome.exe"),
+            Subject::File => tr(zh, r"例如 D:\文档\清单.txt", r"e.g. D:\list.txt"),
+            Subject::Time => tr(zh, "例如 9:00-18:00", "e.g. 9:00-18:00"),
+            Subject::Title | Subject::Clipboard => tr(zh, "文字", "Text"),
+            Subject::Variable => tr(zh, "值；留空表示没设过", "Value; blank means not set"),
+        };
+        ui.name_next(tr(zh, "比较的内容", "Value"));
+        let opt = TextOpt {
+            hint,
+            ..Default::default()
+        };
+        ui.text_box("value", r, &mut t.value, opt);
+        rows.y += CTRL_H + 8.0;
+    }
+
     /// 按住触发键画出的方向。
     fn gesture(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
         let zh = self.zh;
@@ -782,6 +1108,10 @@ impl Ctx<'_> {
 
     fn conditions(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
         let zh = self.zh;
+        // 外部调用不看条件
+        if ed.node.trigger.special == Some(Special::External) {
+            return;
+        }
         section(ui, rows, tr(zh, "生效条件", "Conditions"));
         let c = &mut ed.node.condition;
         let rules = &self.cfg.exceptions;
@@ -922,7 +1252,19 @@ impl Ctx<'_> {
         ui.label(cell(3), tr(zh, "前台程序", "Foreground app"));
         let r = Rect::from_min_size(cell(3) + vec2(0.0, h), vec2(q, CTRL_H));
         ui.select("screen", r, &mut c.fullscreen, &screens);
-        rows.y += line * (4 / cols) as f32 - 12.0;
+        rows.y += line * (4 / cols) as f32 - 8.0;
+        let mut sub = Rows::new(rows.at(), rows.w);
+        let mut on = c.variable.is_some();
+        let t = tr(zh, "只在变量满足时触发", "Only when a variable matches");
+        if ui.switch_row(&mut sub, t, "", &mut on) {
+            c.variable = on.then(Test::default);
+            ui.redo();
+        }
+        rows.y = sub.y;
+        if let Some(t) = &mut c.variable {
+            rows.y += 4.0;
+            ui.scoped("only-if", |ui| self.test(ui, rows, t, true));
+        }
     }
 }
 

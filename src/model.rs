@@ -153,6 +153,118 @@ pub struct TriggerSpec {
     /// 按住触发键（鼠标键）画出的方向；空表示不是手势
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gesture: Vec<Dir>,
+    /// 按键以外的触发方式；有它时上面各项不起作用，`key` 为空
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special: Option<Special>,
+}
+
+/// 按键以外的触发方式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Special {
+    /// 快速按两下修饰键
+    DoubleTap { key: ModKey, side: Side },
+    /// 光标停在屏幕角落
+    Corner { at: CornerAnchor, wait_ms: u32 },
+    /// 按住鼠标键滚动滚轮
+    HoldWheel { button: InputKey, up: bool },
+    /// 打出一段文字
+    Typed { text: String },
+    /// 触控板多指手势
+    Touch { fingers: u8, motion: TouchMotion },
+    /// 只由命令行或网址触发
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModKey {
+    Ctrl,
+    Shift,
+    Alt,
+    Win,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Side {
+    #[default]
+    Any,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchMotion {
+    Tap,
+    Swipe(Dir),
+}
+
+/// 缩写最长多少字。
+pub const MAX_TYPED: usize = 32;
+/// 在角落最多等多久。
+pub const MAX_CORNER_WAIT_MS: u32 = 5_000;
+
+impl Special {
+    /// 必填的都填了。
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Special::Typed { text } => text.trim().chars().count() >= 2,
+            Special::HoldWheel { button, .. } => button.can_draw_gesture(),
+            _ => true,
+        }
+    }
+
+    pub fn summary(&self, zh: bool) -> String {
+        let t = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        match self {
+            Special::DoubleTap { key, side } => {
+                let side = match side {
+                    Side::Any => "",
+                    Side::Left => t("左 ", "left "),
+                    Side::Right => t("右 ", "right "),
+                };
+                format!("{}{side}{key:?}", t("双击 ", "Double-tap "))
+            }
+            Special::Corner { at, .. } => t(
+                match at {
+                    CornerAnchor::UpperLeft => "屏幕左上角",
+                    CornerAnchor::UpperRight => "屏幕右上角",
+                    CornerAnchor::LowerLeft => "屏幕左下角",
+                    CornerAnchor::LowerRight => "屏幕右下角",
+                },
+                match at {
+                    CornerAnchor::UpperLeft => "Top-left corner",
+                    CornerAnchor::UpperRight => "Top-right corner",
+                    CornerAnchor::LowerLeft => "Bottom-left corner",
+                    CornerAnchor::LowerRight => "Bottom-right corner",
+                },
+            )
+            .into(),
+            Special::HoldWheel { button, up } => {
+                let b = match button {
+                    InputKey::MouseRight => t("右键", "Right"),
+                    InputKey::MouseMiddle => t("中键", "Middle"),
+                    InputKey::MouseX1 => t("侧键 1", "X1"),
+                    InputKey::MouseX2 => t("侧键 2", "X2"),
+                    _ => "?",
+                };
+                let w = match up {
+                    true => t("滚轮向上", "wheel up"),
+                    false => t("滚轮向下", "wheel down"),
+                };
+                format!("{b} + {w}")
+            }
+            Special::Typed { text } if text.trim().is_empty() => {
+                t("输入缩写（未填）", "Typed text (empty)").into()
+            }
+            Special::Typed { text } => format!("{}{text}", t("输入 ", "Type ")),
+            Special::Touch { fingers, motion } => match (motion, zh) {
+                (TouchMotion::Tap, true) => format!("{fingers} 指轻点"),
+                (TouchMotion::Tap, false) => format!("{fingers}-finger tap"),
+                (TouchMotion::Swipe(d), true) => format!("{fingers} 指滑动 {}", d.arrow()),
+                (TouchMotion::Swipe(d), false) => format!("{fingers}-finger swipe {}", d.arrow()),
+            },
+            Special::External => t("外部调用", "External call").into(),
+        }
+    }
 }
 
 impl Default for TriggerSpec {
@@ -165,12 +277,24 @@ impl Default for TriggerSpec {
             long_press: false,
             long_press_tacts: 2,
             gesture: Vec::new(),
+            special: None,
         }
     }
 }
 
 impl TriggerSpec {
+    /// 已经选好触发方式。
+    pub fn is_set(&self) -> bool {
+        match &self.special {
+            Some(s) => s.is_ready(),
+            None => self.key.is_some(),
+        }
+    }
+
     pub fn display_summary(&self, user_mod_names: &[String]) -> String {
+        if let Some(s) = &self.special {
+            return s.summary(true);
+        }
         let Some(k) = self.key else {
             return "(未定义)".to_string();
         };
@@ -204,6 +328,164 @@ pub struct ConditionSpec {
     pub num_lock: TriState,
     pub scroll_lock: TriState,
     pub fullscreen: ScreenModeCondition,
+    /// 变量满足时才触发
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable: Option<Test>,
+}
+
+/// 条件看的是什么
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Subject {
+    #[default]
+    Variable,
+    App,
+    Title,
+    Clipboard,
+    Running,
+    File,
+    Time,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CmpOp {
+    #[default]
+    Eq,
+    Ne,
+    Contains,
+    Gt,
+    Lt,
+}
+
+impl Subject {
+    pub const ALL: [Subject; 7] = [
+        Subject::Variable,
+        Subject::App,
+        Subject::Title,
+        Subject::Clipboard,
+        Subject::Running,
+        Subject::File,
+        Subject::Time,
+    ];
+
+    pub fn label(self, zh: bool) -> &'static str {
+        let (cn, en) = match self {
+            Subject::Variable => ("变量", "Variable"),
+            Subject::App => ("当前程序", "Active app"),
+            Subject::Title => ("窗口标题", "Window title"),
+            Subject::Clipboard => ("剪贴板文本", "Clipboard text"),
+            Subject::Running => ("正在运行的程序", "Running app"),
+            Subject::File => ("文件或文件夹", "File or folder"),
+            Subject::Time => ("现在的时间", "Current time"),
+        };
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+
+    /// 可用的比较方式；只有是和不是的，用 `Eq` 和 `Ne`。
+    pub fn ops(self) -> &'static [CmpOp] {
+        match self {
+            Subject::Variable | Subject::Title | Subject::Clipboard => {
+                &[CmpOp::Eq, CmpOp::Ne, CmpOp::Contains, CmpOp::Gt, CmpOp::Lt]
+            }
+            _ => &[CmpOp::Eq, CmpOp::Ne],
+        }
+    }
+
+    pub fn op_label(self, op: CmpOp, zh: bool) -> &'static str {
+        let (cn, en) = match (self, op) {
+            (Subject::Running, CmpOp::Ne) => ("没在运行", "is not running"),
+            (Subject::Running, _) => ("在运行", "is running"),
+            (Subject::File, CmpOp::Ne) => ("不存在", "does not exist"),
+            (Subject::File, _) => ("存在", "exists"),
+            (Subject::Time, CmpOp::Ne) => ("不在时段内", "is outside"),
+            (Subject::Time, _) => ("在时段内", "is within"),
+            (Subject::App, CmpOp::Ne) => ("不是", "is not"),
+            (Subject::App, _) => ("是", "is"),
+            (_, CmpOp::Eq) => ("等于", "equals"),
+            (_, CmpOp::Ne) => ("不等于", "does not equal"),
+            (_, CmpOp::Contains) => ("包含", "contains"),
+            (_, CmpOp::Gt) => ("大于", "is greater than"),
+            (_, CmpOp::Lt) => ("小于", "is less than"),
+        };
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+}
+
+/// 一个判断
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Test {
+    pub subject: Subject,
+    /// 变量名，只有判断变量时用
+    pub name: String,
+    pub op: CmpOp,
+    pub value: String,
+}
+
+impl Test {
+    pub fn is_ready(&self) -> bool {
+        match self.subject {
+            Subject::Variable => crate::flow::valid_name(&self.name),
+            Subject::Time => crate::flow::parse_span(&self.value).is_some(),
+            _ => !self.value.trim().is_empty(),
+        }
+    }
+
+    pub fn summary(&self, zh: bool) -> String {
+        let what = match self.subject {
+            Subject::Variable => self.name.trim(),
+            s => s.label(zh),
+        };
+        let op = self.subject.op_label(self.op, zh);
+        let value: String = self.value.chars().take(24).collect();
+        match self.subject {
+            Subject::Running | Subject::File => format!("{value} {op}"),
+            _ => format!("{what} {op} {value}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VarOp {
+    #[default]
+    Set,
+    Add,
+    Toggle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScriptLang {
+    #[default]
+    PowerShell,
+    Batch,
+    Python,
+}
+
+impl ScriptLang {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScriptLang::PowerShell => "PowerShell",
+            ScriptLang::Batch => "CMD",
+            ScriptLang::Python => "Python",
+        }
+    }
+}
+
+/// 脚本的输出放到哪
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScriptOutput {
+    #[default]
+    Ignore,
+    Paste,
+    Clipboard,
+    Variable,
 }
 
 /// 弹出菜单显示位置（对应 Dialog 156）
@@ -635,6 +917,7 @@ pub struct ActionStep {
     pub disabled: bool,
     /// 上一步结束后等多久（毫秒）
     pub delay_ms: u32,
+    #[serde(flatten, with = "kind_format")]
     pub kind: ActionKind,
 }
 
@@ -870,6 +1153,73 @@ pub enum ActionKind {
         #[serde(default)]
         slot: usize,
     },
+    // 从这里往下的种类 v0.1 不认识，写进配置时要绕开，见 `kind_format`
+    RunScript {
+        #[serde(default)]
+        lang: ScriptLang,
+        #[serde(default)]
+        code: String,
+        #[serde(default)]
+        visible: bool,
+        /// 最长运行多少秒，0 为不限
+        #[serde(default)]
+        limit_s: u32,
+        #[serde(default)]
+        output: ScriptOutput,
+        /// 输出存进哪个变量
+        #[serde(default)]
+        var: String,
+    },
+    SetVariable {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        op: VarOp,
+        #[serde(default)]
+        value: String,
+    },
+    If {
+        #[serde(default)]
+        test: Test,
+    },
+    Else,
+    Repeat {
+        #[serde(default)]
+        times: u32,
+    },
+    End,
+}
+
+/// v0.1 碰到不认识的动作种类会整份配置都读不出来，而它和测试版共用一份配置。
+/// 所以新种类写在 `more` 里，`kind` 留一个什么也不做的动作给旧版看。
+mod kind_format {
+    use super::ActionKind;
+    use serde::ser::SerializeStruct;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(kind: &ActionKind, s: S) -> Result<S::Ok, S::Error> {
+        let new = kind.is_new();
+        let mut out = s.serialize_struct("Kind", 1 + usize::from(new))?;
+        if new {
+            out.serialize_field("kind", &ActionKind::default())?;
+            out.serialize_field("more", kind)?;
+        } else {
+            out.serialize_field("kind", kind)?;
+        }
+        out.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ActionKind, D::Error> {
+        #[derive(Deserialize)]
+        struct Both {
+            #[serde(default)]
+            kind: ActionKind,
+            #[serde(default)]
+            more: Option<ActionKind>,
+        }
+        let both = Both::deserialize(d)?;
+        Ok(both.more.unwrap_or(both.kind))
+    }
 }
 
 impl Default for ActionKind {
@@ -885,6 +1235,26 @@ impl Default for ActionKind {
 }
 
 impl ActionKind {
+    /// 种类总数，编号从 0 到这里（不含）。
+    pub const COUNT: usize = 19;
+
+    fn is_new(&self) -> bool {
+        (13..Self::COUNT).contains(&self.type_index())
+    }
+
+    /// 只管走向，自己不做事。
+    pub fn is_flow(&self) -> bool {
+        matches!(
+            self,
+            ActionKind::If { .. } | ActionKind::Else | ActionKind::Repeat { .. } | ActionKind::End
+        )
+    }
+
+    /// 只有跟在“如果”后面才有意义，不能当第一个动作。
+    pub fn needs_opening(idx: usize) -> bool {
+        matches!(idx, 16 | 18)
+    }
+
     pub fn type_index(&self) -> usize {
         match self {
             ActionKind::PopupMenu { .. } => 0,
@@ -900,6 +1270,12 @@ impl ActionKind {
             ActionKind::SystemCommand { .. } => 10,
             ActionKind::KeyManagerControl { .. } => 11,
             ActionKind::ExtendedClipboard { .. } => 12,
+            ActionKind::RunScript { .. } => 13,
+            ActionKind::SetVariable { .. } => 14,
+            ActionKind::If { .. } => 15,
+            ActionKind::Else => 16,
+            ActionKind::Repeat { .. } => 17,
+            ActionKind::End => 18,
             ActionKind::MenuSeparator => 99,
         }
     }
@@ -918,6 +1294,14 @@ impl ActionKind {
                 blank(bare.unwrap_or(u))
             }
             ActionKind::CreateEmail { to, .. } => blank(to),
+            ActionKind::RunScript {
+                code, output, var, ..
+            } => {
+                let no_var = *output == ScriptOutput::Variable && !crate::flow::valid_name(var);
+                blank(code) || no_var
+            }
+            ActionKind::SetVariable { name, .. } => !crate::flow::valid_name(name),
+            ActionKind::If { test } => !test.is_ready(),
             _ => false,
         }
     }
@@ -991,6 +1375,25 @@ impl ActionKind {
                 op: ExtClipboardOp::CopyTo,
                 slot: 0,
             },
+            13 => ActionKind::RunScript {
+                lang: ScriptLang::PowerShell,
+                code: String::new(),
+                visible: false,
+                limit_s: 30,
+                output: ScriptOutput::Ignore,
+                var: String::new(),
+            },
+            14 => ActionKind::SetVariable {
+                name: String::new(),
+                op: VarOp::Set,
+                value: String::new(),
+            },
+            15 => ActionKind::If {
+                test: Test::default(),
+            },
+            16 => ActionKind::Else,
+            17 => ActionKind::Repeat { times: 3 },
+            18 => ActionKind::End,
             _ => ActionKind::KeyCombination {
                 key: None,
                 modifiers: ModifierFlags::default(),
@@ -1016,6 +1419,12 @@ impl ActionKind {
                 10 => "系统命令",
                 11 => "控制 Dction",
                 12 => "扩展剪贴板",
+                13 => "运行脚本",
+                14 => "设置变量",
+                15 => "如果",
+                16 => "否则",
+                17 => "重复",
+                18 => "结束",
                 _ => "动作",
             }
         } else {
@@ -1033,6 +1442,12 @@ impl ActionKind {
                 10 => "System command",
                 11 => "Dction control",
                 12 => "Extended Clipboard",
+                13 => "Run script",
+                14 => "Set variable",
+                15 => "If",
+                16 => "Else",
+                17 => "Repeat",
+                18 => "End",
                 _ => "Action",
             }
         }
@@ -1062,6 +1477,12 @@ impl ActionKind {
             ActionKind::SystemCommand { .. } => "SYS",
             ActionKind::KeyManagerControl { .. } => "CTRL",
             ActionKind::ExtendedClipboard { .. } => "CLIP",
+            ActionKind::RunScript { .. } => "PS",
+            ActionKind::SetVariable { .. } => "VAR",
+            ActionKind::If { .. } => "IF",
+            ActionKind::Else => "ELSE",
+            ActionKind::Repeat { .. } => "LOOP",
+            ActionKind::End => "END",
         }
     }
 
@@ -1296,6 +1717,31 @@ impl ActionKind {
                 };
                 format!("{} #{}", op_s, slot + 1)
             }
+            ActionKind::RunScript { lang, code, .. } => {
+                let line = code.lines().map(str::trim).find(|l| !l.is_empty());
+                let line: String = line.unwrap_or("").chars().take(24).collect();
+                format!("{}: {line}", lang.label())
+            }
+            ActionKind::SetVariable { name, op, value } => {
+                let value: String = value.chars().take(24).collect();
+                let name = name.trim();
+                match (op, zh) {
+                    (VarOp::Set, _) => format!("{name} = {value}"),
+                    (VarOp::Add, true) => format!("{name} 加 {value}"),
+                    (VarOp::Add, false) => format!("Add {value} to {name}"),
+                    (VarOp::Toggle, true) => format!("切换 {name}"),
+                    (VarOp::Toggle, false) => format!("Toggle {name}"),
+                }
+            }
+            ActionKind::If { test } => {
+                let head = if zh { "如果" } else { "If" };
+                format!("{head} {}", test.summary(zh))
+            }
+            ActionKind::Repeat { times } if zh => format!("重复 {times} 次"),
+            ActionKind::Repeat { times } => format!("Repeat {times} times"),
+            ActionKind::Else | ActionKind::End => {
+                Self::type_name_by_index(self.type_index(), zh).into()
+            }
         }
     }
 }
@@ -1310,6 +1756,7 @@ pub struct ActionNode {
     pub auto_name: bool,
     pub trigger: TriggerSpec,
     pub condition: ConditionSpec,
+    #[serde(flatten, with = "kind_format")]
     pub kind: ActionKind,
     pub children: Vec<ActionNode>,
     pub expanded: bool,
@@ -1417,6 +1864,8 @@ pub struct AppOptions {
     pub export_clipboard: bool,
     /// 拖动窗口吸附
     pub snap: SnapOptions,
+    /// 允许用 dction:// 网址触发
+    pub allow_links: bool,
 }
 
 impl Default for AppOptions {
@@ -1435,6 +1884,7 @@ impl Default for AppOptions {
             record_stop_vk: 0x7B,  // VK_F12 (123)
             export_clipboard: false,
             snap: SnapOptions::default(),
+            allow_links: false,
         }
     }
 }
@@ -1497,6 +1947,10 @@ fn sanitize_key(key: &mut Option<InputKey>) {
     }
 }
 
+/// “重复”最多几次
+pub const MAX_REPEAT: u32 = 1_000;
+/// 脚本最长限时（秒）
+pub const MAX_SCRIPT_S: u32 = 86_400;
 const MAX_COORD: i32 = 100_000;
 const MAX_MENU_OFFSET: i32 = 10_000;
 const MAX_WINDOW_SIZE: i32 = 100_000;
@@ -1573,6 +2027,8 @@ fn clamp_action_kind(kind: &mut ActionKind) {
         ActionKind::ExtendedClipboard { slot, .. } => {
             *slot = (*slot).min(EXTENDED_CLIPBOARD_SLOTS - 1);
         }
+        ActionKind::Repeat { times } => *times = (*times).min(MAX_REPEAT),
+        ActionKind::RunScript { limit_s, .. } => *limit_s = (*limit_s).min(MAX_SCRIPT_S),
         _ => {}
     }
 }
@@ -1879,6 +2335,19 @@ impl AppConfig {
             node.trigger.long_press_tacts = node.trigger.long_press_tacts.clamp(1, 50);
             sanitize_key(&mut node.trigger.key);
             sanitize_key(&mut node.trigger.second_press);
+            match &mut node.trigger.special {
+                Some(Special::Corner { wait_ms, .. }) => {
+                    *wait_ms = (*wait_ms).min(MAX_CORNER_WAIT_MS);
+                }
+                Some(Special::Typed { text }) if text.chars().count() > MAX_TYPED => {
+                    *text = text.chars().take(MAX_TYPED).collect();
+                }
+                Some(Special::Touch { fingers, .. }) => {
+                    use crate::touchpad::{MAX_FINGERS, MIN_FINGERS};
+                    *fingers = (*fingers).clamp(MIN_FINGERS, MAX_FINGERS);
+                }
+                _ => {}
+            }
             clamp_action_kind(&mut node.kind);
             node.trigger.gesture.truncate(MAX_STROKES);
             node.extra.truncate(MAX_EXTRA_STEPS);
@@ -2366,6 +2835,46 @@ mod tests {
         assert!(cfg.check_tree_limits().is_err());
         cfg.validate_and_clamp(); // 迭代实现，不应栈溢出
         assert_eq!(cfg.profiles[0].count_stats(), (200, 1));
+    }
+
+    /// v0.1 只认得原来的种类：把不认识的字段全去掉后，`kind` 仍要是它读得懂的。
+    #[test]
+    fn new_kinds_stay_readable_for_older_versions() {
+        for i in 0..ActionKind::COUNT {
+            let mut n = node(1, ActionKind::default_for_index(i));
+            n.extra = vec![ActionStep {
+                kind: n.kind.clone(),
+                ..Default::default()
+            }];
+            let v = serde_json::to_value(&n).unwrap();
+            for v in [&v, &v["extra"][0]] {
+                let old: ActionKind = serde_json::from_value(v["kind"].clone()).unwrap();
+                assert!(old.type_index() < 13);
+                assert_eq!(v.get("more").is_some(), i >= 13);
+            }
+            assert_eq!(serde_json::from_value::<ActionNode>(v).unwrap(), n);
+        }
+        let old = r#"{"id":3,"kind":{"TypeText":{"text":"x"}},"unknown":[1]}"#;
+        let n: ActionNode = serde_json::from_str(old).unwrap();
+        assert_eq!(n.kind, ActionKind::TypeText { text: "x".into() });
+        assert!(serde_json::from_str::<ActionNode>("{}").unwrap() == ActionNode::default());
+    }
+
+    #[test]
+    fn special_triggers_round_trip_and_are_limited() {
+        let mut n = node(1, ActionKind::default_for_index(1));
+        n.trigger.special = Some(Special::Touch {
+            fingers: 9,
+            motion: TouchMotion::Swipe(Dir::Up),
+        });
+        let mut cfg = AppConfig::default();
+        cfg.profiles[0].items = vec![n];
+        cfg.validate_and_clamp();
+        let text = serde_json::to_string(&cfg).unwrap();
+        let cfg: AppConfig = serde_json::from_str(&text).unwrap();
+        let t = &cfg.profiles[0].items[0].trigger;
+        assert!(t.is_set() && t.key.is_none());
+        assert_eq!(t.special.as_ref().unwrap().summary(true), "5 指滑动 ↑");
     }
 
     #[test]

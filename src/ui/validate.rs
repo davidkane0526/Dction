@@ -3,7 +3,7 @@
 use crate::keys::InputKey;
 use crate::model::{
     ActionKind, ActionNode, AppConfig, ExceptionEntry, ExceptionRule, ExceptionScope,
-    KmControlKind, UserModifier, EXTENDED_CLIPBOARD_SLOTS,
+    KmControlKind, Special, Subject, UserModifier, EXTENDED_CLIPBOARD_SLOTS,
 };
 
 /// 启用后鼠标左键会在所有程序里失灵，不能不声不响地生效。
@@ -32,10 +32,25 @@ pub fn validate_action(
     let mut warnings: Vec<String> = Vec::new();
 
     // 触发键必填规则：根级动作必填；菜单内子项可选；分隔符不进编辑器。
-    if !in_menu && node.trigger.key.is_none() {
+    if let Some(Special::Typed { text }) = &node.trigger.special {
+        if !node.trigger.is_set() {
+            return Err(if text.trim().is_empty() {
+                err("请填写要识别的缩写。", "Enter the text to watch for.")
+            } else {
+                err("缩写至少要两个字。", "Use at least two characters.")
+            });
+        }
+    }
+    if !in_menu && !node.trigger.is_set() {
         return Err(err(
             "请先定义触发按键或鼠标按钮（根级动作必须有触发键；菜单内子项可不填）。",
             "Define a trigger key or mouse button (required for root actions).",
+        ));
+    }
+    if node.condition.variable.as_ref().is_some_and(|t| !t.is_ready()) {
+        return Err(err(
+            "生效条件里还没填变量名。",
+            "Enter the variable name in the conditions.",
         ));
     }
     if node.trigger.second_press.is_some() && node.trigger.key.is_none() {
@@ -209,6 +224,27 @@ pub fn validate_action(
                 ));
             }
         }
+        ActionKind::RunScript { code, .. } if code.trim().is_empty() => {
+            return Err(err("请填写要运行的脚本。", "Enter the script to run."));
+        }
+        ActionKind::RunScript { .. } | ActionKind::SetVariable { .. }
+            if node.kind.is_incomplete() =>
+        {
+            return Err(err(
+                "请填写变量名，不能含有 { } =。",
+                "Enter a variable name without { } or =.",
+            ));
+        }
+        ActionKind::If { test } if !test.is_ready() => {
+            return Err(match test.subject {
+                Subject::Variable => err("请填写变量名。", "Enter a variable name."),
+                Subject::Time => err(
+                    "时段写成 9:00-18:00 这样，可以跨过零点。",
+                    "Write the time span like 9:00-18:00. It may cross midnight.",
+                ),
+                _ => err("请填写要比较的内容。", "Enter a value to compare with."),
+            });
+        }
         ActionKind::ExtendedClipboard { slot, .. } => {
             if *slot >= EXTENDED_CLIPBOARD_SLOTS {
                 return Err(err(
@@ -244,7 +280,8 @@ pub fn validate_action(
     }
 
     // 重复触发键冲突（同配置内、启用中、范围重叠）
-    if node.enabled && node.trigger.key.is_some() {
+    let shared = node.trigger.special != Some(Special::External);
+    if node.enabled && node.trigger.is_set() && shared {
         let mut stack: Vec<&ActionNode> = cfg.active_profile().items.iter().collect();
         while let Some(other) = stack.pop() {
             for c in &other.children {
@@ -257,6 +294,7 @@ pub fn validate_action(
                 && other.trigger.modifiers == node.trigger.modifiers
                 && other.trigger.second_press == node.trigger.second_press
                 && other.trigger.gesture == node.trigger.gesture
+                && other.trigger.special == node.trigger.special
                 && other.trigger.long_press == node.trigger.long_press;
             if !same_trigger {
                 continue;

@@ -34,6 +34,8 @@ impl SearchCache {
             let trig = node.trigger.display_summary(&user_mod_names).to_lowercase();
             let hit = node.name.to_lowercase().contains(&query)
                 || trig.contains(&query)
+                || (node.trigger.special.iter())
+                    .any(|s| s.summary(false).to_lowercase().contains(&query))
                 || ActionKind::type_name_by_index(node.kind.type_index(), true)
                     .to_lowercase()
                     .contains(&query)

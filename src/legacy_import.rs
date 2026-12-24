@@ -1481,6 +1481,7 @@ fn build_trigger_and_condition(
         num_lock,
         scroll_lock,
         fullscreen,
+        ..Default::default()
     };
     Some((trigger, condition, lim_missing))
 }
