@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 /// - 0xFE94: 摘钩探针事件，钩子吞掉（探针被看到 = 钩子还活着）
 pub const INJECTED_EXTRA_INFO: usize = 0xFE99;
 const REPLAY_EXTRA_INFO: usize = 0xFE98;
+/// 吞掉的按键最多按这么久；再久就当作漏掉了松开（长按上限为 5 秒）。
+const SWALLOWED_MAX_MS: u64 = 10_000;
 const DIRECT_REMAP_EXTRA_INFO: usize = 0xFE95;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[cfg(not(test))]
@@ -2952,12 +2954,24 @@ mod win_impl {
         let mut fire_nodes: Vec<Arc<ActionNode>> = Vec::new();
         {
             let mut tr = lock_tracker(shared);
+            // 被吞掉的按键，系统状态始终是“没按下”，不能据此认定已经松开，
+            // 否则正按着的长按会被当成短按。超过时限才当作漏掉了松开。
+            let now_ms = monotonic_ms();
+            let now = Instant::now();
+            let swallowed = |tr: &Tracker, k: &InputKey| {
+                tr.holds
+                    .get(k)
+                    .is_some_and(|h| now_ms.saturating_sub(h.machine.down_ms) < SWALLOWED_MAX_MS)
+                    || tr.suppressed.get(k).is_some_and(|t| {
+                        now.duration_since(*t) < Duration::from_millis(SWALLOWED_MAX_MS)
+                    })
+            };
             // pressed 中物理已松开的键：移除；若有长按条目按松开处置
             let stale: Vec<InputKey> = tr
                 .pressed
                 .iter()
                 .copied()
-                .filter(|k| async_down(*k) == Some(false))
+                .filter(|k| async_down(*k) == Some(false) && !swallowed(&tr, k))
                 .collect();
             for key in stale {
                 tr.pressed.remove(&key);
@@ -2985,11 +2999,10 @@ mod win_impl {
                     }
                 }
             }
-            // suppressed 中物理已松开且超过 1 秒的：keyup 已漏，清理
-            let now = Instant::now();
+            // suppressed 中超过时限的：keyup 已漏，清理
             tr.suppressed.retain(|key, since| {
                 !(async_down(*key) == Some(false)
-                    && now.duration_since(*since) > Duration::from_secs(1))
+                    && now.duration_since(*since) > Duration::from_millis(SWALLOWED_MAX_MS))
             });
             // 修饰键物理状态补录（钩子安装时已按住/漏掉 keydown 的情况）
             for vk in [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C] {
@@ -5779,6 +5792,29 @@ mod win_impl {
             assert!(late[0] >= 98.0, "{late:?}");
             // 取中位数，偶尔被系统抢占不算
             assert!(late[5] < 115.0, "{late:?}");
+        }
+
+        /// 每秒的对账不能把正按着的长按当成已松开。
+        #[test]
+        fn reconcile_keeps_a_held_long_press() {
+            let shared = Shared::new(AppConfig::default());
+            let key = InputKey::MouseX1;
+            {
+                let mut tr = lock_tracker(&shared);
+                tr.pressed.insert(key);
+                tr.holds.insert(
+                    key,
+                    HoldEntry {
+                        machine: LongPressMachine::new(true, 5, monotonic_ms()),
+                        node: Arc::new(ActionNode::default()),
+                        extended: false,
+                        down_pos: (0, 0),
+                    },
+                );
+            }
+            reconcile_pressed(&shared);
+            let tr = lock_tracker(&shared);
+            assert!(tr.holds.contains_key(&key) && tr.pressed.contains(&key));
         }
 
         #[test]
