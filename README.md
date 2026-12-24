@@ -34,12 +34,21 @@ cargo build --release
 
 两种都能在软件里自动更新，配置都保存在 `%APPDATA%\Dction`。
 
+想提前用新功能，在“选项 → 更新”里把更新通道换成“测试版”，或到 [全部版本](https://github.com/davidkane0526/Dction/releases) 里下载带 Pre-release 标记的版本。换回“稳定版”不会降级，等更新的稳定版发布后再更新过去。
+
 ## 自动发版
 
-推送至 `main` 或手动触发 GitHub Actions (`CI & Release Build`) 时：
+| 推送到 | 发布 | 版本号 |
+| --- | --- | --- |
+| `main` | 稳定版 | 补丁号加一，如 `0.1.9` → `0.1.10`；合并了测试过的 `beta` 时发那个次版本，如 `0.2.0` |
+| `beta` | 测试版（Pre-release） | 下一个次版本加序号，如 `0.2.0-beta.1`、`0.2.0-beta.2` |
+
+两个分支都由 GitHub Actions（`CI & Release`）完成：
 1. 在 `windows-latest` 运行全部单元测试；
 2. 在 `windows-latest`（MSVC）编译 `DKMaterial v1.3.3` 静态库，构建单文件版 `dction.exe` 与安装版 `Dction-Setup.exe`（各带 `.sha256`），并实际安装、卸载一遍；
-3. 若当前 `Cargo.toml` 版本对应的 Tag 尚未发布，自动打 Tag、发布 GitHub Release；若已发布，则自动递增补丁版本号（patch）、提交回 `main` 并发布新 Release。
+3. 打 Tag、发布 GitHub Release。稳定版会把新版本号提交回 `main`；测试版的版本号只写进安装包，不改分支。
+
+更新日志标题写稳定版的版本号（如 `## [v0.2.0]`），测试版会用同一节。把 `beta` 合进 `main` 时不要用 squash，否则认不出测试过的版本，需要手动触发并选 `minor`。
 
 ## 第三方素材
 

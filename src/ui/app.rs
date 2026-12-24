@@ -24,7 +24,7 @@ use super::{tr, tray_menu, LaunchOptions};
 use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage};
 use crate::storage::{self, NoticeLevel};
-use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
+use crate::updater::{self, CheckOutcome, UpdateChannel, UpdateInfo, UpdateProgress};
 use crate::win_engine::{
     apply_startup_registry, CapturedInput, EngineUiEvent, KeyManagerEngine, PendingPopupMenu,
 };
@@ -535,6 +535,7 @@ impl App {
             material_edge: m.edge,
             material_tone: m.tone,
             auto_check_updates: p.auto_check_updates,
+            update_channel: p.update_channel.as_key().to_string(),
             close_to_tray: p.close_to_tray,
             show_tray_icon: p.show_tray_icon,
             page: self.page.as_key().to_string(),
@@ -691,10 +692,25 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         u.check_rx = Some(rx);
         let wake = self.wake.clone();
+        let channel = self.prefs.update_channel;
         std::thread::spawn(move || {
-            let _ = tx.send(updater::check_for_updates());
+            let _ = tx.send(updater::check_for_updates(channel));
             wake();
         });
+    }
+
+    /// 换通道后马上按新通道查一次；旧通道查到的结果作废。
+    pub fn set_update_channel(&mut self, channel: UpdateChannel) {
+        if self.updates.downloading || self.prefs.update_channel == channel {
+            return;
+        }
+        self.prefs.update_channel = channel;
+        self.updates.available = None;
+        self.updates.checking = false;
+        self.updates.check_rx = None;
+        if !self.inert {
+            self.start_update_check(false);
+        }
     }
 
     pub fn start_update_download(&mut self) {
@@ -751,7 +767,13 @@ impl App {
                 }
                 Ok(CheckOutcome::UpToDate) => {
                     self.updates.available = None;
-                    let msg = if zh {
+                    let ahead = self.prefs.update_channel == UpdateChannel::Stable
+                        && updater::is_prerelease(cur);
+                    let msg = if ahead && zh {
+                        format!("当前是测试版 v{cur}，还没有比它新的稳定版")
+                    } else if ahead {
+                        format!("You are on beta v{cur}; no newer stable version yet")
+                    } else if zh {
                         format!("已是最新版本（v{cur}）")
                     } else {
                         format!("Up to date (v{cur})")
@@ -1415,5 +1437,23 @@ mod tests {
         assert_eq!(ids(&a), [10, 13, 14]);
         a.undo();
         assert_eq!(ids(&a), [10, 14]);
+    }
+
+    #[test]
+    fn switching_channel_drops_the_other_channels_result() {
+        let mut a = app("options");
+        a.inert = true;
+        a.prefs.update_channel = UpdateChannel::Beta;
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.updates.checking = true;
+        a.updates.check_rx = Some(rx);
+        a.set_update_channel(UpdateChannel::Stable);
+        assert!(tx.send(Ok(CheckOutcome::UpToDate)).is_err());
+        assert!(!a.updates.checking && a.updates.available.is_none());
+
+        // 下载途中不换
+        a.updates.downloading = true;
+        a.set_update_channel(UpdateChannel::Beta);
+        assert_eq!(a.prefs.update_channel, UpdateChannel::Stable);
     }
 }

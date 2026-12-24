@@ -2,7 +2,9 @@
 //!
 //! 特性：
 //! - 零第三方 HTTP 依赖：Windows 使用系统 WinHTTP（自动遵循系统代理，TLS 1.2/1.3）
-//! - 优先探测 `releases/latest` 302 重定向避免 API 速率限制，失败时回退 REST API
+//! - 稳定版优先探测 `releases/latest` 302 重定向避免 API 速率限制，失败时回退 REST API；
+//!   GitHub 的 latest 不含预发布，所以稳定版通道看不到测试版
+//! - 测试版读 Release 列表，在正式版和测试版里取最高的版本；受限流时改读 `releases.atom`
 //! - 强制校验 `dction.exe.sha256`（FIPS 180-4）与 PE `MZ` 头和文件大小上限
 //! - PowerShell 原子替换脚本：等待旧 PID 退出、`.old.exe` 备份、失败回滚、带 `--updated` 重启
 
@@ -20,6 +22,32 @@ pub const AFTER_UPDATE_ARG: &str = "--updated";
 
 const MIN_EXE_BYTES: usize = 256 * 1024;
 const MAX_EXE_BYTES: usize = 100 * 1024 * 1024;
+
+/// 更新通道。测试版以 GitHub 预发布的形式发布，版本号形如 `0.2.0-beta.3`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    /// 没存过选择时跟着当前程序走：装的是测试版就继续收测试版。
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "beta" => Self::Beta,
+            "stable" => Self::Stable,
+            _ if is_prerelease(CURRENT_VERSION) => Self::Beta,
+            _ => Self::Stable,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -52,6 +80,8 @@ struct GhRelease {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
@@ -61,11 +91,16 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-/// 解析语义版本号 `v1.2.3` / `1.2.3`（忽略可选 `-prerelease` 后缀）。
-pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
+/// 解析语义版本号 `v1.2.3` / `1.2.3-beta.4`。
+/// 最后一项是预发布序号，正式版取最大值，这样元组可以直接比大小。
+pub fn parse_version(raw: &str) -> Option<(u64, u64, u64, u64)> {
     let s = raw.trim();
-    let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
-    let core = s.split(['-', '+']).next()?;
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
+    let s = s.split('+').next()?;
+    let (core, pre) = match s.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (s, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
@@ -73,7 +108,15 @@ pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let pre = match pre {
+        Some(p) => p.rsplit('.').next()?.parse::<u64>().unwrap_or(0),
+        None => u64::MAX,
+    };
+    Some((major, minor, patch, pre))
+}
+
+pub fn is_prerelease(raw: &str) -> bool {
+    parse_version(raw).is_some_and(|v| v.3 != u64::MAX)
 }
 
 pub fn is_newer(remote: &str, current: &str) -> bool {
@@ -98,13 +141,50 @@ pub fn extract_tag_from_redirect_location(location: &str) -> Option<String> {
 pub fn parse_release_json(bytes: &[u8]) -> Result<Option<UpdateInfo>, String> {
     let rel: GhRelease =
         serde_json::from_slice(bytes).map_err(|e| format!("解析 Release 元数据失败: {e}"))?;
+    Ok(release_info(rel))
+}
+
+/// Release 列表里版本号最高、文件齐全的一个。
+pub fn parse_release_list(bytes: &[u8]) -> Result<Option<UpdateInfo>, String> {
+    let list: Vec<GhRelease> =
+        serde_json::from_slice(bytes).map_err(|e| format!("解析 Release 列表失败: {e}"))?;
+    Ok(list
+        .into_iter()
+        .filter(|r| !r.draft)
+        .filter_map(release_info)
+        .filter(|i| i.checksum_url.is_some() && parse_version(&i.tag).is_some())
+        .max_by_key(|i| parse_version(&i.tag)))
+}
+
+/// `releases.atom` 里最高的版本标签。
+pub fn newest_tag_in_feed(feed: &str) -> Option<String> {
+    feed.split("/releases/tag/")
+        .skip(1)
+        .filter_map(|s| s.split(['"', '<', '?', '#', '/', '&']).next())
+        .filter(|t| parse_version(t).is_some())
+        .max_by_key(|t| parse_version(t))
+        .map(str::to_owned)
+}
+
+/// 只知道标签时，按固定的文件名拼出下载地址。
+fn info_from_tag(tag: &str) -> UpdateInfo {
+    let base = format!("https://github.com/{GITHUB_REPO}/releases");
+    UpdateInfo {
+        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        tag: tag.to_string(),
+        release_url: format!("{base}/tag/{tag}"),
+        download_url: format!("{base}/download/{tag}/{ASSET_NAME}"),
+        checksum_url: Some(format!("{base}/download/{tag}/{CHECKSUM_ASSET_NAME}")),
+        notes: String::new(),
+    }
+}
+
+fn release_info(rel: GhRelease) -> Option<UpdateInfo> {
     let exe_asset = rel
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
-    let Some(exe) = exe_asset else {
-        return Ok(None);
-    };
+    let exe = exe_asset?;
     let checksum_url = rel
         .assets
         .iter()
@@ -114,14 +194,14 @@ pub fn parse_release_json(bytes: &[u8]) -> Result<Option<UpdateInfo>, String> {
         .tag_name
         .trim_start_matches(['v', 'V'])
         .to_string();
-    Ok(Some(UpdateInfo {
+    Some(UpdateInfo {
         version,
         tag: rel.tag_name,
         release_url: rel.html_url,
         download_url: exe.browser_download_url.clone(),
         checksum_url,
         notes: rel.body.unwrap_or_default(),
-    }))
+    })
 }
 
 pub fn parse_sha256_file(text: &str, asset_name: &str) -> Option<String> {
@@ -469,7 +549,40 @@ mod win {
         Ok((status, location, body))
     }
 
-    pub fn check_for_updates() -> Result<CheckOutcome, String> {
+    pub fn check_for_updates(channel: UpdateChannel) -> Result<CheckOutcome, String> {
+        let found = match channel {
+            UpdateChannel::Stable => return check_stable(),
+            UpdateChannel::Beta => newest_release()?,
+        };
+        Ok(match found {
+            Some(info) if is_newer(&info.tag, CURRENT_VERSION) => CheckOutcome::Available(info),
+            _ => CheckOutcome::UpToDate,
+        })
+    }
+
+    /// 正式版和测试版里最新的一个。
+    pub(super) fn newest_release() -> Result<Option<UpdateInfo>, String> {
+        let api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30");
+        let accept = Some("application/vnd.github+json");
+        if let Ok((200, _, body)) = winhttp_get(&api, true, accept, 4 * 1024 * 1024, |_, _| {}) {
+            if let Ok(found) = parse_release_list(&body) {
+                return Ok(found);
+            }
+        }
+        newest_in_feed()
+    }
+
+    pub(super) fn newest_in_feed() -> Result<Option<UpdateInfo>, String> {
+        let feed = format!("https://github.com/{GITHUB_REPO}/releases.atom");
+        let (status, _, body) = winhttp_get(&feed, true, None, 4 * 1024 * 1024, |_, _| {})?;
+        if status != 200 {
+            return Err(format!("检查更新失败 (HTTP {status})"));
+        }
+        let tag = newest_tag_in_feed(&String::from_utf8_lossy(&body));
+        Ok(tag.map(|t| info_from_tag(&t)))
+    }
+
+    fn check_stable() -> Result<CheckOutcome, String> {
         let latest_web = format!("https://github.com/{GITHUB_REPO}/releases/latest");
         if let Ok((status, Some(loc), _)) =
             winhttp_get(&latest_web, false, None, 1024 * 1024, |_, _| {})
@@ -479,19 +592,7 @@ mod win {
                     if !is_newer(&tag, CURRENT_VERSION) {
                         return Ok(CheckOutcome::UpToDate);
                     }
-                    let version = tag.trim_start_matches(['v', 'V']).to_string();
-                    let mut info = UpdateInfo {
-                        version,
-                        tag: tag.clone(),
-                        release_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"),
-                        download_url: format!(
-                            "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{ASSET_NAME}"
-                        ),
-                        checksum_url: Some(format!(
-                            "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{CHECKSUM_ASSET_NAME}"
-                        )),
-                        notes: String::new(),
-                    };
+                    let mut info = info_from_tag(&tag);
                     // 可选：拉取 Release 说明（失败不影响更新检测）
                     let api_tag =
                         format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}");
@@ -647,7 +748,7 @@ mod win {
 pub use win::{check_for_updates, cleanup_stale_update_files, download_and_install, open_release_page};
 
 #[cfg(not(windows))]
-pub fn check_for_updates() -> Result<CheckOutcome, String> {
+pub fn check_for_updates(_channel: UpdateChannel) -> Result<CheckOutcome, String> {
     Err("自动更新仅支持 Windows 构建".into())
 }
 
@@ -671,15 +772,64 @@ mod tests {
 
     #[test]
     fn version_parsing_and_compare() {
-        assert_eq!(parse_version("v0.1.0"), Some((0, 1, 0)));
-        assert_eq!(parse_version("1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_version("V2.4"), Some((2, 4, 0)));
-        assert_eq!(parse_version("v1.2.3-rc.1"), Some((1, 2, 3)));
+        assert_eq!(parse_version("v0.1.0"), Some((0, 1, 0, u64::MAX)));
+        assert_eq!(parse_version("1.2.3"), Some((1, 2, 3, u64::MAX)));
+        assert_eq!(parse_version("V2.4"), Some((2, 4, 0, u64::MAX)));
+        assert_eq!(parse_version("v1.2.3-beta.12"), Some((1, 2, 3, 12)));
         assert_eq!(parse_version("invalid"), None);
         assert!(is_newer("v0.1.1", "0.1.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(!is_newer("v0.0.9", "0.1.0"));
+        // 测试版：序号按数字比，正式版高于同号的测试版
+        assert!(is_newer("v0.2.0-beta.10", "0.2.0-beta.9"));
+        assert!(is_newer("v0.2.0", "0.2.0-beta.10"));
+        assert!(!is_newer("v0.2.0-beta.1", "0.2.0"));
+        assert!(is_newer("v0.2.0-beta.1", "0.1.99"));
+        assert!(!is_newer("v0.1.99", "0.2.0-beta.1"));
+    }
+
+    #[test]
+    fn beta_channel_takes_the_highest_complete_release() {
+        let rel = |tag: &str, draft: bool, sum: bool| {
+            let sum = if sum {
+                r#",{"name":"dction.exe.sha256","browser_download_url":"https://e/s"}"#
+            } else {
+                ""
+            };
+            format!(
+                r#"{{"tag_name":"{tag}","draft":{draft},"body":null,"assets":[{{"name":"dction.exe","browser_download_url":"https://e/x"}}{sum}]}}"#
+            )
+        };
+        let list = [
+            rel("v0.1.9", false, true),
+            rel("v0.2.0-beta.9", false, true),
+            rel("v0.2.0-beta.10", false, true),
+            rel("v0.2.0-beta.11", false, false),
+            rel("v0.3.0-beta.1", true, true),
+        ];
+        let json = format!("[{}]", list.join(","));
+        let got = parse_release_list(json.as_bytes()).unwrap().unwrap();
+        assert_eq!(got.tag, "v0.2.0-beta.10");
+        assert_eq!(parse_release_list(b"[]").unwrap(), None);
+
+        let feed = r#"<link href="https://github.com/o/r/releases/tag/v0.1.9"/>
+            <link href="https://github.com/o/r/releases/tag/v0.2.0-beta.2"/>
+            <link href="https://github.com/o/r/releases/tag/nightly"/>"#;
+        assert_eq!(newest_tag_in_feed(feed).as_deref(), Some("v0.2.0-beta.2"));
+    }
+
+    /// 真的连 GitHub，两条路都要能读到带校验文件的版本。
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn beta_channel_reads_github() {
+        let api = win::newest_release().unwrap().unwrap();
+        let feed = win::newest_in_feed().unwrap().unwrap();
+        println!("{} {}", api.tag, feed.tag);
+        assert_eq!(api.tag, feed.tag);
+        assert_eq!(api.download_url, feed.download_url);
+        assert_eq!(api.checksum_url, feed.checksum_url);
     }
 
     #[test]
