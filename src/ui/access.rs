@@ -81,6 +81,8 @@ pub struct Node {
     /// 名字之外的文字，例如列表项的第二行。
     pub help: String,
     pub value: Option<String>,
+    /// 密码框：值不报出去
+    pub secret: bool,
     pub range: Option<Span>,
     /// 露在外面的部分，逻辑像素；完全看不见时为空。
     pub rect: Rect,
@@ -132,6 +134,7 @@ impl Builder {
             name: String::new(),
             help: String::new(),
             value: None,
+            secret: false,
             range: None,
             rect: full.intersect(clip),
             enabled: true,
@@ -650,6 +653,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_IsOffscreenPropertyId => n.hidden().into(),
             UIA_IsKeyboardFocusablePropertyId => (n.focusable && n.enabled).into(),
             UIA_HasKeyboardFocusPropertyId => (t.focus == Some(n.id)).into(),
+            UIA_IsPasswordPropertyId => n.secret.into(),
             UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => true.into(),
             _ => VARIANT::default(),
         })

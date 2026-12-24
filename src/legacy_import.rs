@@ -1798,6 +1798,7 @@ fn apply_profiles(
                 children: Vec::new(),
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             });
             imported_actions += 1;
             profile_imported += 1;

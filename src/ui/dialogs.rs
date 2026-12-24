@@ -1073,6 +1073,14 @@ impl App {
                 };
                 (tr(zh, "删除例外规则", "Delete exception"), t, delete)
             }
+            Confirm::DeleteSecret(name) => {
+                let t = if zh {
+                    format!("确定删除“{name}”吗？用到它的动作会停在那一步之前。删除后不能撤销，要用就得重新填写。")
+                } else {
+                    format!("Delete \"{name}\"? Actions that use it will not run. This cannot be undone; you would have to enter it again.")
+                };
+                (tr(zh, "删除保密内容", "Delete secret"), t, delete)
+            }
         }
     }
 
@@ -1132,6 +1140,13 @@ impl App {
                 });
             }
             Confirm::DeleteProfile => {}
+            Confirm::DeleteSecret(name) => match crate::vault::remove(&name) {
+                Ok(()) => self.toast(Tone::Info, match zh {
+                    true => format!("已删除“{name}”"),
+                    false => format!("Deleted \"{name}\""),
+                }),
+                Err(e) => self.toast(Tone::Error, e),
+            },
             Confirm::DeleteRule(i) => {
                 let name = self.rule_name(i);
                 self.push_undo(if zh {

@@ -25,7 +25,9 @@ use super::tree::{find_node, node_has_parent, replace_node};
 use super::ui::{id, vk, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use super::validate::{takes_left_click, validate_action};
 use super::widgets::Note;
+use crate::templates::secrets_in;
 use crate::model::{
+    AskHow,
     ActionKind, ActionNode, ExceptionMode, ExceptionScope, Special, MAX_EXTRA_STEPS,
 };
 
@@ -176,6 +178,18 @@ fn foot_tool(ui: &mut Ui, at: &mut Pos2, icon: Icon, on: bool, tip: &str) -> boo
     ui.tool(tip, r, icon, on, tip)
 }
 
+/// 第 `k` 步要用、却既没保存也没在前面问过的保密内容。
+fn lost_secret(node: &ActionNode, k: usize) -> Option<String> {
+    let kinds = step_kinds(node);
+    let asked = |name: &str| {
+        kinds[..k].iter().any(|a| {
+            matches!(a, ActionKind::Ask { how: AskHow::Secret, var, .. } if var.trim() == name)
+        })
+    };
+    let used = kinds[k].secret_text().map(secrets_in).unwrap_or_default();
+    used.into_iter().find(|n| !asked(n) && !crate::vault::saved(n))
+}
+
 impl App {
     pub(super) fn actions_page(&mut self, ui: &mut Ui, full: Rect) {
         self.refresh_search();
@@ -275,6 +289,7 @@ impl App {
         for (page, icon, tip) in [
             (Page::Options, Icon::Sliders, Page::Options.title(zh)),
             (Page::Snap, Icon::Snap, Page::Snap.title(zh)),
+            (Page::Secrets, Icon::Lock, Page::Secrets.title(zh)),
         ] {
             let r = slot(&mut right);
             if ui.icon_button(page.as_key(), r, icon, false, tip).clicked {
@@ -624,6 +639,12 @@ impl App {
         let mut gap = None;
         let owner = node.id;
         let depth = blocks(&node).depth;
+        let running = self.engine.state.lock().ok().and_then(|s| s.progress);
+        let running = running.filter(|p| p.0 == owner).map(|p| p.1);
+        if running.is_some() && self.failed.as_ref().is_some_and(|f| f.node == owner) {
+            self.failed = None;
+        }
+        let failed = self.failed.as_ref().filter(|f| f.node == owner);
         ui.scroll_box("list", col.body, |ui, top| {
             let w = col.body.width() - 8.0;
             let pal = ui.pal;
@@ -671,7 +692,24 @@ impl App {
                 } else {
                     r.max.x - 10.0
                 };
-                let (name, sub, warn) = if kind.is_incomplete() {
+                let why = failed.filter(|f| f.step == k).map(|f| f.why.as_str());
+                let lost = step.is_none_or(|s| !s.disabled).then(|| lost_secret(&node, k)).flatten();
+                let (name, sub, warn) = if running == Some(k) {
+                    let t = tr(zh, "正在执行", "Running").to_owned();
+                    (kind.auto_name(&mods, zh), t, false)
+                } else if let Some(why) = why {
+                    let t = match zh {
+                        true => format!("上次停在这里：{why}"),
+                        false => format!("Stopped here: {why}"),
+                    };
+                    (kind.auto_name(&mods, zh), t, true)
+                } else if let Some(s) = lost {
+                    let t = match zh {
+                        true => format!("没有保存“{s}”"),
+                        false => format!("\"{s}\" is not saved"),
+                    };
+                    (kind.auto_name(&mods, zh), t, true)
+                } else if kind.is_incomplete() {
                     let t = ActionKind::type_name_by_index(kind.type_index(), zh).to_owned();
                     (t, tr(zh, "还没填完", "Not set up yet").to_owned(), true)
                 } else {
@@ -684,7 +722,14 @@ impl App {
                     };
                     (kind.auto_name(&mods, zh), sub, false)
                 };
-                let c = if warn { pal.warning } else { pal.text_hint };
+                let c = match (warn, running == Some(k)) {
+                    (true, _) => pal.warning,
+                    (_, true) => pal.accent,
+                    _ => pal.text_hint,
+                };
+                if warn && why.is_some() {
+                    ui.tooltip(&resp, r, &sub);
+                }
                 ui.text(pos2(x, cy - 9.0), &name, font(14.0), fg, right - x);
                 ui.text(pos2(x, cy + 10.0), &sub, font(12.0), c, right - x);
                 if let Some(s) = step {
@@ -778,6 +823,11 @@ impl App {
     pub(super) fn show_action_tab(&mut self) {
         self.sync_inspect();
         self.change_steps(0, |_| {});
+    }
+
+    pub(super) fn show_step(&mut self, k: usize) {
+        self.sync_inspect();
+        self.change_steps(k, |_| {});
     }
 
     /// 刚新建的：先设触发键；菜单里的直接设动作。

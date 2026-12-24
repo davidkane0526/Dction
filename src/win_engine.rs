@@ -13,20 +13,22 @@
 //! - 合成输入批量 SendInput 并检查插入数；组合键发送前抬起用户物理
 //!   按住的非目标修饰键，发送后按重新采样的物理状态恢复。
 
-use crate::flow::{self, Next, Walk};
+use crate::ask::{self, Question};
+use crate::flow::{self, say, Next, Walk};
 use crate::gesture::{Dir, Recognizer};
 use crate::keys::{extended_matches, InputKey, ModifierFlags};
 use crate::model::{
-    ActionKind, ActionNode, AppConfig, AppOptions, ConditionSpec, CornerAnchor, CursorMoveMode,
+    ActionKind, ActionNode, AppConfig, AppOptions, AskHow, ConditionSpec, CornerAnchor, CursorMoveMode,
     ExceptionEntry, ExceptionMode, ExceptionScope, ExtClipboardOp, ImageFormatKind, KmControlKind,
     MenuPosition, PasteFormat, ScreenModeCondition, ScreenshotSource, ScriptOutput, SequenceStep,
-    Special, SysCommandKind, Test, TriState, UiTarget, UserModifier, KB_REPEAT_CAP, KB_REPEAT_RESET,
+    Special, Subject, SysCommandKind, Test, TriState, UiLanguage, UiTarget, UserModifier, KB_REPEAT_CAP, KB_REPEAT_RESET,
     MOUSE_TACT_DURATION_MS,
 };
 use crate::remote::{Call, Reply, Request};
 use crate::script::{self, End, Script};
 use crate::templates::{
-    expand_templates, expand_to_tokens, needs_clipboard_text, needs_selected_text, TypeToken,
+    expand_templates, expand_to_tokens, expand_with_secrets, needs_clipboard_text,
+    needs_selected_text, secrets_in, TypeToken,
 };
 use crate::triggers::{CornerWatch, TapWatch, Typed};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -119,7 +121,27 @@ pub enum EngineUiEvent {
     SelectProfileIdx(usize),
     UpdateClipboardSlot { slot: usize, content: String },
     OpenPopupMenu(PendingPopupMenu),
+    /// 动作执行到一半，要用户回答
+    Ask(crate::ask::Question),
+    /// 一串动作没做完就停下了
+    Failed(Failure),
     Log(String),
+}
+
+/// 停在哪一步、为什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub node: u64,
+    /// 触发器的名称
+    pub title: String,
+    /// 从 0 数起
+    pub step: usize,
+    /// 假表示动手之前就发现缺东西，一步也没做
+    pub began: bool,
+    pub steps: usize,
+    /// 这一步的名称
+    pub name: String,
+    pub why: String,
 }
 
 /// 运行时共享引擎状态
@@ -137,11 +159,14 @@ pub struct EngineState {
     pub recent_logs: VecDeque<String>,
     pub last_hidden_hwnd: isize,
     pub all_minimized: bool,
+    /// 正在执行哪个触发器的第几步
+    pub progress: Option<(u64, usize)>,
     ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl EngineState {
     pub fn new(config: AppConfig) -> Self {
+        flow::speak(config.language);
         Self {
             config,
             hook_active: false,
@@ -156,6 +181,7 @@ impl EngineState {
             recent_logs: VecDeque::new(),
             last_hidden_hwnd: 0,
             all_minimized: false,
+            progress: None,
             ui_wake: None,
         }
     }
@@ -915,6 +941,8 @@ struct DispatchInner {
     queue: VecDeque<Job>,
     running: HashMap<u64, RunningJob>,
     next_id: u64,
+    /// 设了间隔的触发器，到什么时候才能再执行
+    rest: HashMap<u64, Instant>,
 }
 
 /// 动作重复派发策略（防自动重复/滚轮刻度无限 spawn）。
@@ -927,7 +955,7 @@ enum RepeatPolicy {
 }
 
 fn node_policy(node: &ActionNode) -> RepeatPolicy {
-    if node.extra.is_empty() {
+    if node.extra.is_empty() && node.rest_s == 0 {
         repeat_policy(&node.kind)
     } else {
         // 一串动作没跑完之前不重复触发
@@ -1045,8 +1073,8 @@ impl Shared {
         inner.next_id
     }
 
-    /// 入队动作（去抖/限流）。返回是否接受。
-    fn enqueue_action(self: &Arc<Self>, node: Arc<ActionNode>) -> bool {
+    /// 入队动作（去抖/限流）。返回是否接受。`by_hand`：在界面里点的，不受间隔限制。
+    fn enqueue_action(self: &Arc<Self>, node: Arc<ActionNode>, by_hand: bool) -> bool {
         self.shutdown_requested.store(false, Ordering::SeqCst);
         {
             let mut inner = match self.dispatch.lock() {
@@ -1077,6 +1105,14 @@ impl Shared {
                     return false;
                 }
                 _ => {}
+            }
+            let now = Instant::now();
+            inner.rest.retain(|_, t| *t > now);
+            if let Some(t) = inner.rest.get(&node.id).filter(|_| node.rest_s > 0 && !by_hand) {
+                let left = (*t - now).as_secs() + 1;
+                drop(inner);
+                self.log_try(format!("{}: 刚执行过，{left} 秒后才会再次执行", node.name));
+                return false;
             }
             let id = Self::next_job_id(&mut inner);
             inner.queue.push_back(Job {
@@ -1178,7 +1214,7 @@ impl Shared {
             let stop = Arc::new(AtomicBool::new(false));
             execute_action_node(&node, &self.state, &stop);
         } else {
-            self.enqueue_action(node);
+            self.enqueue_action(node, false);
         }
     }
 
@@ -1313,6 +1349,7 @@ impl Shared {
     }
 
     fn sync_config(self: &Arc<Self>, cfg: &AppConfig) {
+        flow::speak(cfg.language);
         let was_paused = self.snapshot().paused;
         let snapshot = build_snapshot(cfg);
         {
@@ -1432,11 +1469,58 @@ fn worker_loop(weak: Weak<Shared>) {
             shared.worker_running.store(false, Ordering::SeqCst);
             return;
         };
+        run_job(&shared, job);
+    }
+}
+
+/// 长时间等待期间照样补发被扣下的按键，不让用户的键盘跟着停住。
+fn keep_replaying<T>(state: &Arc<Mutex<EngineState>>, f: impl FnOnce() -> T) -> T {
+    let Some(shared) = shared_for_state(state) else {
+        return f();
+    };
+    /// 出错提前离开时也要让补发的线程停下。
+    struct Done<'a>(&'a AtomicBool, &'a Condvar);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_all();
+        }
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut inner = shared.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            while !done.load(Ordering::SeqCst) {
+                if let Some(i) = inner.queue.iter().position(|j| j.gate) {
+                    let job = inner.queue.remove(i);
+                    drop(inner);
+                    if let Some(job) = job {
+                        run_job(&shared, job);
+                    }
+                    inner = shared.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                let wait = Duration::from_millis(100);
+                inner = match shared.dispatch_cv.wait_timeout(inner, wait) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                };
+            }
+        });
+        let _done = Done(&done, &shared.dispatch_cv);
+        f()
+    })
+}
+
+fn run_job(shared: &Arc<Shared>, job: Job) {
+    {
         let gate = job.gate;
         let job_id = job.id;
+        let mut rest = None;
         match job.kind {
             JobKind::Action(node) => {
                 execute_action_node(&node, &shared.state, &job.stop);
+                rest = (node.rest_s > 0).then_some((node.id, node.rest_s));
             }
             JobKind::Replay(events) => {
                 for ev in &events {
@@ -1462,6 +1546,10 @@ fn worker_loop(weak: Weak<Shared>) {
         }
         if let Ok(mut inner) = shared.dispatch.lock() {
             inner.running.remove(&job_id);
+            if let Some((node, secs)) = rest {
+                let until = Instant::now() + Duration::from_secs(secs as u64);
+                inner.rest.insert(node, until);
+            }
         }
         if gate {
             let remaining = shared.gate_pending.fetch_sub(1, Ordering::SeqCst);
@@ -1591,6 +1679,16 @@ impl KeyManagerEngine {
     /// 走串行派发队列并受去抖限流；KeyManagerControl 立即执行。
     pub fn execute_node_async(&self, node: ActionNode) {
         self.shared.dispatch_node(Arc::new(node));
+    }
+
+    /// 在界面里点“立即执行”：明确要执行，不受间隔限制。
+    pub fn run_by_hand(&self, node: ActionNode) {
+        let alone = matches!(node.kind, ActionKind::KeyManagerControl { .. }) && node.extra.is_empty();
+        if alone {
+            self.execute_node_async(node);
+        } else {
+            self.shared.enqueue_action(Arc::new(node), true);
+        }
     }
 
     /// 处理命令行或网址送来的要求。
@@ -1738,24 +1836,101 @@ pub fn execute_action_node(
     state: &Arc<Mutex<EngineState>>,
     stop: &Arc<AtomicBool>,
 ) {
-    if node.extra.is_empty() && !node.kind.is_flow() && !node.kind.is_on_screen() {
-        return execute_single(node, state, stop);
-    }
+    let secret = |k: &ActionKind| k.secret_text().is_some_and(|t| !secrets_in(t).is_empty());
     let mut kinds = vec![&node.kind];
     kinds.extend(node.extra.iter().map(|s| &s.kind));
+    if kinds.len() == 1 && !node.kind.is_flow() && !node.kind.is_step() && !secret(&node.kind) {
+        return execute_single(node, state, stop);
+    }
+    // 问到的保密内容只在这一次执行里有效
+    let _forget = crate::vault::Forget;
+    let mark = |at: Option<usize>| {
+        if let Ok(mut st) = state.lock() {
+            st.progress = at.map(|i| (node.id, i));
+            st.notify_ui();
+        }
+    };
+    let preflight = preflight(node, &kinds);
+    let ended = preflight.clone().and_then(|()| run_steps(node, &kinds, state, stop, &mark));
+    mark(None);
+    let Err((step, end)) = ended else { return };
+    let name = kinds[step].auto_name(&[], true);
+    let Halt::Failed(why) = end else {
+        if end == Halt::Cancelled {
+            log_to_state(state, format!("{name}: 已取消，后面的动作不再执行"));
+        }
+        return;
+    };
+    log_to_state(state, format!("{name}: {why}，后面的动作不再执行"));
+    if let Ok(mut st) = state.lock() {
+        let zh = st.config.language == UiLanguage::Chinese;
+        st.push_ui_event(EngineUiEvent::Failed(Failure {
+            node: node.id,
+            title: node.name.clone(),
+            step,
+            steps: kinds.len(),
+            began: preflight.is_ok(),
+            name: kinds[step].auto_name(&[], zh),
+            why,
+        }));
+    }
+}
+
+/// 一串动作为什么没做完。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Halt {
+    Failed(String),
+    /// 用户在询问时取消
+    Cancelled,
+    Stopped,
+}
+
+/// 动手之前先看一遍，缺东西就一步也不做，免得停在半路上。
+fn preflight(node: &ActionNode, kinds: &[&ActionKind]) -> Result<(), (usize, Halt)> {
+    let mut asked = HashSet::new();
+    for (i, kind) in kinds.iter().enumerate() {
+        if i > 0 && node.extra[i - 1].disabled {
+            continue;
+        }
+        if kind.is_step() && kind.is_incomplete() {
+            return Err((i, Halt::Failed(say("还没填完", "it is not set up yet"))));
+        }
+        if let ActionKind::Ask { how: AskHow::Secret, var, .. } = kind {
+            asked.insert(var.trim().to_owned());
+        }
+        for name in kind.secret_text().map(secrets_in).unwrap_or_default() {
+            if !asked.contains(&name) && !crate::vault::saved(&name) {
+                return Err((i, Halt::Failed(format!("{}: {name}", say("没有保存这项保密内容", "this secret is not saved")))));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_steps(
+    node: &ActionNode,
+    kinds: &[&ActionKind],
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+    mark: &dyn Fn(Option<usize>),
+) -> Result<(), (usize, Halt)> {
     let step = |i: usize| i.checked_sub(1).map(|i| &node.extra[i]);
-    let mut walk = Walk::new(&kinds);
+    let mut walk = Walk::new(kinds);
     loop {
         let next = walk.next(|i| step(i).is_some_and(|s| s.disabled));
         let (Next::Run(i) | Next::Ask(i)) = next else {
-            return;
+            return Ok(());
         };
-        sleep_interruptible(step(i).map_or(0, |s| s.delay_ms) as u64, stop);
-        if i > 0 && stop.load(Ordering::SeqCst) {
-            return;
+        mark(Some(i));
+        let delay = step(i).map_or(0, |s| s.delay_ms) as u64;
+        if delay > 0 {
+            keep_replaying(state, || sleep_interruptible(delay, stop));
         }
-        match (step(i), kinds[i]) {
-            (_, ActionKind::If { test }) => {
+        if i > 0 && stop.load(Ordering::SeqCst) {
+            return Err((i, Halt::Stopped));
+        }
+        match kinds[i] {
+            ActionKind::If { test } => {
                 let yes = test_holds(test, state, stop);
                 log_to_state(
                     state,
@@ -1763,14 +1938,14 @@ pub fn execute_action_node(
                 );
                 walk.decide(i, yes);
             }
-            (_, kind) if kind.is_on_screen() => {
-                // 没做成时后面的多半也会落空，默认就此停下
-                if !on_screen(kind, state, stop) {
-                    return;
-                }
+            // 没做成时后面的多半也会落空，默认就此停下
+            kind if kind.is_on_screen() => on_screen(kind, state, stop).map_err(|e| (i, e))?,
+            kind @ ActionKind::Ask { .. } => ask(node, kind, state, stop).map_err(|e| (i, e))?,
+            ActionKind::Check { test, limit_s } => {
+                check(test, *limit_s, state, stop).map_err(|e| (i, e))?
             }
-            (None, _) => execute_single(node, state, stop),
-            (Some(_), kind) => {
+            _ if i == 0 => execute_single(node, state, stop),
+            kind => {
                 let next = ActionNode {
                     id: node.id,
                     enabled: true,
@@ -1784,29 +1959,143 @@ pub fn execute_action_node(
     }
 }
 
-/// 操作别的程序的窗口和控件。返回要不要接着执行后面的动作。
-fn on_screen(kind: &ActionKind, state: &Arc<Mutex<EngineState>>, stop: &Arc<AtomicBool>) -> bool {
+/// 弹出小窗问用户，答案存进变量；保密的只记到这次执行完。
+fn ask(
+    node: &ActionNode,
+    kind: &ActionKind,
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), Halt> {
+    let ActionKind::Ask { how, message, var, options, preset, limit_s } = kind else {
+        return Ok(());
+    };
+    log_to_state(state, format!("执行动作: {}", kind.auto_name(&[], true)));
+    let o = options_of(state);
+    let expand = |t: &str| {
+        let (cb, sel) = resolve_template_sources(t, o.restore_clipboard, o.paste_delay_ms, stop);
+        expand_templates(t, &cb, &sel)
+    };
+    let limit = Duration::from_secs(*limit_s as u64);
+    let front = win_impl::front_window();
+    let mut text = expand(message);
+    if text.trim().is_empty() {
+        text = match how {
+            AskHow::Choice => say("请选择", "Choose one"),
+            _ => format!("{} {}", say("请输入", "Enter"), var.trim()),
+        };
+    }
+    let mut q = Question::new(node.name.clone(), *how, text, limit, front);
+    if *how == AskHow::Text {
+        q.preset = expand(preset);
+    }
+    if *how == AskHow::Choice {
+        let all = expand(options);
+        q.options = all.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        if q.options.is_empty() {
+            return Err(Halt::Failed(say("没有可选的项", "there is nothing to choose from")));
+        }
+    }
+    let Ok(mut st) = state.lock() else {
+        return Err(Halt::Stopped);
+    };
+    st.push_ui_event(EngineUiEvent::Ask(q.clone()));
+    drop(st);
+    let answer = keep_replaying(state, || q.wait(stop)).map_err(|m| match m {
+        ask::Miss::Cancelled => Halt::Cancelled,
+        ask::Miss::Late => Halt::Failed(say("到时间没有回答", "no answer in time")),
+        ask::Miss::Stopped => Halt::Stopped,
+    })?;
+    // 焦点回到原来的窗口，后面的动作才会作用在那里
+    win_impl::return_to(front);
+    match how {
+        AskHow::Confirm => {}
+        AskHow::Secret => crate::vault::remember(var, answer),
+        _ if !flow::set_var(var, &answer) => return Err(Halt::Failed(say("变量太多，存不下", "too many variables"))),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 限定时间内条件成立才算通过。
+fn check(
+    t: &Test,
+    limit_s: u32,
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), Halt> {
+    let what = t.summary(true);
+    log_to_state(state, format!("执行动作: 核对 {what}"));
+    let o = options_of(state);
+    let (cb, sel) = resolve_template_sources(&t.value, o.restore_clipboard, o.paste_delay_ms, stop);
+    let want = expand_templates(&t.value, &cb, &sel);
+    let end = Instant::now() + Duration::from_secs(limit_s as u64);
+    let held = keep_replaying(state, || loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(Halt::Stopped);
+        }
+        // 页面还在变的时候可能碰巧对上，隔一会儿再看一次才算数
+        if flow::holds(t, &want, &System) {
+            sleep_interruptible(150, stop);
+            if flow::holds(t, &want, &System) {
+                return Ok(true);
+            }
+        }
+        if Instant::now() >= end {
+            return Ok(false);
+        }
+        sleep_interruptible(250, stop);
+    })?;
+    if held {
+        return Ok(());
+    }
+    let now = match flow::found(t, &System) {
+        Some(s) if s.is_empty() => say("，现在是空的", "; it is empty now"),
+        Some(s) => format!("{}“{s}”", say("，现在是", "; it is now ")),
+        None if t.subject == Subject::ElementText => say("，没有读到文字", "; no text was found"),
+        None => String::new(),
+    };
+    Err(Halt::Failed(format!("{}{now}", say("没有通过", "did not pass"))))
+}
+
+/// 操作别的程序的窗口和控件。设了“没做成也继续”的，没做成也不算错。
+fn on_screen(
+    kind: &ActionKind,
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), Halt> {
     use crate::element::{self, Done, Miss, Op};
     let name = kind.auto_name(&[], true);
     log_to_state(state, format!("执行动作: {name}"));
     let secs = |s: &u32| Duration::from_secs(*s as u64);
     let click = |x, y, how| win_impl::click_at(x, y, how);
     let opts = options_of(state);
-    let (result, go_on) = match kind {
-        _ if kind.is_incomplete() => (Err(Miss::Failed("还没填完".into())), &false),
+    let (result, go_on) = keep_replaying(state, || match kind {
         ActionKind::ClickElement { target, how, wait_s, go_on } => {
             (element::act(target, Op::Click(*how), secs(wait_s), stop, &click), go_on)
         }
         ActionKind::FillElement { target, text, wait_s, go_on } => {
             // 选中的文本要在切换窗口之前取
             let (cb, sel) = resolve_template_sources(text, opts.restore_clipboard, opts.paste_delay_ms, stop);
-            let text = expand_templates(text, &cb, &sel);
+            let private = !secrets_in(text).is_empty();
+            let text = match expand_with_secrets(text, &cb, &sel, crate::vault::get) {
+                Ok(t) => t,
+                Err(name) => {
+                    let why = format!("{}: {name}", say("取不出这项保密内容", "could not open this secret"));
+                    return (Err(Miss::Failed(why)), &false);
+                }
+            };
             let r = element::act(target, Op::Fill(&text), secs(wait_s), stop, &click);
             if r == Ok(Done::Type) {
                 send_ctrl_combo(0x41); // Ctrl+A
                 if text.is_empty() {
                     let del = InputKey::VirtualKey(0x2E);
                     send_key_combination(del, ModifierFlags::default(), true, true);
+                } else if private {
+                    // 保密内容不经过剪贴板
+                    for chunk in text.chars().collect::<Vec<_>>().chunks(32) {
+                        send_unicode_text(chunk);
+                        sleep_interruptible(opts.type_text_delay_ms as u64, stop);
+                    }
                 } else {
                     let backup = opts.restore_clipboard.then(get_clipboard_text).flatten();
                     paste_text(&text, PasteFormat::PlainText, backup, &opts, state, stop);
@@ -1817,7 +2106,7 @@ fn on_screen(kind: &ActionKind, state: &Arc<Mutex<EngineState>>, stop: &Arc<Atom
         ActionKind::ReadElement { target, var, wait_s, go_on } => {
             let r = element::act(target, Op::Read, secs(wait_s), stop, &click);
             let r = match r {
-                Ok(Done::Text(s)) if !flow::set_var(var, &s) => Err(Miss::Failed("变量太多，存不下".into())),
+                Ok(Done::Text(s)) if !flow::set_var(var, &s) => Err(Miss::Failed(say("变量太多，存不下", "too many variables"))),
                 r => r,
             };
             (r, go_on)
@@ -1826,18 +2115,20 @@ fn on_screen(kind: &ActionKind, state: &Arc<Mutex<EngineState>>, stop: &Arc<Atom
             (element::wait(*what, target, secs(limit_s), stop), go_on)
         }
         ActionKind::ActivateWindow { target, go_on } => (element::activate(target), go_on),
-        _ => return true,
-    };
+        _ => (Ok(Done::Ok), &true),
+    });
     let why = match result {
-        Ok(_) => return true,
-        Err(Miss::Stopped) => return false,
-        Err(Miss::NotFound) if matches!(kind, ActionKind::WaitFor { .. }) => "等到时间也没有等到".to_owned(),
-        Err(Miss::NotFound) => "没有找到".to_owned(),
+        Ok(_) => return Ok(()),
+        Err(Miss::Stopped) => return Err(Halt::Stopped),
+        Err(Miss::NotFound) if matches!(kind, ActionKind::WaitFor { .. }) => say("等到时间也没有等到", "it did not happen in time"),
+        Err(Miss::NotFound) => say("没有找到", "not found"),
         Err(Miss::Failed(e)) => e,
     };
-    let then = if *go_on { "" } else { "，后面的动作不再执行" };
-    log_to_state(state, format!("{name}: {why}{then}"));
-    *go_on
+    if !*go_on {
+        return Err(Halt::Failed(why));
+    }
+    log_to_state(state, format!("{name}: {why}"));
+    Ok(())
 }
 
 /// 判断条件时现查现用。
@@ -1869,6 +2160,9 @@ impl flow::World for System {
     }
     fn element(&self, t: &UiTarget) -> bool {
         crate::element::exists(t)
+    }
+    fn text(&self, t: &UiTarget) -> Option<String> {
+        crate::element::text(t)
     }
 }
 
@@ -1990,7 +2284,9 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
         | ActionKind::FillElement { .. }
         | ActionKind::ReadElement { .. }
         | ActionKind::WaitFor { .. }
-        | ActionKind::ActivateWindow { .. } => {}
+        | ActionKind::ActivateWindow { .. }
+        | ActionKind::Ask { .. }
+        | ActionKind::Check { .. } => {}
         ActionKind::SetVariable { name, op, value } => {
             let (cb, sel) =
                 resolve_template_sources(value, opts.restore_clipboard, opts.paste_delay_ms, stop);
@@ -2137,6 +2433,18 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
                                 send_unicode_text(chunk);
                             }
                         } else {
+                            for ch in s.chars() {
+                                if stop.load(Ordering::SeqCst) {
+                                    break 'outer;
+                                }
+                                send_unicode_char(ch);
+                                sleep_interruptible(opts.type_text_delay_ms as u64, stop);
+                            }
+                        }
+                    }
+                    TypeToken::Secret(name) => {
+                        // 一步也没做之前已经查过有没有
+                        if let Some(s) = crate::vault::get(&name) {
                             for ch in s.chars() {
                                 if stop.load(Ordering::SeqCst) {
                                     break 'outer;
@@ -3163,7 +3471,7 @@ mod win_impl {
     /// 正在捕获或录制按键，或引擎自己弹着窗口。
     fn busy_with_ui(shared: &Shared) -> bool {
         let mode = mode_snapshot(shared).is_some_and(|m| m.capture || m.record.active);
-        mode || shared.modal_passthrough.load(Ordering::SeqCst)
+        mode || shared.modal_passthrough.load(Ordering::SeqCst) || crate::ask::in_front()
     }
 
     /// 第一个合条件的触发器。
@@ -4095,8 +4403,8 @@ mod win_impl {
             }
         }
 
-        // 引擎模态交互（区域选区/保存对话框）期间输入直通
-        if shared.modal_passthrough.load(Ordering::SeqCst) {
+        // 引擎模态交互（区域选区/保存对话框/回答中途询问）期间输入直通
+        if shared.modal_passthrough.load(Ordering::SeqCst) || crate::ask::in_front() {
             if !is_down {
                 return lock_tracker(shared).suppressed.remove(&key).is_some();
             }
@@ -5047,6 +5355,23 @@ mod win_impl {
     }
 
     // -- 光标 / caret -------------------------------------------------------------
+
+    pub fn front_window() -> isize {
+        unsafe { GetForegroundWindow() as isize }
+    }
+
+    /// 等小窗关掉、焦点回到原来的窗口；没回去就再切一次。
+    pub fn return_to(h: isize) {
+        for _ in 0..20 {
+            if h == 0 || front_window() == h {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if unsafe { IsWindowVisible(h as HWND) } != 0 {
+            crate::element::raise(h as HWND);
+        }
+    }
 
     pub fn get_cursor_pos() -> (i32, i32) {
         unsafe {
@@ -7241,6 +7566,7 @@ mod tests {
                 children: Vec::new(),
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             }),
             trigger_key: trigger.key.unwrap(),
             modifiers: trigger.modifiers,
@@ -7422,6 +7748,167 @@ mod tests {
         execute_action_node(&node, &state, &Arc::new(go));
         assert_eq!(flow::var("flow_n"), "3");
         assert_eq!(flow::var("flow_r"), "yes 3");
+    }
+
+    fn set_step(name: &str, value: &str) -> crate::model::ActionStep {
+        crate::model::ActionStep {
+            kind: ActionKind::SetVariable {
+                name: name.into(),
+                op: crate::model::VarOp::Set,
+                value: value.into(),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn ask_kind(how: AskHow, var: &str) -> ActionKind {
+        ActionKind::Ask {
+            how,
+            message: "问一下".into(),
+            var: var.into(),
+            options: String::new(),
+            preset: String::new(),
+            limit_s: 5,
+        }
+    }
+
+    /// 执行到底，用 `reply` 回答途中的询问；返回日志和失败事件。
+    fn run_answering(node: ActionNode, reply: Option<&str>) -> (Vec<String>, Vec<Failure>) {
+        let state = Arc::new(Mutex::new(EngineState::new(AppConfig::default())));
+        let (s, n) = (state.clone(), node.clone());
+        let work = std::thread::spawn(move || {
+            execute_action_node(&n, &s, &Arc::new(AtomicBool::new(false)));
+        });
+        let (mut logs, mut failed) = (Vec::new(), Vec::new());
+        loop {
+            let done = work.is_finished();
+            let events: Vec<_> = state.lock().unwrap().ui_events.drain(..).collect();
+            for e in events {
+                match e {
+                    EngineUiEvent::Ask(q) => q.answer(reply.map(|r| crate::vault::Secret::new(r.into()))),
+                    EngineUiEvent::Failed(f) => failed.push(f),
+                    EngineUiEvent::Log(l) => logs.push(l),
+                    _ => {}
+                }
+            }
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.lock().unwrap().progress.is_none());
+        (logs, failed)
+    }
+
+    #[test]
+    fn cancelling_a_question_stops_the_rest() {
+        let node = |how, var: &str, after: &str| ActionNode {
+            kind: ask_kind(how, var),
+            extra: vec![set_step(after, "1")],
+            ..Default::default()
+        };
+        let (_, failed) = run_answering(node(AskHow::Text, "ask_a", "ask_a2"), None);
+        assert!(failed.is_empty(), "自己取消的不算出错");
+        assert_eq!(flow::var("ask_a2"), "");
+        run_answering(node(AskHow::Text, "ask_b", "ask_b2"), Some("好"));
+        assert_eq!((flow::var("ask_b"), flow::var("ask_b2")), ("好".into(), "1".into()));
+    }
+
+    #[test]
+    fn secret_answers_stay_out_of_logs_and_variables() {
+        let node = ActionNode {
+            kind: ask_kind(AskHow::Secret, "ask_code"),
+            extra: vec![set_step("ask_leak", "%km_secret{ask_code}%km_var{ask_code}")],
+            ..Default::default()
+        };
+        let (logs, failed) = run_answering(node, Some("Zx81-secret"));
+        assert!(failed.is_empty());
+        assert!(!logs.iter().any(|l| l.contains("Zx81")), "{logs:?}");
+        assert_eq!(flow::var("ask_code"), "");
+        assert_eq!(flow::var("ask_leak"), "%km_secret{ask_code}");
+        assert!(crate::vault::get("ask_code").is_none(), "执行完就忘掉");
+    }
+
+    #[test]
+    fn a_failed_check_stops_the_rest_and_says_why() {
+        let check = |value: &str| ActionKind::Check {
+            test: Test {
+                subject: Subject::Variable,
+                name: "chk_total".into(),
+                op: crate::model::CmpOp::Eq,
+                value: value.into(),
+                ..Default::default()
+            },
+            limit_s: 0,
+        };
+        let node = |want: &str, after: &str| {
+            let mut n = ActionNode {
+                kind: set_step("chk_total", "¥12,000").kind,
+                extra: vec![set_step("chk_x", "1"), set_step(after, "1")],
+                ..Default::default()
+            };
+            n.extra[0].kind = check(want);
+            n
+        };
+        let (_, failed) = run_answering(node("10000", "chk_bad"), None);
+        assert_eq!(flow::var("chk_bad"), "");
+        assert_eq!((failed[0].step, failed[0].steps, failed[0].began), (1, 3, true));
+        assert!(failed[0].why.contains("¥12,000"));
+        let (_, failed) = run_answering(node("12000", "chk_good"), None);
+        assert!(failed.is_empty());
+        assert_eq!(flow::var("chk_good"), "1");
+    }
+
+    #[test]
+    fn a_rest_period_ignores_repeats_but_not_the_run_button() {
+        let engine = KeyManagerEngine::new(AppConfig::default(), false);
+        let mut n = ActionNode {
+            id: 77,
+            kind: ActionKind::SetVariable {
+                name: "rest_n".into(),
+                op: crate::model::VarOp::Add,
+                value: "1".into(),
+            },
+            rest_s: 60,
+            ..Default::default()
+        };
+        let mut go = |rest_s, by_hand| {
+            n.rest_s = rest_s;
+            let ok = engine.shared.enqueue_action(Arc::new(n.clone()), by_hand);
+            let end = Instant::now() + Duration::from_secs(5);
+            let busy = || {
+                let d = engine.shared.dispatch.lock().unwrap();
+                !d.queue.is_empty() || !d.running.is_empty()
+            };
+            while busy() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ok
+        };
+        assert!(go(60, false));
+        assert!(!go(60, false), "间隔内再触发不算");
+        assert!(go(60, true), "界面里点的照样执行");
+        assert!(go(0, false), "没设间隔的不受影响");
+        assert_eq!(flow::var("rest_n"), "3");
+    }
+
+    /// 后面缺东西时，前面的也不执行。
+    #[test]
+    fn missing_secrets_are_found_before_anything_runs() {
+        let mut node = ActionNode {
+            kind: set_step("pre_x", "1").kind,
+            extra: vec![set_step("pre_y", "1")],
+            ..Default::default()
+        };
+        node.extra[0].kind = ActionKind::TypeText {
+            text: "%km_secret{没存过 zxq}".into(),
+        };
+        let (_, failed) = run_answering(node.clone(), None);
+        assert_eq!(flow::var("pre_x"), "");
+        assert_eq!((failed[0].step, failed[0].began), (1, false));
+        node.extra[0].disabled = true;
+        assert!(run_answering(node, None).1.is_empty(), "停用的不看");
+        assert_eq!(flow::var("pre_x"), "1");
     }
 
     /// 找不到目标就停下，除非选了继续。

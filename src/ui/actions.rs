@@ -481,7 +481,7 @@ impl App {
                     } else {
                         format!("Ran \"{}\"", n.name)
                     };
-                    self.engine.execute_node_async(n);
+                    self.engine.run_by_hand(n);
                     self.toast(Tone::Info, t);
                 }
             }
@@ -652,6 +652,7 @@ impl App {
             children: Vec::new(),
             expanded: false,
             extra: Vec::new(),
+            rest_s: 0,
         };
         self.place(
             parent,
@@ -711,6 +712,7 @@ impl App {
             children,
             expanded: true,
             extra: Vec::new(),
+            rest_s: 0,
         });
         let t = tr(
             self.zh(),

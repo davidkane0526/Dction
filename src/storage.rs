@@ -70,7 +70,7 @@ fn resolve_legacy_config_dir(appdata: Option<&str>, home: Option<&str>) -> Optio
     None
 }
 
-fn config_dir_checked() -> Result<PathBuf, String> {
+pub(crate) fn config_dir_checked() -> Result<PathBuf, String> {
     let appdata = std::env::var("APPDATA").ok();
     let home = std::env::var("HOME").ok();
     resolve_config_dir(appdata.as_deref(), home.as_deref())
@@ -200,7 +200,7 @@ fn sync_parent_dir(_path: &Path) {}
 
 /// 原子写：同目录临时文件 → flush/sync → 重命名替换。
 /// 失败时清理临时文件并返回 Err，原文件保持不变。
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -231,7 +231,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// 限界读取：超过大小上限直接报错，不无界分配内存。
-fn read_capped(path: &Path, what: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_capped(path: &Path, what: &str) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path).map_err(|e| format!("读取{what}失败: {e}"))?;
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(format!(
@@ -448,7 +448,7 @@ mod dpapi {
         if ok == 0 || out_blob.pb_data.is_null() {
             let err = unsafe { GetLastError() };
             return Err(format!(
-                "扩展剪贴板 DPAPI {}失败（错误码 {err}）",
+                "DPAPI {}失败（错误码 {err}）",
                 if protect { "加密" } else { "解密" }
             ));
         }
@@ -484,6 +484,19 @@ fn encrypt_clipboard_slot(plain: &str) -> Result<String, String> {
     {
         Ok(format!("{PLAIN_PREFIX}{}", base64_encode(plain.as_bytes())))
     }
+}
+
+/// 加密一段要长期保存的文字。
+pub(crate) fn seal(plain: &str) -> Result<String, String> {
+    encrypt_clipboard_slot(plain)
+}
+
+/// 解开 `seal` 的结果；没加密过的一律不认。
+pub(crate) fn unseal(stored: &str) -> Result<String, String> {
+    if cfg!(windows) && !stored.starts_with(DPAPI_PREFIX) {
+        return Err("不是加密过的内容".into());
+    }
+    decrypt_clipboard_slot(stored)
 }
 
 /// 主配置存储字符串 → 明文槽位。无前缀视为旧版明文（自动迁移：

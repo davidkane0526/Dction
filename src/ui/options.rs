@@ -362,6 +362,13 @@ impl App {
                 "Some custom formats may not be fully restored",
             );
             ui.switch_row(rows.icon(Icon::Clipboard), t, d, &mut o.restore_clipboard);
+            let t = tr(zh, "动作没做成时提示", "Tell me when an action stops");
+            let d = tr(
+                zh,
+                "在屏幕右下角说明停在哪一步、为什么",
+                "Shows which step stopped and why, at the bottom right",
+            );
+            ui.switch_row(rows.icon(Icon::Warning), t, d, &mut o.tell_failures);
         })
     }
 

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
+use super::secrets::Draft;
 use super::actions::{Act, ActionsState};
 use super::board::Inspect;
 use super::dialogs::{ProfileState, RuleState, TransferState};
@@ -24,12 +25,13 @@ use super::tray::{TrayCommand, TrayHandle};
 use super::tree::{find_node, node_has_parent};
 use super::ui::{MenuItem, Ui};
 use super::{tr, tray_menu, LaunchOptions};
+use crate::ask::Question;
 use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage, UiTarget};
 use crate::storage::{self, NoticeLevel};
 use crate::updater::{self, CheckOutcome, UpdateChannel, UpdateInfo, UpdateProgress};
 use crate::win_engine::{
-    apply_startup_registry, CapturedInput, EngineUiEvent, KeyManagerEngine, PendingPopupMenu,
+    apply_startup_registry, CapturedInput, EngineUiEvent, Failure, KeyManagerEngine, PendingPopupMenu,
 };
 use ecolor::Color32;
 
@@ -69,12 +71,14 @@ pub enum Pick {
 }
 
 /// 等待确认的操作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
     DeleteNode(u64),
     DeleteAll,
     DeleteProfile,
     DeleteRule(u64),
+    /// 按名称
+    DeleteSecret(String),
 }
 
 /// 编辑器之外的对话框，同时只开一个；例外规则可以叠在编辑器上。
@@ -171,6 +175,12 @@ pub struct App {
     pub(super) bar: f32,
     /// 等窗口去打开的弹出菜单。
     pub popup: Option<PendingPopupMenu>,
+    /// 等窗口去弹出的询问和出错提示。
+    pub question: Option<Question>,
+    pub failure: Option<Failure>,
+    /// 最近一次停在哪一步，步骤列表里标出来；再执行或改动后清掉。
+    pub(super) failed: Option<Failure>,
+    pub(super) secret: Draft,
     /// 有对话框时通知先收着，免得盖住按钮；关掉后再显示并重新计时。
     held: bool,
 }
@@ -240,6 +250,10 @@ impl App {
             picking: None,
             bar: 0.0,
             popup: None,
+            question: None,
+            failure: None,
+            failed: None,
+            secret: Draft::default(),
             held: false,
         };
         let items = &app.config.active_profile().items;
@@ -405,6 +419,7 @@ impl App {
             self.flush_edits();
             self.flush_clipboard();
             self.cancel_capture();
+            self.secret.clear();
             self.page = page;
             self.mark_state_dirty();
         }
@@ -704,6 +719,13 @@ impl App {
                     changed = true;
                 }
                 EngineUiEvent::OpenPopupMenu(m) => self.popup = Some(m),
+                EngineUiEvent::Ask(q) => self.question = Some(q),
+                EngineUiEvent::Failed(f) => {
+                    if self.config.options.tell_failures {
+                        self.failure = Some(f.clone());
+                    }
+                    self.failed = Some(f);
+                }
                 EngineUiEvent::Log(line) => self.log(line),
                 _ => {}
             }
@@ -711,6 +733,23 @@ impl App {
         if changed {
             self.persist_and_sync();
         }
+    }
+
+    /// 打开停下的那一步。
+    pub fn show_failure(&mut self, f: &Failure) {
+        let items = &self.config.active_profile().items;
+        let inside = |n: &&crate::model::ActionNode| find_node(std::slice::from_ref(*n), f.node).is_some();
+        let Some(root) = items.iter().find(inside) else {
+            return;
+        };
+        let app = self.config.app_of(root);
+        self.go(Page::Actions);
+        self.flush_edits();
+        self.actions.search.clear();
+        self.actions.app = app;
+        self.actions.selected = Some(f.node);
+        self.show_step(f.step);
+        self.mark_state_dirty();
     }
 
     fn sync_tray(&mut self) {
@@ -966,6 +1005,7 @@ impl App {
             Page::Exceptions => self.exceptions_page(ui, area),
             Page::Modifiers => self.modifiers_page(ui, area),
             Page::Clipboard => self.clipboard_page(ui, area),
+            Page::Secrets => self.secrets_page(ui, area),
             Page::Logs => self.logs_page(ui, area),
             Page::Options => self.options_page(ui, area),
         });
@@ -1019,6 +1059,7 @@ impl App {
             (Page::Exceptions, Icon::Shield, self.config.exceptions.len()),
             (Page::Modifiers, Icon::ModifierKey, 0),
             (Page::Clipboard, Icon::Clipboard, clips),
+            (Page::Secrets, Icon::Lock, 0),
             (Page::Snap, Icon::Snap, 0),
             (Page::Logs, Icon::Logs, 0),
             (Page::Options, Icon::Sliders, 0),
@@ -1595,6 +1636,33 @@ mod tests {
         a.editor = None;
         a.undo();
         assert_eq!(a.config.active_profile().items[1].condition.scope, scope);
+    }
+
+    #[test]
+    fn a_failure_opens_the_step_it_stopped_at() {
+        let mut a = app("options");
+        let n = &mut a.config.active_profile_mut().items[1];
+        n.extra = vec![Default::default(); 2];
+        let node = n.id;
+        let f = Failure {
+            node,
+            title: "表单".into(),
+            step: 2,
+            steps: 3,
+            began: true,
+            name: "核对".into(),
+            why: "没有通过".into(),
+        };
+        a.failed = Some(f.clone());
+        a.show_failure(&f);
+        let mut u = testing::ui();
+        u.acc.on = true;
+        draw(&mut a, &mut u);
+        assert!(a.page == Page::Actions);
+        assert_eq!(a.actions.selected, Some(node));
+        assert_eq!(a.inspect.as_ref().unwrap().step, 2);
+        a.show_failure(&Failure { node: 9999, ..f });
+        assert_eq!(a.actions.selected, Some(node), "已经删掉的不管");
     }
 
     #[test]

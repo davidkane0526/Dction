@@ -25,6 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GA_ROOTOWNER, GWL_ID, GWL_STYLE, GW_OWNER, SMTO_ABORTIFHUNG, SW_RESTORE, WM_COMMAND,
 };
 
+use crate::flow::say;
 use crate::flow::same_app;
 use crate::model::{FindBy, Press, UiTarget, WaitWhat};
 use crate::ocr;
@@ -449,6 +450,15 @@ pub fn exists(t: &UiTarget) -> bool {
     })
 }
 
+/// 控件上现在的文字，找不到或读不了为空。
+pub fn text(t: &UiTarget) -> Option<String> {
+    let stop = AtomicBool::new(false);
+    match act(t, Op::Read, Duration::ZERO, &stop, &|_, _, _| false) {
+        Ok(Done::Text(s)) => Some(s),
+        _ => None,
+    }
+}
+
 /// 反复试到成功、到时间或被中止为止；至少试一次。
 fn until<T>(
     limit: Duration,
@@ -558,7 +568,7 @@ unsafe fn press_now(e: &Element) -> bool {
 /// 点屏幕上的一点。先切到那个窗口，并确认点下去的确实是它。
 fn click_point(h: HWND, (x, y): (i32, i32), how: Press, click: ClickAt) -> Result<(), Miss> {
     if !raise(h) {
-        return Err(Miss::Failed("系统没有允许切换到目标窗口".into()));
+        return Err(Miss::Failed(say("系统没有允许切换到目标窗口", "Windows did not allow switching to the target window")));
     }
     let hit = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
     if hit != h {
@@ -691,7 +701,7 @@ unsafe fn click_element(h: HWND, e: &Element, how: Press, click: ClickAt) -> Res
         }
         // 提示条、遮罩之类的常常一会儿就没了
         if Instant::now() > end {
-            return Err(Miss::Failed("目标被窗口里的别的东西挡住了".into()));
+            return Err(Miss::Failed(say("目标被窗口里的别的东西挡住了", "something in the window covers the target")));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -720,7 +730,7 @@ unsafe fn choose_native(e: &Element, text: &str) -> Option<Result<Done, Miss>> {
     let i = send(h, CB_FINDSTRINGEXACT, usize::MAX, wide.as_ptr() as isize)?;
     if i < 0 {
         let list_only = GetWindowLongW(h, GWL_STYLE) & 3 == 3;
-        return list_only.then(|| Err(Miss::Failed("下拉框里没有这一项".into())));
+        return list_only.then(|| Err(Miss::Failed(say("下拉框里没有这一项", "the list has no such option"))));
     }
     send(h, CB_SETCURSEL, i as usize, 0)?;
     let id = GetWindowLongW(h, GWL_ID) as usize & 0xFFFF;
@@ -797,7 +807,7 @@ unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done,
             let low = p.CurrentMinimum().unwrap_or(f64::MIN);
             let high = p.CurrentMaximum().unwrap_or(f64::MAX);
             if !(low..=high).contains(&v) {
-                return Err(Miss::Failed(format!("超出了范围 {low} 到 {high}")));
+                return Err(Miss::Failed(format!("{} {low} – {high}", say("超出了范围", "outside the range"))));
             }
             if p.SetValue(v).is_ok() {
                 return Ok(Done::Ok);
@@ -807,11 +817,11 @@ unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done,
     if let Some(p) = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId) {
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             let why = if typed {
-                "下拉框里没有这一项"
+                say("下拉框里没有这一项", "the list has no such option")
             } else {
-                "这个控件是只读的"
+                say("这个控件是只读的", "the control is read-only")
             };
-            return Err(Miss::Failed(why.into()));
+            return Err(Miss::Failed(why));
         }
         let now = || {
             p.CurrentValue()
@@ -833,7 +843,7 @@ unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done,
         }
     }
     if !raise(h) {
-        return Err(Miss::Failed("系统没有允许切换到目标窗口".into()));
+        return Err(Miss::Failed(say("系统没有允许切换到目标窗口", "Windows did not allow switching to the target window")));
     }
     let focused = || {
         std::thread::sleep(Duration::from_millis(80));
@@ -844,7 +854,7 @@ unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done,
         click_element(h, e, Press::Click, click)?;
         // 焦点没过去就不打字，免得打进别的地方
         if !focused() {
-            return Err(Miss::Failed("这个控件没有得到输入焦点".into()));
+            return Err(Miss::Failed(say("这个控件没有得到输入焦点", "the control did not take keyboard focus")));
         }
     }
     Ok(Done::Type)
@@ -852,7 +862,7 @@ unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done,
 
 unsafe fn read(e: &Element) -> Result<String, Miss> {
     if e.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
-        return Err(Miss::Failed("不读取密码框".into()));
+        return Err(Miss::Failed(say("不读取密码框", "password boxes are not read")));
     }
     if let Some(p) = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId) {
         if let Ok(s) = p.CurrentValue() {
@@ -902,7 +912,7 @@ pub fn act(
         return match op {
             Op::Click(how) => click_point(s.h, s.at, how, click).map(|()| Done::Ok),
             Op::Read => Ok(Done::Text(s.line)),
-            Op::Fill(_) => Err(Miss::Failed("画面上的文字不能填写".into())),
+            Op::Fill(_) => Err(Miss::Failed(say("画面上的文字不能填写", "on-screen text cannot be filled in"))),
         };
     }
     let (h, e) = until(limit, stop, || {

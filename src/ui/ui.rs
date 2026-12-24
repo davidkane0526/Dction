@@ -486,6 +486,11 @@ impl Ui {
         self.again = true;
     }
 
+    /// 键盘焦点停在某个控件上，回车归它。
+    pub fn ringed(&self) -> bool {
+        self.focus.is_some() && self.focus_ring
+    }
+
     pub fn wake_after(&mut self, d: Duration) {
         self.wake = Some(self.wake.map_or(d, |w| w.min(d)));
     }

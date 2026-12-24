@@ -454,7 +454,7 @@ fn create(menu: PendingPopupMenu, style: Style, on_pick: fn(ActionNode)) -> Opti
 
 /// 由热键触发时本进程不在前台，系统会拒绝激活请求；
 /// 最后一次输入来自本进程时才放行，所以先送一个没有任何效果的鼠标事件。
-fn take_focus(hwnd: HWND) {
+pub(super) fn take_focus(hwnd: HWND) {
     let front = || unsafe { SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd };
     let send = |keys: &[INPUT]| unsafe {
         SendInput(
@@ -778,6 +778,7 @@ mod tests {
             children,
             expanded: false,
             extra: Vec::new(),
+            rest_s: 0,
         }
     }
 

@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("Dction 只支持 Windows");
 
+mod ask;
 mod element;
 mod flow;
 mod gesture;
@@ -21,6 +22,7 @@ mod touchpad;
 mod triggers;
 mod ui;
 mod updater;
+mod vault;
 mod win_engine;
 
 use std::path::PathBuf;
@@ -57,6 +59,7 @@ const PAGES: &[&str] = &[
     "exceptions",
     "modifiers",
     "clipboard",
+    "secrets",
     "snap",
     "logs",
     "options",

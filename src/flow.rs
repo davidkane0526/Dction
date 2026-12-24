@@ -1,12 +1,26 @@
 //! 变量、条件，以及一串动作里“如果 / 否则 / 重复 / 结束”的配对。只有逻辑，不碰系统。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::model::{ActionKind, CmpOp, Subject, Test, UiTarget, VarOp};
+use crate::model::{ActionKind, CmpOp, Subject, Test, UiLanguage, UiTarget, VarOp};
 
 const MAX_VARS: usize = 1_000;
 const MAX_VALUE_CHARS: usize = 64 * 1024;
+
+// ---------------------------------------------------------------- 语言
+
+/// 失败原因会显示给用户看，跟着界面语言走。
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+pub fn speak(l: UiLanguage) {
+    ENGLISH.store(l == UiLanguage::English, Ordering::Relaxed);
+}
+
+pub fn say(cn: &str, en: &str) -> String {
+    if ENGLISH.load(Ordering::Relaxed) { en } else { cn }.to_owned()
+}
 
 // ---------------------------------------------------------------- 变量
 
@@ -56,6 +70,84 @@ pub fn all_vars() -> Vec<(String, String)> {
 
 fn number(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// 货币的写法；`¥` 既是日元也是人民币。
+const MONEY: [(&str, &str); 28] = [
+    ("jpy", "円"), ("日元", "円"), ("日圆", "円"), ("円", "円"),
+    ("cny", "元"), ("rmb", "元"), ("人民币", "元"), ("元", "元"),
+    ("¥", "¥"), ("￥", "¥"),
+    ("us$", "$"), ("usd", "$"), ("美元", "$"),
+    ("hk$", "hk$"), ("hkd", "hk$"), ("港币", "hk$"),
+    ("s$", "s$"), ("sgd", "s$"), ("nt$", "nt$"), ("twd", "nt$"),
+    ("$", "$"),
+    ("€", "€"), ("eur", "€"), ("欧元", "€"),
+    ("£", "£"), ("gbp", "£"),
+    ("₩", "₩"), ("krw", "₩"),
+];
+
+/// 认出 `¥10,000`、`10,000円`、全角数字这样的金额，连同货币。
+/// 除了一种货币和一个写法规矩的数，还有别的字就不认。
+fn amount(s: &str) -> Option<(f64, &'static str)> {
+    if let Some(v) = number(s) {
+        return Some((v, ""));
+    }
+    let plain: String = s
+        .chars()
+        .map(|c| match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' | '\u{A0}' => ' ',
+            '−' => '-',
+            c => c,
+        })
+        .collect::<String>()
+        .to_lowercase();
+    let mut rest = plain.trim();
+    // 负号写在货币前面，如 -$5
+    let mut sign = 1.0;
+    if let Some(cut) = rest.strip_prefix('-') {
+        (sign, rest) = (-1.0, cut.trim_start());
+    }
+    let mut unit = "";
+    for _ in 0..2 {
+        for (mark, u) in MONEY {
+            let cut = rest.strip_prefix(mark).or_else(|| rest.strip_suffix(mark));
+            if let Some(cut) = cut {
+                if !unit.is_empty() && !same_money(unit, u) {
+                    return None;
+                }
+                if unit.is_empty() || unit == "¥" {
+                    unit = u;
+                }
+                rest = cut.trim();
+                break;
+            }
+        }
+    }
+    let digits = match rest.strip_prefix('-') {
+        Some(d) if sign > 0.0 => {
+            sign = -1.0;
+            d.trim_start()
+        }
+        _ => rest,
+    };
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    // 千分位要三位一组，`1,5` 说不清是一点五还是十五
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or("");
+    let grouped = whole.contains(',');
+    let ok = !first.is_empty()
+        && all_digits(first)
+        && (!grouped || first.len() <= 3)
+        && groups.all(|g| g.len() == 3 && all_digits(g))
+        && all_digits(part);
+    let v = ok.then(|| number(&format!("{}.{part}0", whole.replace(',', ""))))??;
+    Some((sign * v, unit))
+}
+
+fn same_money(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a == b || matches!((a, b), ("¥", "円" | "元") | ("円" | "元", "¥"))
 }
 
 /// 变量经过一次操作后的新值。
@@ -112,8 +204,14 @@ fn compare(op: CmpOp, a: &str, b: &str) -> bool {
     if op == CmpOp::Contains {
         return a.to_lowercase().contains(&b.to_lowercase());
     }
-    let order = match (number(a), number(b)) {
-        (Some(x), Some(y)) => x.partial_cmp(&y),
+    let order = match (amount(a), amount(b)) {
+        // 货币不同就没法比
+        (Some((x, m)), Some((y, n))) => x.partial_cmp(&y).filter(|_| same_money(m, n)),
+        // 一边是数、一边不是，谈不上大小；没设过的变量当作 0
+        (Some(_), None) | (None, Some(_)) if matches!(op, CmpOp::Gt | CmpOp::Lt) => {
+            let zero = |s: &str| if s.trim().is_empty() { Some(0.0) } else { amount(s).map(|v| v.0) };
+            zero(a).zip(zero(b)).and_then(|(x, y)| x.partial_cmp(&y))
+        }
         _ => Some(a.trim().to_lowercase().cmp(&b.trim().to_lowercase())),
     };
     match op {
@@ -138,6 +236,8 @@ pub trait World {
     /// 标题含这段文字、或属于这个程序的窗口开着。
     fn window(&self, what: &str) -> bool;
     fn element(&self, t: &UiTarget) -> bool;
+    /// 控件上的文字，读不到为空。
+    fn text(&self, t: &UiTarget) -> Option<String>;
 }
 
 /// `value` 是展开过模板的比较对象。
@@ -153,9 +253,25 @@ pub fn holds(t: &Test, value: &str, w: &dyn World) -> bool {
         Subject::File => yes(w.exists(value.trim().trim_matches('"'))),
         Subject::Window => yes(w.window(value)),
         Subject::Element => t.target.as_ref().is_some_and(|e| yes(w.element(e))),
+        // 读不到就说不上对不对，“不等于”也不算成立
+        Subject::ElementText => (t.target.as_ref())
+            .and_then(|e| w.text(e))
+            .is_some_and(|s| compare(t.op, s.trim(), value)),
         // 时段写错时不当作成立
         Subject::Time => parse_span(value).is_some_and(|s| yes(in_span(w.minute(), s))),
     }
+}
+
+/// 核对没通过时告诉用户现在是什么。剪贴板里可能有要紧的东西，不说。
+pub fn found(t: &Test, w: &dyn World) -> Option<String> {
+    let s = match t.subject {
+        Subject::Variable => var(&t.name),
+        Subject::Title => w.title(),
+        Subject::ElementText => w.text(t.target.as_ref()?)?,
+        _ => return None,
+    };
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(line.chars().take(60).collect())
 }
 
 /// 触发条件里的变量判断，钩子里也能用。
@@ -446,6 +562,50 @@ mod tests {
         }
         fn element(&self, t: &UiTarget) -> bool {
             t.name == "继续"
+        }
+        fn text(&self, t: &UiTarget) -> Option<String> {
+            (t.name == "合计").then(|| " ¥10,000 ".into())
+        }
+    }
+
+    #[test]
+    fn amounts_compare_by_value() {
+        let eq = |a, b| compare(CmpOp::Eq, a, b);
+        assert!(eq("¥10,000", "10000"));
+        assert!(eq("10,000円", "￥１０，０００"));
+        assert!(eq("10,000 JPY", "10000円"));
+        assert!(eq("US$ 1,234.50", "1234.5"));
+        assert!(eq("-$5", "-5"));
+        assert!(!eq("¥10,000", "$10,000"), "货币不同");
+        assert!(!eq("10円", "10元"), "货币不同");
+        assert!(!eq("¥10,000", "1000"));
+        assert!(!eq("1,00", "100"), "不像千分位");
+        assert!(!eq("合计 10000", "10000"), "有别的字就当文字比");
+        assert!(compare(CmpOp::Ne, "¥10,000", "$10,000"));
+        assert!(compare(CmpOp::Lt, "¥9,999", "10000"));
+        for op in [CmpOp::Lt, CmpOp::Gt] {
+            assert!(!compare(op, "加载中", "10000"), "不是数就没有大小");
+            assert!(!compare(op, "¥1", "$2"));
+        }
+        assert!(compare(CmpOp::Lt, "", "3"), "没设过的变量当 0");
+    }
+
+    #[test]
+    fn unreadable_text_never_passes() {
+        let mut t = Test {
+            subject: Subject::ElementText,
+            target: Some(UiTarget {
+                name: "合计".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(holds(&t, "10000", &Fake));
+        assert_eq!(found(&t, &Fake).as_deref(), Some("¥10,000"));
+        t.target.as_mut().unwrap().name = "别的".into();
+        for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Contains, CmpOp::Lt] {
+            t.op = op;
+            assert!(!holds(&t, "", &Fake));
         }
     }
 

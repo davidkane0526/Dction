@@ -111,6 +111,12 @@ pub enum Icon {
     ClickAt,
     ReadText,
     Hourglass,
+    // 询问、核对与保密内容
+    Ask,
+    Verify,
+    Lock,
+    Eye,
+    EyeOff,
 }
 
 impl Icon {
@@ -152,6 +158,8 @@ impl Icon {
             ActionKind::ReadElement { .. } => Icon::ReadText,
             ActionKind::WaitFor { .. } => Icon::Hourglass,
             ActionKind::ActivateWindow { .. } => Icon::Window,
+            ActionKind::Ask { .. } => Icon::Ask,
+            ActionKind::Check { .. } => Icon::Verify,
         }
     }
 }
@@ -175,6 +183,25 @@ fn path_data(icon: Icon) -> &'static str {
         // lucide: hourglass
         Icon::Hourglass => {
             "M5 22h14 M5 2h14 M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22 M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"
+        }
+        // lucide: circle-help
+        Icon::Ask => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3 M12 17h.01"
+        }
+        // lucide: list-checks
+        Icon::Verify => {
+            "M3 17l2 2l4-4 M3 7l2 2l4-4 M13 6h8 M13 12h8 M13 18h8"
+        }
+        // lucide: lock
+        Icon::Lock => {
+            "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z M7 11V7a5 5 0 0 1 10 0v4"
+        }
+        // lucide: eye
+        Icon::Eye => {
+            "M2.062 12.348a1 1 0 0 1 0-.696a10.75 10.75 0 0 1 19.876 0a1 1 0 0 1 0 .696a10.75 10.75 0 0 1-19.876 0z M9 12a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z"
+        }
+        Icon::EyeOff => {
+            "M2.062 12.348a1 1 0 0 1 0-.696a10.75 10.75 0 0 1 19.876 0a1 1 0 0 1 0 .696a10.75 10.75 0 0 1-19.876 0z M9 12a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M4 20L20 4"
         }
         // lucide: terminal
         Icon::Terminal => {

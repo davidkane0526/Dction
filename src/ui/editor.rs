@@ -22,7 +22,7 @@ use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{
     ActionKind, ActionNode, AppConfig, CmpOp, ConditionSpec, CornerAnchor, CursorMoveMode, ExceptionScope,
     ModKey, ScreenModeCondition, Side, Special, Subject, Test, TouchMotion, TriState, TriggerSpec,
-    MAX_CORNER_WAIT_MS, MAX_STEP_DELAY_MS, MAX_TYPED,
+    MAX_CORNER_WAIT_MS, MAX_REST_S, MAX_STEP_DELAY_MS, MAX_TYPED,
 };
 use crate::{remote, touchpad};
 use crate::win_engine::{CapturedInput, KeyManagerEngine};
@@ -162,6 +162,7 @@ impl Editor {
             children: Vec::new(),
             expanded: true,
             extra: Vec::new(),
+            rest_s: 0,
         };
         Self {
             is_new: true,
@@ -576,6 +577,7 @@ impl Ctx<'_> {
             // 每种类型各有作用域，同名控件的状态不会串
             ui.scoped(("kind", i), |ui| self.kind(ui, &mut rows, ed));
             rows.y += GAP;
+            self.rest(ui, &mut rows, ed);
             self.conditions(ui, &mut rows, ed, true);
             rows.y - top.y + 4.0
         });
@@ -585,10 +587,27 @@ impl Ctx<'_> {
     pub(super) fn trigger_tab(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
         self.trigger(ui, rows, ed);
         rows.y += GAP;
+        self.rest(ui, rows, ed);
         // 顶层触发器属于哪个应用，左边一栏已经选了
         self.conditions(ui, rows, ed, ed.in_menu);
         rows.y += GAP;
         self.name(ui, rows, ed);
+    }
+
+    /// 刚执行过的，隔多久才能再执行。
+    fn rest(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
+        if ed.node.kind.is_folder() {
+            return;
+        }
+        let zh = self.zh;
+        let t = tr(zh, "防止重复执行", "Prevent repeats");
+        let d = tr(
+            zh,
+            "执行后这么久不再触发",
+            "Ignores the trigger for this long",
+        );
+        let mut right = ui.row(rows, t, d, 140.0);
+        ui.number("rest", &mut right, &mut ed.node.rest_s, MAX_REST_S, tr(zh, " 秒", " s"));
     }
 
     /// 配置栏里的动作一页。返回要不要打开选动作的面板。
@@ -1103,6 +1122,7 @@ impl Ctx<'_> {
             Subject::Variable => tr(zh, "值；留空表示没设过", "Value; blank means not set"),
             Subject::Window => tr(zh, "标题的一部分，或程序名", "Part of the title, or an app name"),
             Subject::Element => "",
+            Subject::ElementText => tr(zh, "文字或金额，例如 10,000", "Text or an amount, e.g. 10,000"),
         };
         ui.name_next(tr(zh, "比较的内容", "Value"));
         let opt = TextOpt {

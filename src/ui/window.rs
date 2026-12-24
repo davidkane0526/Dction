@@ -45,13 +45,14 @@ use super::material::{native_host, MaterialKind, MaterialSession};
 use super::platform::{round_window_corners, trim_working_set, MAIN_WINDOW_TITLE};
 use super::state::UiStateFile;
 use super::theme::{set_motion_enabled, system_animations_enabled, Palette};
-use super::{ime, popup};
+use super::{ask, ime, popup};
 use super::ui::{Cursor, KeyPress, Next, Ui};
 use super::{first_frame, tr, LaunchOptions};
+use crate::ask::Question;
 use crate::keys::vk_from_scan;
 use crate::model::AppConfig;
 use crate::remote::{self, MAIN_CLASS};
-use crate::win_engine::PendingPopupMenu;
+use crate::win_engine::{Failure, PendingPopupMenu};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_WAKE: u32 = WM_APP + 1;
@@ -774,7 +775,13 @@ fn answer(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 }
 
 /// 绘制时攒下、要等状态不再被借用才能做的事。
-type Work = (Vec<Cmd>, Option<(PendingPopupMenu, popup::Style)>);
+struct Work {
+    cmds: Vec<Cmd>,
+    menu: Option<PendingPopupMenu>,
+    question: Option<Question>,
+    failure: Option<Failure>,
+    style: popup::Style,
+}
 
 impl Win {
     fn take_work(&mut self) -> Work {
@@ -784,18 +791,40 @@ impl Win {
             material: p.material,
             zh: self.app.zh(),
         };
-        let menu = self.app.popup.take().map(|m| (m, style));
-        (std::mem::take(&mut self.app.cmds), menu)
+        Work {
+            cmds: std::mem::take(&mut self.app.cmds),
+            menu: self.app.popup.take(),
+            question: self.app.question.take(),
+            failure: self.app.failure.take(),
+            style,
+        }
     }
 }
 
-fn perform((cmds, menu): Work) {
-    if let Some((m, style)) = menu {
-        popup::open(m, style, |node| {
+fn perform(w: Work) {
+    if let Some(f) = w.failure {
+        ask::tell(f, w.style, |f| {
+            let hwnd = with(|w| {
+                w.app.show_failure(&f);
+                w.hwnd
+            });
+            let Some(hwnd) = hwnd else { return };
+            unsafe {
+                ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+                SetForegroundWindow(hwnd);
+            }
+            frame();
+        });
+    }
+    if let Some(q) = w.question {
+        ask::ask(q, w.style);
+    }
+    if let Some(m) = w.menu {
+        popup::open(m, w.style, |node| {
             with(|w| w.app.engine.execute_node_async(node));
         });
     }
-    for c in cmds {
+    for c in w.cmds {
         execute(c);
     }
 }
@@ -886,6 +915,7 @@ impl Win {
 
 fn quit(hwnd: HWND) {
     popup::close();
+    ask::close();
     with(|w| w.track_geometry());
     // 材质解除后窗口若还在屏幕上会变成透明的，先隐藏
     unsafe { ShowWindow(hwnd, SW_HIDE) };

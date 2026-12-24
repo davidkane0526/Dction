@@ -44,6 +44,12 @@ pub struct TextOpt<'a> {
     pub accept: fn(char) -> bool,
     /// 右侧留白，例如放清除按钮。
     pub right: f32,
+    /// 保密内容：遮住，不能复制，不留撤销记录，不经过输入法
+    pub secret: bool,
+    /// 保密内容暂时显示出来
+    pub reveal: bool,
+    /// 最多几个字
+    pub max: usize,
 }
 
 impl Default for TextOpt<'_> {
@@ -55,6 +61,9 @@ impl Default for TextOpt<'_> {
             icon: None,
             accept: |_| true,
             right: 0.0,
+            secret: false,
+            reveal: false,
+            max: usize::MAX,
         }
     }
 }
@@ -76,6 +85,8 @@ struct Edit {
     redo: Vec<(String, usize)>,
     /// 正在连续打字，合并为一步撤销。
     typing: bool,
+    /// 不留改动前的内容。
+    private: bool,
 }
 
 /// 这个字符总是附着在前一个字符上，光标不能停在它前面。
@@ -179,7 +190,7 @@ impl Edit {
         }
     }
     fn checkpoint(&mut self, s: &str, typing: bool) {
-        if !(typing && self.typing) {
+        if !(typing && self.typing || self.private) {
             self.undo.push((s.to_owned(), self.caret));
             if self.undo.len() > MAX_UNDO {
                 self.undo.remove(0);
@@ -270,7 +281,8 @@ impl Ui {
         self.acc.set(key, |n| {
             n.role = Role::Edit;
             n.name = name;
-            n.value = Some(value.clone());
+            n.value = Some(if opt.secret { String::new() } else { value.clone() });
+            n.secret = opt.secret;
         });
         out
     }
@@ -383,6 +395,16 @@ impl Ui {
         if resp.hovered || self.active == Some(key) {
             self.cursor = Cursor::Text;
         }
+        let masked = opt.secret && !opt.reveal;
+        // 遮住时一个字画成一个点
+        let wide = |s: &str, at: usize| match masked {
+            true => s[..at].chars().count(),
+            false => to_wide(s, at),
+        };
+        let narrow = |s: &str, at: usize| match masked {
+            true => s.char_indices().nth(at).map_or(s.len(), |c| c.0),
+            false => from_wide(s, at),
+        };
         let mut field = self.take_field(key);
         if resp.focused && field.is_none() {
             let mut e = Field::new(key, self.now);
@@ -410,8 +432,8 @@ impl Ui {
             let zh = self.zh;
             let item = |t: &str, icon, note, on| MenuItem::new(t).icon(icon).note(note).enabled(on);
             let items = vec![
-                item(tr(zh, "剪切", "Cut"), Icon::Cut, "Ctrl X", a < b),
-                item(tr(zh, "复制", "Copy"), Icon::Copy, "Ctrl C", a < b),
+                item(tr(zh, "剪切", "Cut"), Icon::Cut, "Ctrl X", a < b && !opt.secret),
+                item(tr(zh, "复制", "Copy"), Icon::Copy, "Ctrl C", a < b && !opt.secret),
                 item(tr(zh, "粘贴", "Paste"), Icon::Paste, "Ctrl V", true),
                 MenuItem::separator(),
                 item(
@@ -433,6 +455,7 @@ impl Ui {
 
         if let Some(e) = &mut field {
             e.edit.fit(value);
+            e.edit.private = opt.secret;
             if let Some(i) = picked {
                 let vk = [CUT, COPY, PASTE, 0, ALL][i];
                 self.input.keys.push(KeyPress {
@@ -448,11 +471,12 @@ impl Ui {
 
         // 组字中的文字临时插在光标处一起排版
         let compose = match (&field, &self.input.compose) {
-            (Some(e), Some(c)) if self.focus == Some(key) => Some((e.edit.range(), c.clone())),
+            (Some(e), Some(c)) if self.focus == Some(key) && !opt.secret => Some((e.edit.range(), c.clone())),
             _ => None,
         };
         let shown = match &compose {
             Some(((a, b), c)) => [&value[..*a], &c.text, &value[*b..]].concat(),
+            None if masked => "•".repeat(value.chars().count()),
             None => value.clone(),
         };
         let Some(t) = self.g.layout(&shown, f, width, opt.multi) else {
@@ -468,11 +492,11 @@ impl Ui {
         };
 
         if let (Some(e), Some(m), None) = (&mut field, self.input.mouse, &compose) {
-            let to = from_wide(value, t.hit((m - origin).to_pos2()));
+            let to = narrow(value, t.hit((m - origin).to_pos2()));
             if resp.pressed {
                 match self.input.clicks {
                     0 | 1 => e.edit.set(to, self.input.shift),
-                    2 => {
+                    2 if !opt.secret => {
                         let (a, b) = word_at(value, to);
                         e.edit.set(a, false);
                         e.edit.set(b, true);
@@ -499,7 +523,7 @@ impl Ui {
         if let Some(e) = &mut field {
             let (a, b) = e.edit.range();
             if compose.is_none() && a < b {
-                for q in t.range(to_wide(value, a), to_wide(value, b)) {
+                for q in t.range(wide(value, a), wide(value, b)) {
                     // 空行也要看得出被选中
                     let q = q.with_max_x(q.max.x.max(q.min.x + 4.0));
                     self.fill(q.translate(origin.to_vec2()), 0.0, pal.accent_soft);
@@ -515,7 +539,7 @@ impl Ui {
                     }
                     from + c.caret
                 }
-                None => to_wide(value, e.edit.caret),
+                None => wide(value, e.edit.caret),
             };
             let (c, h) = t.caret(at);
             let mut c = c + origin.to_vec2();
@@ -539,7 +563,7 @@ impl Ui {
             }
             if self.focus == Some(key) {
                 let caret = Rect::from_min_size(c, vec2(1.5, h));
-                self.ime_at = Some(caret);
+                self.ime_at = (!opt.secret).then_some(caret);
                 let on =
                     self.now.saturating_duration_since(e.since).as_millis() / BLINK.as_millis();
                 if on % 2 == 0 || compose.is_some() {
@@ -574,8 +598,10 @@ impl Ui {
             let mut goal = None;
             match (k.vk, k.ch) {
                 (_, Some(c)) if (opt.accept)(c) && (!k.ctrl || k.alt) => {
-                    e.edit.insert(s, c.encode_utf8(&mut [0; 4]), true);
-                    changed = true;
+                    if s.chars().count() < opt.max || sel.0 < sel.1 {
+                        e.edit.insert(s, c.encode_utf8(&mut [0; 4]), true);
+                        changed = true;
+                    }
                 }
                 (_, Some(_)) => {}
                 (vk::LEFT, _) => {
@@ -619,8 +645,9 @@ impl Ui {
                 (vk::HOME | vk::END, _) => {
                     let end = k.vk == vk::END;
                     let edge = if end { s.len() } else { 0 };
-                    let to = match self.g.layout(s, font(14.0), width, opt.multi) {
-                        Some(t) if opt.multi && !k.ctrl => {
+                    let lines = opt.multi.then(|| self.g.layout(s, font(14.0), width, true));
+                    let to = match lines.flatten() {
+                        Some(t) if !k.ctrl => {
                             let (p, h) = t.caret(to_wide(s, caret));
                             let x = if end { WIDE } else { 0.0 };
                             line_hit(&t, s, pos2(x, p.y + h / 2.0))
@@ -653,6 +680,7 @@ impl Ui {
                     e.select_all(s.len());
                     e.edit.typing = false;
                 }
+                (COPY | CUT, _) if k.ctrl && opt.secret => {}
                 (COPY | CUT, _) if k.ctrl && !k.shift => {
                     let copied = sel.0 < sel.1 && (self.clipboard.1)(&s[sel.0..sel.1]);
                     if copied && k.vk == CUT {
@@ -668,6 +696,10 @@ impl Ui {
                         t = t.trim().replace('\n', " ");
                     }
                     t.retain(opt.accept);
+                    let room = opt.max.saturating_sub(s.chars().count());
+                    if let Some((at, _)) = t.char_indices().nth(room) {
+                        t.truncate(at);
+                    }
                     if !t.is_empty() {
                         e.edit.insert(s, &t, false);
                         changed = true;
@@ -786,6 +818,38 @@ mod tests {
         assert!(!u.is_editing());
         assert!(out.changed && out.submitted);
         assert_eq!(s, "你好世界");
+    }
+
+    #[test]
+    fn secrets_edit_like_text_but_cannot_be_copied_or_undone() {
+        let mut u = ui();
+        u.acc.on = true;
+        u.clipboard = (|| Some("345678".into()), |_| panic!("不能复制"));
+        let mut s = String::new();
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 32.0));
+        let mut f = |u: &mut Ui| {
+            let opt = TextOpt {
+                secret: true,
+                max: 6,
+                ..Default::default()
+            };
+            u.text_box("t", r, &mut s, opt);
+        };
+        click(&mut u, pos2(50.0, 26.0), &mut f);
+        u.input.type_text("中2x");
+        key(&mut u, vk::BACK, false, false);
+        key(&mut u, vk::HOME, false, false);
+        u.input.type_text("1");
+        key(&mut u, vk::END, false, false);
+        key(&mut u, PASTE, true, false);
+        u.input.type_text("9");
+        key(&mut u, ALL, true, false);
+        key(&mut u, COPY, true, false);
+        key(&mut u, b'Z' as u16, true, false);
+        u.frame((800, 600), 1.0, &mut f).unwrap();
+        assert!(u.ime_rect().is_none());
+        assert!(u.tree().nodes.iter().any(|n| n.secret && n.value.as_deref() == Some("")));
+        assert_eq!(s, "1中2345", "最多 6 个字");
     }
 
     #[test]

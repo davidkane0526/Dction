@@ -15,6 +15,8 @@ use chrono::{Datelike, Local, Timelike};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::vault::Secret;
+
 /// Type Text 动作解析后的步骤（普通文本片段或虚拟键控制令牌）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeToken {
@@ -22,6 +24,8 @@ pub enum TypeToken {
     VirtualKeyPress(u16),
     ModifierDown(u16),
     ModifierUp(u16),
+    /// 保密内容的名字，由要打字的一方去取
+    Secret(String),
 }
 
 /// 剪贴板/选中文本的变换方式
@@ -213,7 +217,16 @@ fn match_token(rest: &str) -> Option<(usize, &'static TokenKind)> {
 
 /// 变量写作 `%km_var{名字}`，返回 (字节长度, 名字)。
 fn variable_token(rest: &str) -> Option<(usize, &str)> {
-    let tail = rest.strip_prefix("%km_var{")?;
+    named_token(rest, "%km_var{")
+}
+
+/// 保密内容写作 `%km_secret{名字}`。
+fn secret_token(rest: &str) -> Option<(usize, &str)> {
+    named_token(rest, "%km_secret{")
+}
+
+fn named_token<'a>(rest: &'a str, head: &str) -> Option<(usize, &'a str)> {
+    let tail = rest.strip_prefix(head)?;
     let end = tail.find('}')?;
     let name = &tail[..end];
     crate::flow::valid_name(name).then_some((rest.len() - tail.len() + end + 1, name))
@@ -363,6 +376,7 @@ fn format_datetime_token(token: &str, now: &chrono::DateTime<Local>) -> String {
 enum ScanPiece {
     Text(String),
     Key(TypeToken, &'static str),
+    Secret(String),
 }
 
 /// 单次扫描原模板，产出文本/按键片段。文本片段包含不透明插入的
@@ -379,6 +393,14 @@ fn scan_template(input: &str, clipboard_text: &str, selected_text: &str) -> Vec<
             if let Some((len, name)) = variable_token(rest) {
                 // 和剪贴板一样，变量的内容不再扫描
                 buf.push_str(&crate::flow::var(name));
+                rest = &rest[len..];
+                continue;
+            }
+            if let Some((len, name)) = secret_token(rest) {
+                if !buf.is_empty() {
+                    pieces.push(ScanPiece::Text(std::mem::take(&mut buf)));
+                }
+                pieces.push(ScanPiece::Secret(name.trim().to_owned()));
                 rest = &rest[len..];
                 continue;
             }
@@ -433,9 +455,43 @@ pub fn expand_templates(input: &str, clipboard_text: &str, selected_text: &str) 
                 out.push_str(name);
                 out.push(']');
             }
+            // 保密内容不在这里展开，保留原来的写法
+            ScanPiece::Secret(name) => {
+                out.push_str("%km_secret{");
+                out.push_str(&name);
+                out.push('}');
+            }
         }
     }
     out
+}
+
+/// 文字里用到的保密内容的名字。
+pub fn secrets_in(input: &str) -> Vec<String> {
+    let names = scan_template(input, "", "").into_iter().filter_map(|p| match p {
+        ScanPiece::Secret(n) => Some(n),
+        _ => None,
+    });
+    names.collect()
+}
+
+/// 和 `expand_templates` 一样，但把保密内容也填进去。只给填写控件用。
+/// 取不到时返回那一项的名字。
+pub fn expand_with_secrets(
+    input: &str,
+    clipboard_text: &str,
+    selected_text: &str,
+    get: impl Fn(&str) -> Option<Secret>,
+) -> Result<Secret, String> {
+    let mut out = Secret::default();
+    for piece in scan_template(input, clipboard_text, selected_text) {
+        match piece {
+            ScanPiece::Text(text) => out.push(&text),
+            ScanPiece::Key(_, name) => out.push(&format!("[{name}]")),
+            ScanPiece::Secret(name) => out.push(&get(&name).ok_or(name)?),
+        }
+    }
+    Ok(out)
 }
 
 /// 将原模板展开为 Type Text 执行序列：普通文本片段与虚拟按键令牌。
@@ -450,6 +506,7 @@ pub fn expand_to_tokens(input: &str, clipboard: &str, selected: &str) -> Vec<Typ
         .map(|piece| match piece {
             ScanPiece::Text(text) => TypeToken::Text(text),
             ScanPiece::Key(tok, _name) => tok,
+            ScanPiece::Secret(name) => TypeToken::Secret(name),
         })
         .collect()
 }
@@ -640,6 +697,22 @@ mod tests {
         let text = "a%km_vk_enter%km_var{模板-甲}b".to_string();
         assert_eq!(tokens, [TypeToken::Text(text), TypeToken::VirtualKeyPress(9)]);
         assert_eq!(expand_templates("%km_var{没有}|%km_var{|%km_var{}", "", ""), "|%km_var{|%km_var{}");
+    }
+
+    #[test]
+    fn secrets_only_expand_when_asked() {
+        let t = "a%km_secret{码}b%km_cbtext";
+        assert_eq!(expand_templates(t, "c", ""), "a%km_secret{码}bc");
+        assert_eq!(secrets_in(t), ["码"]);
+        let get = |n: &str| (n == "码").then(|| Secret::new("1%km_cbtext2".into()));
+        let s = expand_with_secrets(t, "c", "", get).unwrap();
+        assert_eq!(&*s, "a1%km_cbtext2bc", "保密内容不再扫描");
+        // 剪贴板里写着保密内容的名字，也取不出来
+        let s = expand_with_secrets("%km_cbtext", "%km_secret{码}", "", get).unwrap();
+        assert_eq!(&*s, "%km_secret{码}");
+        assert_eq!(expand_to_tokens("%km_cbtext", "%km_secret{码}", "").len(), 1);
+        assert_eq!(expand_with_secrets("%km_secret{无}", "", "", get).unwrap_err(), "无");
+        assert!(secrets_in("%km_secret{}").is_empty());
     }
 
     #[test]

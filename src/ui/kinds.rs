@@ -9,15 +9,20 @@ use super::icons::Icon;
 use super::text::TextOpt;
 use super::target::Want;
 use super::tr;
+use super::steps::step_kinds;
+use super::tree::find_node;
+use super::widgets::Note;
 use super::ui::{Look, MenuItem, Rows, Ui, CTRL_H};
 use crate::keys::vk_name;
 use crate::model::{
-    ActionKind, ActiveWindowOp, CornerAnchor, CursorMoveMode, ExtClipboardOp, ImageFormatKind,
+    ActionKind, ActiveWindowOp, AskHow, Test, MAX_WAIT_S, CornerAnchor, CursorMoveMode, ExtClipboardOp, ImageFormatKind,
     KmControlKind, MenuPosition, MonitorOp, PasteFormat, Placement, PowerOp, ScreenshotSource,
     Press, ScriptLang, ScriptOutput, Subject, SequenceStep, SoundOp, SysCommandKind, VarOp, WaitWhat, WindowShowMode,
     EXTENDED_CLIPBOARD_SLOTS, MAX_REPEAT, MAX_SCRIPT_S,
 };
-use crate::templates::{expand_templates, preset_templates};
+use crate::flow::valid_name;
+use crate::templates::{expand_templates, preset_templates, secrets_in};
+use crate::vault;
 
 const COORD: (i64, i64) = (-32000, 32000);
 
@@ -180,7 +185,7 @@ impl Ctx<'_> {
                 steps,
                 return_cursor,
             } => self.sequence(ui, rows, ed, steps, return_cursor),
-            ActionKind::TypeText { text } => self.text(ui, rows, ed, text, true),
+            ActionKind::TypeText { text } => self.text(ui, rows, ed, text, true, true),
             ActionKind::PasteText { format, text } => {
                 let mut sub = Rows::new(rows.at(), rows.w);
                 let right = ui.row(&mut sub, tr(zh, "粘贴格式", "Paste as"), "", 240.0);
@@ -194,7 +199,7 @@ impl Ctx<'_> {
                     ],
                 );
                 rows.y = sub.y + 4.0;
-                self.text(ui, rows, ed, text, false);
+                self.text(ui, rows, ed, text, false, false);
             }
             ActionKind::LaunchProgram {
                 path,
@@ -429,10 +434,7 @@ impl Ctx<'_> {
             }
             ActionKind::If { test } => {
                 self.test(ui, rows, test, false);
-                if test.subject == Subject::Element {
-                    let t = test.target.get_or_insert_with(Default::default);
-                    self.target(ui, rows, ed, t, Want::Control);
-                }
+                self.test_target(ui, rows, ed, test);
                 let t = tr(
                     zh,
                     "成立时执行后面的动作，直到“否则”或“结束”；不成立时跳过它们。",
@@ -467,12 +469,12 @@ impl Ctx<'_> {
             }
             ActionKind::FillElement { target, text, wait_s, go_on } => {
                 self.target(ui, rows, ed, target, Want::Input);
-                self.text(ui, rows, ed, text, false);
+                self.text(ui, rows, ed, text, false, true);
                 rows.y += 8.0;
                 let t = tr(
                     zh,
-                    "会替换控件里原来的内容；下拉框填选项的文字，滑块填数字。这里的文字原样存在配置里，不要填密码。",
-                    "Replaces what the control holds. For a list, enter the option; for a slider, a number. This text is stored as is in the settings, so do not put passwords here.",
+                    "会替换控件里原来的内容；下拉框填选项的文字，滑块填数字。密码、卡号不要直接写在这里，先存进“保密内容”，再用“插入模板”选。",
+                    "Replaces what the control holds. For a list, enter the option; for a slider, a number. Do not write passwords or card numbers here: save them under Secrets and pick them from Insert template.",
                 );
                 rows.y += ui.hint(rows.at(), rows.w, t) + 8.0;
                 self.patience(ui, rows, Some(wait_s), go_on);
@@ -498,6 +500,84 @@ impl Ctx<'_> {
                 let want = if what.is_window() { Want::Window } else { Want::Control };
                 self.target(ui, rows, ed, target, want);
                 self.patience(ui, rows, Some(limit_s), go_on);
+            }
+            ActionKind::Ask { how, message, var, options, preset, limit_s } => {
+                let ways = [
+                    (AskHow::Text, tr(zh, "填写", "Text")),
+                    (AskHow::Secret, tr(zh, "保密填写", "Secret")),
+                    (AskHow::Choice, tr(zh, "选择", "Choice")),
+                    (AskHow::Confirm, tr(zh, "确认", "Confirm")),
+                ];
+                let t = tr(zh, "要我做什么", "What to ask for");
+                rows.y += ui.label(rows.at(), t);
+                let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+                ui.name_next(t);
+                if ui.select("how", r, how, &ways) {
+                    ui.redo();
+                }
+                rows.y += CTRL_H + 12.0;
+                let hint = match how {
+                    AskHow::Confirm => tr(zh, "例如 确定要提交吗？", "e.g. Submit now?"),
+                    _ => tr(zh, "例如 请输入安全码", "e.g. Enter the security code"),
+                };
+                field(ui, rows, tr(zh, "显示的问题", "Question"), message, hint);
+                if *how == AskHow::Choice {
+                    rows.y += ui.label(rows.at(), tr(zh, "可选的项，每行一个", "Options, one per line"));
+                    area(ui, rows, "options", options, "", 4.0, true);
+                }
+                if *how == AskHow::Text {
+                    field(ui, rows, tr(zh, "预先填好", "Filled in at first"), preset, tr(zh, "可以留空", "Optional"));
+                }
+                if *how != AskHow::Confirm {
+                    let t = match how {
+                        AskHow::Secret => tr(zh, "给它起个名字", "Name it"),
+                        _ => tr(zh, "存进变量", "Store in variable"),
+                    };
+                    field(ui, rows, t, var, tr(zh, "例如 安全码", "e.g. code"));
+                }
+                let name = var.trim();
+                let name = if name.is_empty() { tr(zh, "名称", "name") } else { name };
+                let t = match (&how, zh) {
+                    (AskHow::Confirm, true) => "点“继续”才往下执行，取消就停在这里。".to_owned(),
+                    (AskHow::Confirm, false) => "Continues only if you confirm; cancelling stops here.".to_owned(),
+                    (AskHow::Secret, true) => format!(
+                        "后面的“填写控件”和“模拟输入文本”里写 %km_secret{{{name}}} 就能用。只用于这一次执行，不保存、不进日志。"
+                    ),
+                    (AskHow::Secret, false) => format!(
+                        "Use %km_secret{{{name}}} in later Fill in a control or Type text steps. It lasts for this run only and is never saved or logged."
+                    ),
+                    (_, true) => format!("后面的动作里写 %km_var{{{name}}} 就能用。取消或到时间没回答，就停在这里。"),
+                    (_, false) => format!("Use %km_var{{{name}}} in later steps. Cancelling, or no answer in time, stops here."),
+                };
+                rows.y += ui.hint(rows.at(), rows.w, &t) + 8.0;
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let d = tr(zh, "到时间没有回答就停止", "Stops if there is no answer by then");
+                let mut right = ui.row(&mut sub, tr(zh, "最多等", "Wait up to"), d, 140.0);
+                ui.number("limit", &mut right, limit_s, 3600, tr(zh, " 秒", " s"));
+                rows.y = sub.y;
+            }
+            ActionKind::Check { test, limit_s } => {
+                self.test(ui, rows, test, false);
+                self.test_target(ui, rows, ed, test);
+                let mut t = tr(
+                    zh,
+                    "成立才继续，到时间还不成立就停下，后面的动作都不执行。适合放在提交、付款、删除之前。",
+                    "Continues only if this holds; otherwise the run stops here. Put it before submitting, paying or deleting.",
+                )
+                .to_owned();
+                if test.subject == Subject::ElementText {
+                    t += tr(
+                        zh,
+                        "比较金额时不管千分位和货币符号，¥10,000 等于 10000；读不到文字就算不成立。",
+                        " Amounts ignore separators and currency signs, so ¥10,000 equals 10000. Unreadable text never passes.",
+                    );
+                }
+                rows.y += ui.hint(rows.at(), rows.w, &t) + 8.0;
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let d = tr(zh, "页面还没加载好时会反复看", "Keeps looking while the page loads");
+                let mut right = ui.row(&mut sub, tr(zh, "最多等", "Wait up to"), d, 140.0);
+                ui.number("limit", &mut right, limit_s, MAX_WAIT_S, tr(zh, " 秒", " s"));
+                rows.y = sub.y;
             }
             ActionKind::ActivateWindow { target, go_on } => {
                 self.target(ui, rows, ed, target, Want::Window);
@@ -603,22 +683,83 @@ impl Ctx<'_> {
         pos2(rows.x + rows.w, cy)
     }
 
-    fn text(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, text: &mut String, keys: bool) {
+    /// 判断控件时，接着选是哪个控件。
+    fn test_target(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, test: &mut Test) {
+        if test.subject.needs_target() {
+            let t = test.target.get_or_insert_with(Default::default);
+            self.target(ui, rows, ed, t, Want::Control);
+        }
+    }
+
+    /// 这个触发器里问到的：保密的和普通的名字。
+    fn asked(&self, ed: &Editor) -> (Vec<String>, Vec<String>) {
+        let node = find_node(&self.cfg.active_profile().items, ed.node.id);
+        let (mut secret, mut plain) = (Vec::new(), Vec::new());
+        for k in node.map(step_kinds).unwrap_or_default() {
+            if let ActionKind::Ask { how, var, .. } = k {
+                let out = match how {
+                    AskHow::Confirm => continue,
+                    AskHow::Secret => &mut secret,
+                    _ => &mut plain,
+                };
+                let v = var.trim().to_owned();
+                if valid_name(&v) && !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        (secret, plain)
+    }
+
+    /// `keys`：能插入按键；`secret`：能用保密内容。
+    fn text(
+        &self,
+        ui: &mut Ui,
+        rows: &mut Rows,
+        ed: &mut Editor,
+        text: &mut String,
+        keys: bool,
+        secret: bool,
+    ) {
         let zh = self.zh;
         let right = self.titled(ui, rows, tr(zh, "文本", "Text"));
         let r = Rect::from_min_size(pos2(right.x - 136.0, right.y - 16.0), vec2(136.0, CTRL_H));
         let resp = ui.drop_button("template", r, tr(zh, "插入模板", "Insert template"));
-        let list: Vec<_> = preset_templates(zh)
-            .into_iter()
-            .filter(|(_, t)| keys || !t.starts_with("%km_vk_"))
-            .collect();
-        let items = || {
-            list.iter()
-                .map(|(n, t)| MenuItem::new(*n).note(t))
-                .collect()
+        let list = || {
+            let (asked, vars) = self.asked(ed);
+            let mut all: Vec<(String, String, Option<Icon>)> = Vec::new();
+            if secret {
+                let ask = asked.iter().map(|n| (n.clone(), Icon::Ask));
+                let saved = vault::entries().into_iter().filter(|e| !asked.contains(&e.name));
+                for (n, icon) in ask.chain(saved.map(|e| (e.name, Icon::Lock))) {
+                    let t = format!("%km_secret{{{n}}}");
+                    all.push((n, t, Some(icon)));
+                }
+            }
+            for n in vars {
+                let t = format!("%km_var{{{n}}}");
+                all.push((n, t, Some(Icon::Ask)));
+            }
+            let fixed = preset_templates(zh).into_iter();
+            all.extend(
+                fixed
+                    .filter(|(_, t)| keys || !t.starts_with("%km_vk_"))
+                    .map(|(n, t)| (n.to_owned(), t.to_owned(), None)),
+            );
+            all
         };
-        if let Some(i) = ui.menu(&resp, r, items, None, 384.0) {
-            text.push_str(list[i].1);
+        let items = || {
+            let item = |(n, t, i): (String, String, Option<Icon>)| {
+                let m = MenuItem::new(n).note(&t);
+                match i {
+                    Some(i) => m.icon(i),
+                    None => m,
+                }
+            };
+            list().into_iter().map(item).collect()
+        };
+        if let Some((_, t, _)) = ui.menu(&resp, r, items, None, 384.0).and_then(|i| list().into_iter().nth(i)) {
+            text.push_str(&t);
             ui.redo();
         }
         let hint = tr(
@@ -627,6 +768,24 @@ impl Ctx<'_> {
             "Text to send. Templates insert dates, the clipboard and more",
         );
         area(ui, rows, "text", text, hint, 6.0, true);
+        let used = secrets_in(text);
+        let note = if !secret && !used.is_empty() {
+            Some(tr(
+                zh,
+                "这里不能用保密内容，会原样粘贴出去。请改用“模拟输入文本”或“填写控件”。",
+                "Secrets do not work here and would be pasted as written. Use Type text or Fill in a control.",
+            ).to_owned())
+        } else {
+            let known = if used.is_empty() { Vec::new() } else { self.asked(ed).0 };
+            let lost = used.into_iter().find(|n| !known.contains(n) && !vault::saved(n));
+            lost.map(|n| match zh {
+                true => format!("没有名为“{n}”的保密内容，请到“保密内容”页保存，或在前面加一步“询问”。"),
+                false => format!("No secret named \"{n}\". Save it on the Secrets page, or add an Ask me step before this."),
+            })
+        };
+        if let Some(t) = note {
+            rows.y += ui.banner(rows.at(), rows.w, Note::Warning, &t) + 12.0;
+        }
         rows.y -= 4.0;
         let mut right = self.titled(ui, rows, tr(zh, "预览", "Preview"));
         let t = tr(zh, "重新读取剪贴板", "Reload clipboard");

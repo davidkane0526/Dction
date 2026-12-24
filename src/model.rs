@@ -369,6 +369,8 @@ pub enum Subject {
     Time,
     Window,
     Element,
+    /// 控件上的文字，读不到时怎么比都不成立
+    ElementText,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -382,12 +384,13 @@ pub enum CmpOp {
 }
 
 impl Subject {
-    pub const ALL: [Subject; 9] = [
+    pub const ALL: [Subject; 10] = [
         Subject::Variable,
         Subject::App,
         Subject::Title,
         Subject::Window,
         Subject::Element,
+        Subject::ElementText,
         Subject::Clipboard,
         Subject::Running,
         Subject::File,
@@ -405,6 +408,7 @@ impl Subject {
             Subject::Time => ("现在的时间", "Current time"),
             Subject::Window => ("打开着的窗口", "Open window"),
             Subject::Element => ("窗口里的控件", "Control in a window"),
+            Subject::ElementText => ("控件上的文字", "Text of a control"),
         };
         if zh {
             cn
@@ -413,10 +417,15 @@ impl Subject {
         }
     }
 
+    /// 要指明是哪个控件。
+    pub fn needs_target(self) -> bool {
+        matches!(self, Subject::Element | Subject::ElementText)
+    }
+
     /// 可用的比较方式；只有是和不是的，用 `Eq` 和 `Ne`。
     pub fn ops(self) -> &'static [CmpOp] {
         match self {
-            Subject::Variable | Subject::Title | Subject::Clipboard => {
+            Subject::Variable | Subject::Title | Subject::Clipboard | Subject::ElementText => {
                 &[CmpOp::Eq, CmpOp::Ne, CmpOp::Contains, CmpOp::Gt, CmpOp::Lt]
             }
             _ => &[CmpOp::Eq, CmpOp::Ne],
@@ -466,7 +475,7 @@ impl Test {
         match self.subject {
             Subject::Variable => crate::flow::valid_name(&self.name),
             Subject::Time => crate::flow::parse_span(&self.value).is_some(),
-            Subject::Element => self.target.as_ref().is_some_and(|t| t.is_ready(false)),
+            s if s.needs_target() => self.target.as_ref().is_some_and(|t| t.is_ready(false)),
             _ => !self.value.trim().is_empty(),
         }
     }
@@ -484,9 +493,25 @@ impl Test {
                 let t = self.target.as_ref().map(|t| t.label(zh)).unwrap_or_default();
                 format!("{t} {op}")
             }
+            Subject::ElementText => {
+                let t = self.target.as_ref().map(|t| t.label(zh)).unwrap_or_default();
+                format!("{t} {op} {value}")
+            }
             _ => format!("{what} {op} {value}"),
         }
     }
+}
+
+/// 中途问用户什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AskHow {
+    #[default]
+    Text,
+    /// 输入时遮住，只留在内存里，这次执行完就丢掉
+    Secret,
+    Choice,
+    /// 只问要不要继续
+    Confirm,
 }
 
 /// 靠什么认出目标。
@@ -1428,6 +1453,31 @@ pub enum ActionKind {
         #[serde(default)]
         go_on: bool,
     },
+    /// 停下来问用户，答了才往下走
+    Ask {
+        #[serde(default)]
+        how: AskHow,
+        #[serde(default)]
+        message: String,
+        /// 回答存成哪个变量；保密的回答不进变量，只在这一次执行里有效
+        #[serde(default)]
+        var: String,
+        /// 可选的几项，一行一个
+        #[serde(default)]
+        options: String,
+        /// 文本框里先填好的内容
+        #[serde(default)]
+        preset: String,
+        #[serde(default)]
+        limit_s: u32,
+    },
+    /// 限定时间内条件成立才往下走
+    Check {
+        #[serde(default)]
+        test: Test,
+        #[serde(default)]
+        limit_s: u32,
+    },
 }
 
 /// v0.1 碰到不认识的动作种类会整份配置都读不出来，而它和测试版共用一份配置。
@@ -1476,7 +1526,7 @@ impl Default for ActionKind {
 
 impl ActionKind {
     /// 种类总数，编号从 0 到这里（不含）。
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 26;
 
     fn is_new(&self) -> bool {
         (13..Self::COUNT).contains(&self.type_index())
@@ -1495,6 +1545,19 @@ impl ActionKind {
         (19..=23).contains(&self.type_index())
     }
 
+    /// 做不成就让后面的动作停下，要逐步执行。
+    pub fn is_step(&self) -> bool {
+        self.is_on_screen() || matches!(self, ActionKind::Ask { .. } | ActionKind::Check { .. })
+    }
+
+    /// 能用 `%km_secret{名字}` 的文字；其他地方不认，免得保密内容流到剪贴板、网址或日志里。
+    pub fn secret_text(&self) -> Option<&str> {
+        match self {
+            ActionKind::TypeText { text } | ActionKind::FillElement { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     /// 要操作的控件或窗口；`If` 判断控件时也算。
     pub fn target_mut(&mut self) -> Option<&mut UiTarget> {
         match self {
@@ -1503,7 +1566,7 @@ impl ActionKind {
             | ActionKind::ReadElement { target, .. }
             | ActionKind::WaitFor { target, .. }
             | ActionKind::ActivateWindow { target, .. } => Some(target),
-            ActionKind::If { test } if test.subject == Subject::Element => {
+            ActionKind::If { test } | ActionKind::Check { test, .. } if test.subject.needs_target() => {
                 Some(test.target.get_or_insert_with(UiTarget::default))
             }
             _ => None,
@@ -1541,6 +1604,8 @@ impl ActionKind {
             ActionKind::ReadElement { .. } => 21,
             ActionKind::WaitFor { .. } => 22,
             ActionKind::ActivateWindow { .. } => 23,
+            ActionKind::Ask { .. } => 24,
+            ActionKind::Check { .. } => 25,
             ActionKind::MenuSeparator => 99,
         }
     }
@@ -1577,6 +1642,12 @@ impl ActionKind {
             ActionKind::WaitFor { what, target, .. } if what.is_window() => !target.has_window(),
             ActionKind::WaitFor { target, .. } => !target.is_ready(false),
             ActionKind::ActivateWindow { target, .. } => !target.has_window(),
+            ActionKind::Ask { how, message, var, options, .. } => match how {
+                AskHow::Confirm => blank(message),
+                AskHow::Choice => blank(options) || !crate::flow::valid_name(var),
+                _ => !crate::flow::valid_name(var),
+            },
+            ActionKind::Check { test, .. } => !test.is_ready(),
             _ => false,
         }
     }
@@ -1697,6 +1768,21 @@ impl ActionKind {
                 target: UiTarget::default(),
                 go_on: false,
             },
+            24 => ActionKind::Ask {
+                how: AskHow::Text,
+                message: String::new(),
+                var: String::new(),
+                options: String::new(),
+                preset: String::new(),
+                limit_s: 300,
+            },
+            25 => ActionKind::Check {
+                test: Test {
+                    subject: Subject::ElementText,
+                    ..Default::default()
+                },
+                limit_s: 10,
+            },
             _ => ActionKind::KeyCombination {
                 key: None,
                 modifiers: ModifierFlags::default(),
@@ -1733,6 +1819,8 @@ impl ActionKind {
                 21 => "读取控件",
                 22 => "等待",
                 23 => "切换到窗口",
+                24 => "询问",
+                25 => "核对",
                 _ => "动作",
             }
         } else {
@@ -1761,6 +1849,8 @@ impl ActionKind {
                 21 => "Read a control",
                 22 => "Wait for",
                 23 => "Switch to window",
+                24 => "Ask me",
+                25 => "Check",
                 _ => "Action",
             }
         }
@@ -1801,6 +1891,8 @@ impl ActionKind {
             ActionKind::ReadElement { .. } => "READ",
             ActionKind::WaitFor { .. } => "WAIT",
             ActionKind::ActivateWindow { .. } => "WIN",
+            ActionKind::Ask { .. } => "ASK",
+            ActionKind::Check { .. } => "CHECK",
         }
     }
 
@@ -2096,6 +2188,20 @@ impl ActionKind {
             ActionKind::ActivateWindow { target, .. } => {
                 format!("{} {}", if zh { "切换到" } else { "Switch to" }, target.window_label(zh))
             }
+            ActionKind::Ask { message, var, .. } => {
+                let text = match message.trim() {
+                    "" => var.trim(),
+                    m => m.lines().next().unwrap_or(m),
+                };
+                let text = UiTarget::short(text);
+                match zh {
+                    true => format!("询问“{text}”"),
+                    false => format!("Ask \"{text}\""),
+                }
+            }
+            ActionKind::Check { test, .. } => {
+                format!("{} {}", if zh { "核对" } else { "Check" }, test.summary(zh))
+            }
             ActionKind::Repeat { times } if zh => format!("重复 {times} 次"),
             ActionKind::Repeat { times } => format!("Repeat {times} times"),
             ActionKind::Else | ActionKind::End => {
@@ -2122,6 +2228,13 @@ pub struct ActionNode {
     /// 主动作之后依次执行的动作
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<ActionStep>,
+    /// 执行完多少秒内不再执行，0 为不限
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rest_s: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Default for ActionNode {
@@ -2138,6 +2251,7 @@ impl Default for ActionNode {
             children: Vec::new(),
             expanded: false,
             extra: Vec::new(),
+            rest_s: 0,
         }
     }
 }
@@ -2225,6 +2339,8 @@ pub struct AppOptions {
     pub snap: SnapOptions,
     /// 允许用 dction:// 网址触发
     pub allow_links: bool,
+    /// 动作没做成而停下时，在屏幕右下角提示
+    pub tell_failures: bool,
 }
 
 impl Default for AppOptions {
@@ -2244,6 +2360,7 @@ impl Default for AppOptions {
             export_clipboard: false,
             snap: SnapOptions::default(),
             allow_links: false,
+            tell_failures: true,
         }
     }
 }
@@ -2312,6 +2429,8 @@ pub const MAX_REPEAT: u32 = 1_000;
 pub const MAX_SCRIPT_S: u32 = 86_400;
 /// 等窗口或控件最多等多少秒。
 pub const MAX_WAIT_S: u32 = 3_600;
+/// 两次执行之间最多隔多少秒。
+pub const MAX_REST_S: u32 = 86_400;
 const MAX_COORD: i32 = 100_000;
 const MAX_MENU_OFFSET: i32 = 10_000;
 const MAX_WINDOW_SIZE: i32 = 100_000;
@@ -2393,7 +2512,10 @@ fn clamp_action_kind(kind: &mut ActionKind) {
         ActionKind::ClickElement { wait_s, .. }
         | ActionKind::FillElement { wait_s, .. }
         | ActionKind::ReadElement { wait_s, .. }
+        | ActionKind::Check { limit_s: wait_s, .. }
         | ActionKind::WaitFor { limit_s: wait_s, .. } => *wait_s = (*wait_s).min(MAX_WAIT_S),
+        // 没人回答时总要有个头，不能一直占着
+        ActionKind::Ask { limit_s, .. } => *limit_s = (*limit_s).clamp(5, MAX_WAIT_S),
         _ => {}
     }
 }
@@ -2691,6 +2813,7 @@ impl AppConfig {
             stack.extend(profile.items.iter_mut());
         }
         while let Some(node) = stack.pop() {
+            node.rest_s = node.rest_s.min(MAX_REST_S);
             node.trigger.long_press_tacts = node.trigger.long_press_tacts.clamp(1, 50);
             sanitize_key(&mut node.trigger.key);
             sanitize_key(&mut node.trigger.second_press);
@@ -2781,6 +2904,7 @@ impl AppConfig {
                         children: vec![],
                         expanded: false,
                         extra: Vec::new(),
+                        rest_s: 0,
                     },
                     ActionNode {
                         id: 3,
@@ -2796,6 +2920,7 @@ impl AppConfig {
                         children: vec![],
                         expanded: false,
                         extra: Vec::new(),
+                        rest_s: 0,
                     },
                     ActionNode {
                         id: 4,
@@ -2808,6 +2933,7 @@ impl AppConfig {
                         children: vec![],
                         expanded: false,
                         extra: Vec::new(),
+                        rest_s: 0,
                     },
                     ActionNode {
                         id: 5,
@@ -2838,9 +2964,11 @@ impl AppConfig {
                         children: vec![],
                         expanded: false,
                         extra: Vec::new(),
+                        rest_s: 0,
                     },
                 ],
                 extra: Vec::new(),
+                rest_s: 0,
             },
             ActionNode {
                 id: 6,
@@ -2868,6 +2996,7 @@ impl AppConfig {
                 children: vec![],
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             },
             ActionNode {
                 id: 7,
@@ -2890,6 +3019,7 @@ impl AppConfig {
                 children: vec![],
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             },
             ActionNode {
                 id: 8,
@@ -2913,6 +3043,7 @@ impl AppConfig {
                 children: vec![],
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             },
             ActionNode {
                 id: 9,
@@ -2935,6 +3066,7 @@ impl AppConfig {
                 children: vec![],
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             },
             ActionNode {
                 id: 10,
@@ -2953,6 +3085,7 @@ impl AppConfig {
                 children: vec![],
                 expanded: false,
                 extra: Vec::new(),
+                rest_s: 0,
             },
         ];
 

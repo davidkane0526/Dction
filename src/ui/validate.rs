@@ -2,7 +2,7 @@
 
 use crate::keys::InputKey;
 use crate::model::{
-    ActionKind, ActionNode, AppConfig, ExceptionEntry, ExceptionRule, ExceptionScope,
+    ActionKind, ActionNode, AppConfig, AskHow, ExceptionEntry, ExceptionRule, ExceptionScope,
     KmControlKind, Special, Subject, UserModifier, EXTENDED_CLIPBOARD_SLOTS,
 };
 
@@ -235,14 +235,14 @@ pub fn validate_action(
                 "Enter a variable name without { } or =.",
             ));
         }
-        ActionKind::If { test } if !test.is_ready() => {
+        ActionKind::If { test } | ActionKind::Check { test, .. } if !test.is_ready() => {
             return Err(match test.subject {
                 Subject::Variable => err("请填写变量名。", "Enter a variable name."),
                 Subject::Time => err(
                     "时段写成 9:00-18:00 这样，可以跨过零点。",
                     "Write the time span like 9:00-18:00. It may cross midnight.",
                 ),
-                Subject::Element => err("请选取要判断的控件。", "Pick the control to check."),
+                s if s.needs_target() && !test.target.as_ref().is_some_and(|t| t.is_ready(false)) => err("请选取要判断的控件。", "Pick the control to check."),
                 _ => err("请填写要比较的内容。", "Enter a value to compare with."),
             });
         }
@@ -257,6 +257,13 @@ pub fn validate_action(
         }
         ActionKind::WaitFor { what, .. } if what.is_window() && node.kind.is_incomplete() => {
             return Err(err("请选取窗口，或填写程序名。", "Pick a window or enter an app name."));
+        }
+        ActionKind::Ask { how, .. } if node.kind.is_incomplete() => {
+            return Err(match how {
+                AskHow::Confirm => err("请填写要显示的问题。", "Enter the question to show."),
+                AskHow::Choice => err("请填写可选的项和变量名。", "Enter the options and a variable name."),
+                _ => err("请填写名称，不能含有 { } =。", "Enter a name without { } or =."),
+            });
         }
         kind if kind.is_on_screen() && kind.is_incomplete() => {
             return Err(err("请选取控件，或填写控件名称。", "Pick a control or enter its name."));
