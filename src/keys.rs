@@ -457,112 +457,6 @@ pub fn all_selectable_keys() -> Vec<InputKey> {
     list
 }
 
-/// 将 egui 键盘按键转换为 Windows VK 码（用于界面内点击捕获，无需全局钩子也能定义热键）
-///
-/// 注意语义边界：
-/// - egui 的 `Key::Copy/Cut/Paste` 是“复制/剪切/粘贴命令”事件，不是物理
-///   C/X/V 键。旧代码把它们映射成 C/X/V，会把一次 Ctrl+C 误绑成裸 C 触发。
-///   这里返回 None，界面内捕获应忽略它们（物理键由全局钩子捕获路径处理）。
-/// - egui 不区分小键盘与主键盘数字/Enter（Num0..Num9 是主键盘数字行），
-///   也不区分左右修饰键；小键盘键与左右修饰键只能经全局钩子捕获或下拉选择。
-#[cfg(feature = "egui-ui")]
-pub fn egui_key_to_vk(key: egui::Key) -> Option<u16> {
-    use egui::Key;
-    Some(match key {
-        Key::ArrowDown => 0x28,
-        Key::ArrowLeft => 0x25,
-        Key::ArrowRight => 0x27,
-        Key::ArrowUp => 0x26,
-        Key::Escape => 0x1B,
-        Key::Tab => 0x09,
-        Key::Backspace => 0x08,
-        Key::Enter => 0x0D,
-        Key::Space => 0x20,
-        Key::Insert => 0x2D,
-        Key::Delete => 0x2E,
-        Key::Home => 0x24,
-        Key::End => 0x23,
-        Key::PageUp => 0x21,
-        Key::PageDown => 0x22,
-        // 命令语义而非物理键：不映射（见上方文档）
-        Key::Copy | Key::Cut | Key::Paste => return None,
-        Key::Colon | Key::Semicolon => 0xBA,
-        Key::Comma => 0xBC,
-        Key::Backslash => 0xDC,
-        Key::Slash => 0xBF,
-        Key::Pipe => 0xDC,
-        Key::Questionmark => 0xBF,
-        Key::OpenBracket => 0xDB,
-        Key::CloseBracket => 0xDD,
-        Key::Backtick => 0xC0,
-        Key::Minus => 0xBD,
-        Key::Period => 0xBE,
-        Key::Plus | Key::Equals => 0xBB,
-        Key::Quote => 0xDE,
-        Key::Num0 => 0x30,
-        Key::Num1 => 0x31,
-        Key::Num2 => 0x32,
-        Key::Num3 => 0x33,
-        Key::Num4 => 0x34,
-        Key::Num5 => 0x35,
-        Key::Num6 => 0x36,
-        Key::Num7 => 0x37,
-        Key::Num8 => 0x38,
-        Key::Num9 => 0x39,
-        Key::A => 0x41,
-        Key::B => 0x42,
-        Key::C => 0x43,
-        Key::D => 0x44,
-        Key::E => 0x45,
-        Key::F => 0x46,
-        Key::G => 0x47,
-        Key::H => 0x48,
-        Key::I => 0x49,
-        Key::J => 0x4A,
-        Key::K => 0x4B,
-        Key::L => 0x4C,
-        Key::M => 0x4D,
-        Key::N => 0x4E,
-        Key::O => 0x4F,
-        Key::P => 0x50,
-        Key::Q => 0x51,
-        Key::R => 0x52,
-        Key::S => 0x53,
-        Key::T => 0x54,
-        Key::U => 0x55,
-        Key::V => 0x56,
-        Key::W => 0x57,
-        Key::X => 0x58,
-        Key::Y => 0x59,
-        Key::Z => 0x5A,
-        Key::F1 => 0x70,
-        Key::F2 => 0x71,
-        Key::F3 => 0x72,
-        Key::F4 => 0x73,
-        Key::F5 => 0x74,
-        Key::F6 => 0x75,
-        Key::F7 => 0x76,
-        Key::F8 => 0x77,
-        Key::F9 => 0x78,
-        Key::F10 => 0x79,
-        Key::F11 => 0x7A,
-        Key::F12 => 0x7B,
-        Key::F13 => 0x7C,
-        Key::F14 => 0x7D,
-        Key::F15 => 0x7E,
-        Key::F16 => 0x7F,
-        Key::F17 => 0x80,
-        Key::F18 => 0x81,
-        Key::F19 => 0x82,
-        Key::F20 => 0x83,
-        Key::F21 => 0x84,
-        Key::F22 => 0x85,
-        Key::F23 => 0x86,
-        Key::F24 => 0x87,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,16 +507,6 @@ mod tests {
         for vk in [0x84u16, 0x85, 0x86, 0x87, 0x6C, 0xE2] {
             assert!(keys.contains(&InputKey::VirtualKey(vk)), "missing {vk:#x}");
         }
-    }
-
-    #[cfg(feature = "egui-ui")]
-    #[test]
-    fn egui_copy_cut_paste_are_not_physical_keys() {
-        assert_eq!(egui_key_to_vk(egui::Key::Copy), None);
-        assert_eq!(egui_key_to_vk(egui::Key::Cut), None);
-        assert_eq!(egui_key_to_vk(egui::Key::Paste), None);
-        assert_eq!(egui_key_to_vk(egui::Key::F21), Some(0x84));
-        assert_eq!(egui_key_to_vk(egui::Key::F24), Some(0x87));
     }
 
     #[test]

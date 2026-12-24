@@ -4,7 +4,7 @@
 //! 全部通过直接声明 Win32 导出实现，不新增 windows-sys feature 依赖；
 //! 非 Windows 平台为空实现（纯色背景、无单实例限制）。
 
-/// 主窗口标题（单实例唤醒与 HWND 查找共用，须与 ViewportBuilder 标题一致）。
+/// 主窗口标题（单实例唤醒与 HWND 查找共用，须与主窗口标题一致）。
 pub const MAIN_WINDOW_TITLE: &str = "Dction";
 
 #[cfg(windows)]
@@ -32,7 +32,6 @@ mod win {
             dw_maximum_working_set_size: usize,
         ) -> i32;
         pub fn IsWindow(hwnd: Hwnd) -> i32;
-        pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
         pub fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
         pub fn DestroyWindow(hwnd: Hwnd) -> i32;
         pub fn SetForegroundWindow(hwnd: Hwnd) -> i32;
@@ -43,12 +42,6 @@ mod win {
             lp_name: *const u16,
         ) -> *mut c_void;
         pub fn GetLastError() -> u32;
-        #[cfg(feature = "native-ui")]
-        pub fn CloseHandle(handle: *mut c_void) -> i32;
-        #[cfg(feature = "native-ui")]
-        pub fn GetClassNameW(hwnd: Hwnd, name: *mut u16, max: i32) -> i32;
-        #[cfg(feature = "native-ui")]
-        pub fn MessageBoxW(owner: Hwnd, text: *const u16, title: *const u16, kind: u32) -> i32;
         // dwmapi.dll
         pub fn DwmSetWindowAttribute(
             hwnd: Hwnd,
@@ -137,25 +130,6 @@ pub enum SingleInstance {
     AlreadyRunning,
 }
 
-/// 正在运行的是不是同一套（新）界面。窗口可能尚在创建，短暂重试。
-#[cfg(all(windows, feature = "native-ui"))]
-fn same_ui_running() -> bool {
-    use win::*;
-    let title = wide(MAIN_WINDOW_TITLE);
-    for _ in 0..10 {
-        unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
-                let mut name = [0u16; 32];
-                let n = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
-                return String::from_utf16_lossy(&name[..n.max(0) as usize]) == "DctionMain";
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    false
-}
-
 /// 命名互斥量单实例；第二实例唤醒已有窗口（显示 + 前置）后返回 AlreadyRunning。
 pub fn acquire_single_instance() -> SingleInstance {
     #[cfg(windows)]
@@ -163,34 +137,9 @@ pub fn acquire_single_instance() -> SingleInstance {
         use win::*;
         unsafe {
             let name = wide("Local\\Dction_SingleInstance_v1");
-            #[allow(unused_mut)]
-            let mut handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
             // ERROR_ALREADY_EXISTS；后面的调用会改写 GetLastError，先记下
-            #[allow(unused_mut)]
-            let mut exists = !handle.is_null() && GetLastError() == 183;
-            // 迁移期间：占着锁的若是旧界面，唤醒它只会让人误以为打开的是新版，改为说明情况
-            #[cfg(feature = "native-ui")]
-            while exists && !same_ui_running() {
-                CloseHandle(handle);
-                let text = wide(
-                    "正式版 Dction 还在运行，新界面测试版无法同时打开。\n\n\
-                     请在托盘图标上右键选择“退出”，再点“重试”。",
-                );
-                const RETRYCANCEL_WARNING: u32 = 0x5 | 0x30;
-                const RETRY: i32 = 4;
-                let title = wide("Dction 新界面测试版");
-                if MessageBoxW(
-                    std::ptr::null_mut(),
-                    text.as_ptr(),
-                    title.as_ptr(),
-                    RETRYCANCEL_WARNING,
-                ) != RETRY
-                {
-                    return SingleInstance::AlreadyRunning;
-                }
-                handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
-                exists = !handle.is_null() && GetLastError() == 183;
-            }
+            let exists = !handle.is_null() && GetLastError() == 183;
             // 句柄故意不关闭：随进程退出由系统回收，保证整个生命周期持有。
             if exists {
                 // 唤醒已有窗口（可能尚在启动，短暂重试）。
@@ -314,19 +263,6 @@ pub fn set_window_dark_mode(hwnd_raw: usize, dark: bool) {
     }
 }
 
-/// 本进程内指定标题窗口的 HWND（没有则为 0）。
-pub fn find_own_window(title: &str) -> usize {
-    #[cfg(windows)]
-    {
-        win::find_own_window(title).map(|h| h as usize).unwrap_or(0)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = title;
-        0
-    }
-}
-
 /// 无边框窗口的系统圆角与投影（Windows 11；旧系统上调用失败即保持直角）。
 pub fn round_window_corners(hwnd_raw: usize, round: bool) {
     #[cfg(windows)]
@@ -382,23 +318,6 @@ pub fn reset_dwm_backdrop(hwnd_raw: usize) {
     }
 }
 
-/// 获取本进程主窗口原始 HWND（未找到或非 Windows 返回 0）。
-pub fn find_main_hwnd_raw() -> usize {
-    #[cfg(windows)]
-    {
-        win::find_main_hwnd().map(|h| h as usize).unwrap_or(0)
-    }
-    #[cfg(not(windows))]
-    {
-        0
-    }
-}
-
-/// 主窗口是否已创建并可查询。
-pub fn main_window_ready() -> bool {
-    find_main_hwnd_raw() != 0
-}
-
 /// 恢复并前置主窗口（托盘隐藏状态下直接通过 Win32 API 生效，不依赖 WM_PAINT）。
 pub fn restore_main_window() -> bool {
     #[cfg(windows)]
@@ -428,7 +347,7 @@ pub fn restore_main_window() -> bool {
     }
 }
 
-/// 销毁主窗口以触发 winit `Destroyed` → eframe `EventResult::Exit` → `on_exit()`。
+/// 销毁主窗口，触发退出流程。
 /// 无论主窗口当前可见、最小化还是隐藏在托盘均可立即生效。
 pub fn destroy_main_window() -> bool {
     #[cfg(windows)]
@@ -442,32 +361,6 @@ pub fn destroy_main_window() -> bool {
     #[cfg(not(windows))]
     {
         false
-    }
-}
-
-/// 退出前先隐藏主窗口：材质解除后窗口还在屏幕上会变成透明的。
-pub fn hide_main_window() {
-    #[cfg(windows)]
-    if let Some(hwnd) = win::find_main_hwnd() {
-        unsafe {
-            win::ShowWindow(hwnd, 0);
-        }
-    }
-}
-
-/// 主窗口当前是否可见。
-pub fn is_main_window_visible() -> bool {
-    #[cfg(windows)]
-    {
-        use win::*;
-        let Some(hwnd) = find_main_hwnd() else {
-            return false;
-        };
-        unsafe { IsWindowVisible(hwnd) != 0 }
-    }
-    #[cfg(not(windows))]
-    {
-        true
     }
 }
 

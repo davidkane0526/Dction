@@ -1,9 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#![cfg_attr(feature = "native-ui", allow(dead_code))] // 与旧界面共用的模块里，有些函数只有旧界面在用
-
-#[cfg(all(feature = "egui-ui", feature = "native-ui"))]
-compile_error!("egui-ui 与 native-ui 只能启用一个：加上 --no-default-features");
+#[cfg(not(windows))]
+compile_error!("Dction 只支持 Windows");
 
 mod keys;
 mod legacy_import;
@@ -11,10 +9,6 @@ mod model;
 mod sha256;
 mod storage;
 mod templates;
-#[cfg(feature = "egui-ui")]
-mod ui;
-#[cfg(feature = "native-ui")]
-#[path = "native/mod.rs"]
 mod ui;
 mod updater;
 mod win_engine;
@@ -179,7 +173,6 @@ fn main() {
     let report = storage::load_config_detailed();
     let config = report.config;
     let ui_state = ui::load_ui_state();
-    #[cfg(feature = "native-ui")]
     let result = {
         let launch = LaunchOptions {
             load_notice: report.notice,
@@ -193,99 +186,8 @@ fn main() {
         };
         ui::run(config, ui_state, launch)
     };
-    #[cfg(feature = "egui-ui")]
-    let result = run_egui(cli, config, ui_state, report.notice, report.notice_level);
     if let Err(e) = result {
         eprintln!("Dction: {e}");
         std::process::exit(1);
     }
-}
-
-#[cfg(feature = "egui-ui")]
-fn run_egui(
-    cli: Cli,
-    config: model::AppConfig,
-    mut ui_state: ui::UiStateFile,
-    load_notice: Option<String>,
-    load_notice_level: storage::NoticeLevel,
-) -> eframe::Result<()> {
-    use ui::platform::MAIN_WINDOW_TITLE;
-    let is_screenshot = cli.screenshot.is_some();
-    let standalone = is_screenshot || cli.preview;
-    if let Some(p) = cli.page {
-        ui_state.page = p;
-    }
-
-    let default_size = [1060.0 * ui::UI_SCALE, 740.0 * ui::UI_SCALE];
-    let min_size = [820.0 * ui::UI_SCALE, 580.0 * ui::UI_SCALE];
-    let inner_size = ui_state
-        .window_size
-        .map(|s| [s[0].max(min_size[0]), s[1].max(min_size[1])])
-        .unwrap_or(default_size);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(MAIN_WINDOW_TITLE)
-        .with_inner_size(inner_size)
-        .with_min_inner_size(min_size)
-        // show_in_taskbar 在窗口创建时真生效（运行时切换需重启，选项页已注明）
-        .with_taskbar(config.options.show_in_taskbar || standalone);
-
-    // Windows 上标题栏由界面自绘，让 DKMaterial 材质铺满整个窗口。
-    #[cfg(windows)]
-    {
-        viewport = viewport.with_decorations(false);
-    }
-
-    if !is_screenshot {
-        if let Some(pos) = ui_state.window_pos {
-            viewport = viewport.with_position(egui::pos2(pos[0], pos[1]));
-        }
-        // Windows 下始终启用透明表面，便于运行时免重启切换 DKMaterial/DWM 材质；
-        // 纯色模式由 clear_color 输出不透明画布色。
-        #[cfg(windows)]
-        {
-            viewport = viewport.with_transparent(true);
-        }
-    } else {
-        viewport = viewport.with_active(false);
-        #[cfg(target_os = "windows")]
-        {
-            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
-        }
-    }
-
-    #[allow(unused_mut)]
-    let mut options = eframe::NativeOptions {
-        viewport,
-        persist_window: false,
-        depth_buffer: 0,
-        stencil_buffer: 0,
-        multisampling: 0,
-        ..Default::default()
-    };
-
-    #[cfg(target_os = "macos")]
-    if is_screenshot {
-        use winit::platform::macos::EventLoopBuilderExtMacOS;
-        options.event_loop_builder = Some(Box::new(|builder| {
-            builder.with_activate_ignoring_other_apps(false);
-        }));
-    }
-
-    let launch = LaunchOptions {
-        load_notice,
-        load_notice_level,
-        screenshot_path: cli.screenshot,
-        open_dialog: cli.open_dialog,
-        updated: cli.updated,
-        preview: cli.preview,
-        theme: cli.theme,
-    };
-    eframe::run_native(
-        MAIN_WINDOW_TITLE,
-        options,
-        Box::new(move |cc| {
-            cc.egui_ctx.set_zoom_factor(ui::UI_SCALE);
-            Ok(Box::new(ui::KeyManagerApp::new(cc, config, ui_state, launch)))
-        }),
-    )
 }

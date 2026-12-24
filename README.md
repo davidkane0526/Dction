@@ -1,6 +1,6 @@
 # Dction
 
-原生 Rust + egui 编写的 Windows 键鼠重映射与自动化工具（支持宏录制、文本模板、弹出菜单、系统控制、例外规则、自定义修饰键、DPAPI 加密扩展剪贴板、DKMaterial v1.3.3 材质引擎与 GitHub Releases 自动更新）。
+原生 Rust + Direct2D 编写的 Windows 键鼠重映射与自动化工具（支持宏录制、文本模板、弹出菜单、系统控制、例外规则、自定义修饰键、DPAPI 加密扩展剪贴板、DKMaterial v1.3.3 材质引擎与 GitHub Releases 自动更新）。
 
 ![Dction 主界面](shots/din-main.png)
 
@@ -37,7 +37,7 @@ cargo build --release
 ## 自动发版
 
 推送至 `main` 或手动触发 GitHub Actions (`CI & Release Build`) 时：
-1. 在 `ubuntu-latest` 运行全部单元测试；
+1. 在 `windows-latest` 运行全部单元测试；
 2. 在 `windows-latest`（MSVC）编译 `DKMaterial v1.3.3` 静态库，构建单文件版 `dction.exe` 与安装版 `Dction-Setup.exe`（各带 `.sha256`），并实际安装、卸载一遍；
 3. 若当前 `Cargo.toml` 版本对应的 Tag 尚未发布，自动打 Tag、发布 GitHub Release；若已发布，则自动递增补丁版本号（patch）、提交回 `main` 并发布新 Release。
 

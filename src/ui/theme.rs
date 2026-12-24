@@ -7,12 +7,6 @@
 use ecolor::Color32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "egui-ui")]
-#[path = "theme_egui.rs"]
-mod egui_style;
-#[cfg(feature = "egui-ui")]
-pub use egui_style::*;
-
 /// 外观模式：浅色 / 深色 / 跟随系统（持久化在 ui_state.json，不改 model）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -137,7 +131,7 @@ pub fn system_animations_enabled() -> bool {
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
-/// 半透明色。直接在 sRGB 编码值上预乘，与 egui_glow 的混合方式一致；
+/// 半透明色。直接在 sRGB 编码值上预乘，与系统合成的混合方式一致；
 /// `from_rgba_unmultiplied` 在线性空间预乘，低透明度时会明显偏亮、偏色。
 fn alpha(hex: u32, a: f32) -> Color32 {
     let c = rgb(hex);

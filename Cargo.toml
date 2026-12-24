@@ -5,17 +5,8 @@ edition = "2021"
 rust-version = "1.86"
 resolver = "3"
 
-[features]
-default = ["egui-ui"]
-# 现有界面。
-egui-ui = ["dep:eframe", "dep:egui"]
-# 正在迁移的 Win32 + Direct2D 界面，仅 Windows：
-#   cargo build --release --no-default-features --features native-ui
-native-ui = ["dep:windows", "dep:raw-window-handle"]
-
 [dependencies]
-eframe = { version = "0.29", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-egui = { version = "0.29", optional = true }
+# 只用其中的颜色与几何类型。
 ecolor = "0.29"
 emath = "0.29"
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +18,7 @@ rfd = "0.15"
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.20"
 # 只用于 Direct2D / DirectWrite 的 COM 接口，其余 Win32 调用走 windows-sys。
-windows = { version = "0.58", optional = true, features = [
+windows = { version = "0.58", features = [
     "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -37,7 +28,7 @@ windows = { version = "0.58", optional = true, features = [
     "Win32_Graphics_Gdi",
 ] }
 # 把主窗口告诉系统的文件对话框，让它盖在主窗口上。
-raw-window-handle = { version = "0.6", optional = true }
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_Foundation",

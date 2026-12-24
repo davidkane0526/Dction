@@ -3,15 +3,9 @@
 //! 右键菜单由 `tray_menu` 自绘并接入 DKMaterial。
 //! 全部事件通过 `TrayIconEvent::set_event_handler` 回调驱动，**不再起 40ms 轮询线程**。
 //!
-//! 关键可靠性修复：
-//! - 隐藏到托盘（SW_HIDE）时 Win32 不向不可见窗口派发 WM_PAINT，导致 请求重绘
-//!   永远无法唤醒 `eframe::App::update()`；因此托盘的「显示」「暂停/恢复」「退出」动作
-//!   改为记录位标志后通过主线程 1ms 一次性 Win32 Timer 执行：
-//!   - 退出：直接 `DestroyWindow(main_hwnd)` 触发 winit `Destroyed` → eframe `EventResult::Exit`
-//!     → `save_and_destroy()` → `on_exit()`，无论主窗口是否可见均可可靠退出。
-//!   - 暂停/恢复：立即回调引擎 `toggle_pause` 并刷新托盘菜单文案与 tooltip。
-//!   - 显示：直接 `ShowWindow(SW_RESTORE/SW_SHOW)` + `SetForegroundWindow`。
-//! - 不在托盘事件回调内直接操作 `TrayIcon` / `DestroyWindow` / 打开菜单，避免重入。
+//! 托盘事件回调内不直接操作 `TrayIcon`、`DestroyWindow` 或打开菜单，避免重入：
+//! 只记录位标志，由主线程 1ms 一次性 Win32 定时器执行。这样主窗口隐藏时
+//! 「显示」「暂停/恢复」「退出」也都有效。
 
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;

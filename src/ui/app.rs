@@ -25,7 +25,9 @@ use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage};
 use crate::storage::{self, NoticeLevel};
 use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
-use crate::win_engine::{CapturedInput, EngineUiEvent, KeyManagerEngine, PendingPopupMenu};
+use crate::win_engine::{
+    apply_startup_registry, CapturedInput, EngineUiEvent, KeyManagerEngine, PendingPopupMenu,
+};
 use ecolor::Color32;
 
 pub const TITLEBAR_H: f32 = 40.0;
@@ -243,6 +245,18 @@ impl App {
             };
             app.log(n.clone());
             app.toast(tone, n.clone());
+        }
+        // exe 移动或更新后，让开机启动指向现在这个文件
+        if app.config.options.launch_on_startup && !inert {
+            if let Err(e) = apply_startup_registry(true) {
+                let msg = if zh {
+                    format!("自启动注册表修复失败：{e}")
+                } else {
+                    format!("Failed to repair startup entry: {e}")
+                };
+                app.log(msg.clone());
+                app.toast(Tone::Error, msg);
+            }
         }
         if let Some(d) = &launch.open_dialog {
             app.open_named(d);
@@ -818,7 +832,7 @@ impl App {
         let full = Rect::from_min_size(Pos2::ZERO, ui.size);
         ui.fill(full, 0.0, ui.pal.canvas);
         app_mark(ui, pos2(26.0, TITLEBAR_H / 2.0), 20.0);
-        let t = tr(self.zh(), "Dction 新界面测试版", "Dction new UI preview");
+        let t = "Dction";
         ui.text(
             pos2(44.0, TITLEBAR_H / 2.0),
             t,

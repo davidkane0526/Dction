@@ -455,7 +455,7 @@ impl App {
 
     fn save_options(&mut self, zh: bool) {
         let new = &self.options.opts;
-        // 只在这一项真的改了才写注册表：否则随便存一个选项，自启动就会改指向这个测试版
+        // 只在这一项真的改了才写注册表；路径变动由启动时修复
         if new.launch_on_startup != self.config.options.launch_on_startup {
             if let Err(e) = apply_startup_registry(new.launch_on_startup) {
                 self.options.error = Some(if zh {
