@@ -637,15 +637,42 @@ impl Ui {
         self.stroke(r, radius, 1.0, self.pal.border);
     }
 
+    /// 浮层投影：一层贴边的浅影，加一层向下偏移、按高斯曲线淡出的软影。
+    ///
+    /// 每一圈的浓度相同，圈距按高斯分布的分位数排开，叠起来就是平滑的衰减。
+    /// 只画面板外沿：面板自己会盖住中间，不必反复填满整块。
     pub(super) fn shadow(&self, r: Rect, radius: f32) {
-        let a = if self.pal.dark { 11 } else { 5 };
-        for i in 0..12 {
-            let e = i as f32 * 1.5;
-            self.fill(
-                r.expand(e).translate(vec2(0.0, 5.0)),
-                radius + e,
-                Color32::from_black_alpha(a),
-            );
+        // (向下偏移, 模糊的标准差, 圈数, 每圈浓度)
+        let layers: [(f32, f32, usize, u8); 2] = if self.pal.dark {
+            [(1.0, 1.2, 6, 5), (8.0, 9.0, 24, 4)]
+        } else {
+            [(1.0, 1.2, 6, 2), (8.0, 9.0, 22, 1)]
+        };
+        let out = r.expand(32.0);
+        let hole = r.shrink(radius);
+        for side in [
+            Rect::from_min_max(out.min, pos2(out.max.x, hole.min.y)),
+            Rect::from_min_max(pos2(out.min.x, hole.max.y), out.max),
+            Rect::from_min_max(pos2(out.min.x, hole.min.y), pos2(hole.min.x, hole.max.y)),
+            Rect::from_min_max(pos2(hole.max.x, hole.min.y), pos2(out.max.x, hole.max.y)),
+        ] {
+            if !self.visible(side) {
+                continue;
+            }
+            self.g.push_clip(side);
+            for (dy, sigma, n, a) in layers {
+                for i in 0..n {
+                    // 逻辑分布近似正态分布的分位数
+                    let q = (i as f32 + 0.5) / n as f32;
+                    let e = sigma * 0.5513 * (q / (1.0 - q)).ln();
+                    self.g.fill_exact(
+                        r.expand(e).translate(vec2(0.0, dy)),
+                        (radius + e).max(sigma),
+                        Color32::from_black_alpha(a),
+                    );
+                }
+            }
+            self.g.pop_clip();
         }
     }
 
@@ -1784,6 +1811,33 @@ mod tests {
         press(&mut u, vk::SPACE, &mut f);
         press(&mut u, vk::SPACE, &mut f);
         assert!(on);
+    }
+
+    #[test]
+    fn floating_shadow_is_soft_and_falls_downward() {
+        let r = Rect::from_min_size(pos2(200.0, 150.0), vec2(240.0, 200.0));
+        for dark in [false, true] {
+            let mut u = ui();
+            u.pal = Palette::resolve_with_opacity(dark, false, 65);
+            let bg = Color32::from_gray(200);
+            u.frame((800, 600), 1.0, |u| {
+                u.fill(Rect::from_min_size(Pos2::ZERO, u.size), 0.0, bg);
+                u.shadow(r, 10.0);
+                u.fill(r, 10.0, bg);
+            })
+            .unwrap();
+            let px = u.g.pixels();
+            let drop = |x: usize, y: usize| 200 - px[y * 800 + x][0] as i32;
+            let below: Vec<i32> = (0..40).map(|i| drop(320, 350 + i)).collect();
+            // 向外只减不增，没有突然的台阶，最后完全消失
+            let step = if dark { 16 } else { 5 };
+            assert!(below.windows(2).all(|w| (0..=step).contains(&(w[0] - w[1]))), "{below:?}");
+            assert_eq!(below[36], 0);
+            assert!(below[0] > 0 && (dark || below[0] <= 28), "{below:?}");
+            // 上方明显比下方淡，8px 外几乎看不见
+            assert!(drop(320, 145) * 2 < below[4], "{} {below:?}", drop(320, 145));
+            assert!(drop(320, 141) <= if dark { 8 } else { 2 });
+        }
     }
 
     #[test]
