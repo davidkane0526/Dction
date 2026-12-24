@@ -20,7 +20,12 @@ tray-icon = "0.20"
 # 只用于 COM 接口：Direct2D / DirectWrite、程序图标、UI Automation；其余 Win32 调用走 windows-sys。
 windows = { version = "0.58", features = [
     "implement",
+    "Foundation_Collections",
     "Foundation_Numerics",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -63,6 +68,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_UI_Input",
     "Win32_System_JobObjects",
+    "Win32_Storage_Xps",
     "Win32_System_Diagnostics_ToolHelp",
 ] }
 

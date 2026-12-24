@@ -3,11 +3,14 @@
 #[cfg(not(windows))]
 compile_error!("Dction 只支持 Windows");
 
+mod element;
 mod flow;
 mod gesture;
 mod keys;
 mod legacy_import;
 mod model;
+mod ocr;
+mod picker;
 mod remote;
 mod script;
 mod sha256;

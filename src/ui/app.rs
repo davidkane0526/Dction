@@ -25,7 +25,7 @@ use super::tree::{find_node, node_has_parent};
 use super::ui::{MenuItem, Ui};
 use super::{tr, tray_menu, LaunchOptions};
 use crate::keys::{InputKey, ModifierFlags};
-use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage};
+use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage, UiTarget};
 use crate::storage::{self, NoticeLevel};
 use crate::updater::{self, CheckOutcome, UpdateChannel, UpdateInfo, UpdateProgress};
 use crate::win_engine::{
@@ -52,6 +52,8 @@ pub enum Cmd {
     Quit,
     /// 打开系统的文件对话框，结果交给 `App::picked`。
     Pick(Pick),
+    /// 选取控件时让开过，现在回来。
+    Raise,
 }
 
 /// 选来的文件或文件夹用在哪里。
@@ -163,6 +165,8 @@ pub struct App {
     pub(super) snap: SnapEdit,
     pub(super) dialog: Option<Dialog>,
     pub(super) confirm: Option<Confirm>,
+    /// 正在屏幕上选取控件。
+    pub(super) picking: Option<Receiver<Option<UiTarget>>>,
     /// 这一帧保存条占用的高度，通知要让开它。
     pub(super) bar: f32,
     /// 等窗口去打开的弹出菜单。
@@ -233,6 +237,7 @@ impl App {
             snap: SnapEdit::default(),
             dialog: None,
             confirm: None,
+            picking: None,
             bar: 0.0,
             popup: None,
             held: false,
@@ -412,7 +417,7 @@ impl App {
     }
 
     /// 正在用的编辑器：对话框在上面就是它，否则是主界面右侧那个。
-    fn front_editor(&mut self) -> Option<&mut Editor> {
+    pub(super) fn front_editor(&mut self) -> Option<&mut Editor> {
         match &mut self.editor {
             Some(e) => Some(e),
             None => self.inspect.as_mut().map(|i| &mut i.ed),
@@ -631,6 +636,7 @@ impl App {
         self.drain_engine();
         self.drain_capture();
         self.poll_transfer();
+        self.poll_target();
         self.poll_updates();
         let now = Instant::now();
         if self.clip_at.is_some_and(|c| c.1 <= now) {
@@ -1756,6 +1762,41 @@ mod tests {
         draw(&mut a, &mut u);
         let kinds: Vec<_> = root(&a, 1).extra.iter().map(|s| s.kind.type_index()).collect();
         assert_eq!(kinds, [7]);
+    }
+
+    /// 选取的结果填进正在编辑的那一步；只要窗口的不带控件。
+    #[test]
+    fn a_picked_control_lands_in_the_open_step() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        a.show_action_tab();
+        let hit = UiTarget {
+            app: "chrome.exe".into(),
+            name: "下载".into(),
+            role: 50000,
+            ..Default::default()
+        };
+        a.act(Act::AddStep(ActionKind::default_for_index(19)));
+        draw(&mut a, &mut u);
+        assert!(root(&a, 1).extra[0].kind.is_incomplete());
+        a.picked_target(hit.clone());
+        draw(&mut a, &mut u);
+        let kind = &root(&a, 1).extra[0].kind;
+        assert!(!kind.is_incomplete());
+        assert_eq!(kind.auto_name(&[], true), "点击 “下载”按钮");
+        a.act(Act::AddStep(ActionKind::default_for_index(23)));
+        a.picked_target(hit.clone());
+        draw(&mut a, &mut u);
+        let ActionKind::ActivateWindow { target, .. } = &root(&a, 1).extra[1].kind else {
+            panic!()
+        };
+        assert_eq!((target.app.as_str(), target.name.as_str(), target.role), ("chrome.exe", "", 0));
+        // 不需要控件的动作不受影响，预览里也不会真的去选
+        a.act(Act::AddStep(ActionKind::default_for_index(7)));
+        a.picked_target(hit);
+        a.pick_target(true);
+        assert!(a.picking.is_none() && a.cmds.is_empty());
     }
 
     #[test]

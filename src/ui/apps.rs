@@ -392,6 +392,17 @@ unsafe fn describe(hwnd: HWND) -> Option<Window> {
     Some(Window { title, exe, hosted })
 }
 
+/// 窗口属于哪个程序；商店应用取框里面真正的那个。
+pub fn program_of(hwnd: HWND) -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    let exe = exe_of(pid)?;
+    if exe.to_lowercase().ends_with("\\applicationframehost.exe") {
+        return unsafe { guest(hwnd, pid) }.or(Some(exe));
+    }
+    Some(exe)
+}
+
 fn exe_of(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

@@ -242,8 +242,24 @@ pub fn validate_action(
                     "时段写成 9:00-18:00 这样，可以跨过零点。",
                     "Write the time span like 9:00-18:00. It may cross midnight.",
                 ),
+                Subject::Element => err("请选取要判断的控件。", "Pick the control to check."),
                 _ => err("请填写要比较的内容。", "Enter a value to compare with."),
             });
+        }
+        ActionKind::ReadElement { target, .. } if target.is_ready(false) && node.kind.is_incomplete() => {
+            return Err(err(
+                "请填写变量名，不能含有 { } =。",
+                "Enter a variable name without { } or =.",
+            ));
+        }
+        ActionKind::ActivateWindow { .. } if node.kind.is_incomplete() => {
+            return Err(err("请选取窗口，或填写程序名。", "Pick a window or enter an app name."));
+        }
+        ActionKind::WaitFor { what, .. } if what.is_window() && node.kind.is_incomplete() => {
+            return Err(err("请选取窗口，或填写程序名。", "Pick a window or enter an app name."));
+        }
+        kind if kind.is_on_screen() && kind.is_incomplete() => {
+            return Err(err("请选取控件，或填写控件名称。", "Pick a control or enter its name."));
         }
         ActionKind::ExtendedClipboard { slot, .. } => {
             if *slot >= EXTENDED_CLIPBOARD_SLOTS {

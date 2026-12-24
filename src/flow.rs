@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
-use crate::model::{ActionKind, CmpOp, Subject, Test, VarOp};
+use crate::model::{ActionKind, CmpOp, Subject, Test, UiTarget, VarOp};
 
 const MAX_VARS: usize = 1_000;
 const MAX_VALUE_CHARS: usize = 64 * 1024;
@@ -135,6 +135,9 @@ pub trait World {
     fn exists(&self, path: &str) -> bool;
     /// 从零点起的分钟数。
     fn minute(&self) -> u32;
+    /// 标题含这段文字、或属于这个程序的窗口开着。
+    fn window(&self, what: &str) -> bool;
+    fn element(&self, t: &UiTarget) -> bool;
 }
 
 /// `value` 是展开过模板的比较对象。
@@ -148,6 +151,8 @@ pub fn holds(t: &Test, value: &str, w: &dyn World) -> bool {
         Subject::App => yes(same_app(&w.app(), value)),
         Subject::Running => yes(w.running().iter().any(|p| same_app(p, value))),
         Subject::File => yes(w.exists(value.trim().trim_matches('"'))),
+        Subject::Window => yes(w.window(value)),
+        Subject::Element => t.target.as_ref().is_some_and(|e| yes(w.element(e))),
         // 时段写错时不当作成立
         Subject::Time => parse_span(value).is_some_and(|s| yes(in_span(w.minute(), s))),
     }
@@ -435,6 +440,12 @@ mod tests {
         }
         fn minute(&self) -> u32 {
             23 * 60
+        }
+        fn window(&self, what: &str) -> bool {
+            what == "另存为"
+        }
+        fn element(&self, t: &UiTarget) -> bool {
+            t.name == "继续"
         }
     }
 

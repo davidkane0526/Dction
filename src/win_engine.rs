@@ -20,7 +20,7 @@ use crate::model::{
     ActionKind, ActionNode, AppConfig, AppOptions, ConditionSpec, CornerAnchor, CursorMoveMode,
     ExceptionEntry, ExceptionMode, ExceptionScope, ExtClipboardOp, ImageFormatKind, KmControlKind,
     MenuPosition, PasteFormat, ScreenModeCondition, ScreenshotSource, ScriptOutput, SequenceStep,
-    Special, SysCommandKind, Test, TriState, UserModifier, KB_REPEAT_CAP, KB_REPEAT_RESET,
+    Special, SysCommandKind, Test, TriState, UiTarget, UserModifier, KB_REPEAT_CAP, KB_REPEAT_RESET,
     MOUSE_TACT_DURATION_MS,
 };
 use crate::remote::{Call, Reply, Request};
@@ -1738,7 +1738,7 @@ pub fn execute_action_node(
     state: &Arc<Mutex<EngineState>>,
     stop: &Arc<AtomicBool>,
 ) {
-    if node.extra.is_empty() && !node.kind.is_flow() {
+    if node.extra.is_empty() && !node.kind.is_flow() && !node.kind.is_on_screen() {
         return execute_single(node, state, stop);
     }
     let mut kinds = vec![&node.kind];
@@ -1763,6 +1763,12 @@ pub fn execute_action_node(
                 );
                 walk.decide(i, yes);
             }
+            (_, kind) if kind.is_on_screen() => {
+                // 没做成时后面的多半也会落空，默认就此停下
+                if !on_screen(kind, state, stop) {
+                    return;
+                }
+            }
             (None, _) => execute_single(node, state, stop),
             (Some(_), kind) => {
                 let next = ActionNode {
@@ -1776,6 +1782,62 @@ pub fn execute_action_node(
             }
         }
     }
+}
+
+/// 操作别的程序的窗口和控件。返回要不要接着执行后面的动作。
+fn on_screen(kind: &ActionKind, state: &Arc<Mutex<EngineState>>, stop: &Arc<AtomicBool>) -> bool {
+    use crate::element::{self, Done, Miss, Op};
+    let name = kind.auto_name(&[], true);
+    log_to_state(state, format!("执行动作: {name}"));
+    let secs = |s: &u32| Duration::from_secs(*s as u64);
+    let click = |x, y, how| win_impl::click_at(x, y, how);
+    let opts = options_of(state);
+    let (result, go_on) = match kind {
+        _ if kind.is_incomplete() => (Err(Miss::Failed("还没填完".into())), &false),
+        ActionKind::ClickElement { target, how, wait_s, go_on } => {
+            (element::act(target, Op::Click(*how), secs(wait_s), stop, &click), go_on)
+        }
+        ActionKind::FillElement { target, text, wait_s, go_on } => {
+            // 选中的文本要在切换窗口之前取
+            let (cb, sel) = resolve_template_sources(text, opts.restore_clipboard, opts.paste_delay_ms, stop);
+            let text = expand_templates(text, &cb, &sel);
+            let r = element::act(target, Op::Fill(&text), secs(wait_s), stop, &click);
+            if r == Ok(Done::Type) {
+                send_ctrl_combo(0x41); // Ctrl+A
+                if text.is_empty() {
+                    let del = InputKey::VirtualKey(0x2E);
+                    send_key_combination(del, ModifierFlags::default(), true, true);
+                } else {
+                    let backup = opts.restore_clipboard.then(get_clipboard_text).flatten();
+                    paste_text(&text, PasteFormat::PlainText, backup, &opts, state, stop);
+                }
+            }
+            (r, go_on)
+        }
+        ActionKind::ReadElement { target, var, wait_s, go_on } => {
+            let r = element::act(target, Op::Read, secs(wait_s), stop, &click);
+            let r = match r {
+                Ok(Done::Text(s)) if !flow::set_var(var, &s) => Err(Miss::Failed("变量太多，存不下".into())),
+                r => r,
+            };
+            (r, go_on)
+        }
+        ActionKind::WaitFor { what, target, limit_s, go_on } => {
+            (element::wait(*what, target, secs(limit_s), stop), go_on)
+        }
+        ActionKind::ActivateWindow { target, go_on } => (element::activate(target), go_on),
+        _ => return true,
+    };
+    let why = match result {
+        Ok(_) => return true,
+        Err(Miss::Stopped) => return false,
+        Err(Miss::NotFound) if matches!(kind, ActionKind::WaitFor { .. }) => "等到时间也没有等到".to_owned(),
+        Err(Miss::NotFound) => "没有找到".to_owned(),
+        Err(Miss::Failed(e)) => e,
+    };
+    let then = if *go_on { "" } else { "，后面的动作不再执行" };
+    log_to_state(state, format!("{name}: {why}{then}"));
+    *go_on
 }
 
 /// 判断条件时现查现用。
@@ -1801,6 +1863,12 @@ impl flow::World for System {
         use chrono::Timelike;
         let now = chrono::Local::now();
         now.hour() * 60 + now.minute()
+    }
+    fn window(&self, what: &str) -> bool {
+        crate::element::window_exists(what)
+    }
+    fn element(&self, t: &UiTarget) -> bool {
+        crate::element::exists(t)
     }
 }
 
@@ -1916,8 +1984,13 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
             }
         }
         ActionKind::MenuSeparator | ActionKind::KeyBlocking { .. } => {}
-        // 走向由 execute_action_node 决定
+        // 走向由 execute_action_node 决定，操作窗口的也在那里执行
         ActionKind::If { .. } | ActionKind::Else | ActionKind::Repeat { .. } | ActionKind::End => {}
+        ActionKind::ClickElement { .. }
+        | ActionKind::FillElement { .. }
+        | ActionKind::ReadElement { .. }
+        | ActionKind::WaitFor { .. }
+        | ActionKind::ActivateWindow { .. } => {}
         ActionKind::SetVariable { name, op, value } => {
             let (cb, sel) =
                 resolve_template_sources(value, opts.restore_clipboard, opts.paste_delay_ms, stop);
@@ -2816,7 +2889,7 @@ fn capture_and_save_screenshot(
 mod win_impl {
     use super::*;
     use crate::keys::vk_from_scan;
-    use crate::model::{ActiveWindowOp, MonitorOp, PowerOp, SoundOp};
+    use crate::model::{ActiveWindowOp, MonitorOp, PowerOp, Press, SoundOp};
     use crate::touchpad;
     use crate::triggers::same_modifier;
     use std::cell::RefCell;
@@ -4981,6 +5054,27 @@ mod win_impl {
             GetCursorPos(&mut pt);
             (pt.x, pt.y)
         }
+    }
+
+    /// 在屏幕的一点上点击，点完把光标放回原处。
+    pub fn click_at(x: i32, y: i32, how: Press) -> bool {
+        let back = get_cursor_pos();
+        // 触发时还按着的 Ctrl 之类会改变点击的意思
+        let lifted = lift_physical_modifiers();
+        set_cursor_pos(x, y);
+        std::thread::sleep(Duration::from_millis(20));
+        let key = if how == Press::Right { InputKey::MouseRight } else { InputKey::MouseLeft };
+        let mut v = Vec::new();
+        for _ in 0..if how == Press::Double { 2 } else { 1 } {
+            for down in [true, false] {
+                v.extend(make_input_for_key(key, down, false, INJECTED_EXTRA_INFO));
+            }
+        }
+        let ok = send_input_batch(&v).is_ok();
+        std::thread::sleep(Duration::from_millis(40));
+        set_cursor_pos(back.0, back.1);
+        restore_physical_modifiers(&lifted);
+        ok
     }
 
     pub fn set_cursor_pos(x: i32, y: i32) {
@@ -7302,6 +7396,7 @@ mod tests {
             name: "flow_n".into(),
             op: CmpOp::Eq,
             value: "3".into(),
+            ..Default::default()
         };
         let steps = [
             ActionKind::Repeat { times: 3 },
@@ -7327,6 +7422,35 @@ mod tests {
         execute_action_node(&node, &state, &Arc::new(go));
         assert_eq!(flow::var("flow_n"), "3");
         assert_eq!(flow::var("flow_r"), "yes 3");
+    }
+
+    /// 找不到目标就停下，除非选了继续。
+    #[test]
+    fn a_missing_target_stops_the_rest() {
+        use crate::model::{ActionStep, VarOp};
+        let run = |go: bool, var: &str| {
+            let mut wait = ActionKind::default_for_index(22);
+            if let ActionKind::WaitFor { target, limit_s, go_on, .. } = &mut wait {
+                target.title = "没有这个窗口 zxq".into();
+                target.name = "x".into();
+                (*limit_s, *go_on) = (0, go);
+            }
+            let set = ActionKind::SetVariable {
+                name: var.into(),
+                op: VarOp::Set,
+                value: "1".into(),
+            };
+            let node = ActionNode {
+                kind: wait,
+                extra: vec![ActionStep { kind: set, ..Default::default() }],
+                ..Default::default()
+            };
+            let state = Arc::new(Mutex::new(EngineState::new(AppConfig::default())));
+            execute_action_node(&node, &state, &Arc::new(AtomicBool::new(false)));
+            flow::var(var)
+        };
+        assert_eq!(run(false, "miss_a"), "");
+        assert_eq!(run(true, "miss_b"), "1");
     }
 
     #[test]

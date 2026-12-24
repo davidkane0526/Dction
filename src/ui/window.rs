@@ -814,6 +814,9 @@ fn execute(cmd: Cmd) {
             Cmd::Close => close(hwnd),
             Cmd::Quit => quit(hwnd),
             Cmd::Pick(p) => pick(hwnd, p),
+            Cmd::Raise => {
+                crate::element::raise(hwnd);
+            }
         }
     }
 }

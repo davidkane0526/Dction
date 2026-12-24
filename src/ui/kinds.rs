@@ -7,13 +7,14 @@ use super::editor::{well, Ask, Ctx, Editor, Target};
 use super::gfx::font;
 use super::icons::Icon;
 use super::text::TextOpt;
+use super::target::Want;
 use super::tr;
 use super::ui::{Look, MenuItem, Rows, Ui, CTRL_H};
 use crate::keys::vk_name;
 use crate::model::{
     ActionKind, ActiveWindowOp, CornerAnchor, CursorMoveMode, ExtClipboardOp, ImageFormatKind,
     KmControlKind, MenuPosition, MonitorOp, PasteFormat, Placement, PowerOp, ScreenshotSource,
-    ScriptLang, ScriptOutput, SequenceStep, SoundOp, SysCommandKind, VarOp, WindowShowMode,
+    Press, ScriptLang, ScriptOutput, Subject, SequenceStep, SoundOp, SysCommandKind, VarOp, WaitWhat, WindowShowMode,
     EXTENDED_CLIPBOARD_SLOTS, MAX_REPEAT, MAX_SCRIPT_S,
 };
 use crate::templates::{expand_templates, preset_templates};
@@ -428,6 +429,10 @@ impl Ctx<'_> {
             }
             ActionKind::If { test } => {
                 self.test(ui, rows, test, false);
+                if test.subject == Subject::Element {
+                    let t = test.target.get_or_insert_with(Default::default);
+                    self.target(ui, rows, ed, t, Want::Control);
+                }
                 let t = tr(
                     zh,
                     "成立时执行后面的动作，直到“否则”或“结束”；不成立时跳过它们。",
@@ -446,6 +451,57 @@ impl Ctx<'_> {
                     "Repeats the steps up to End. To stop midway, bind a key to Dction control, Stop current action.",
                 );
                 rows.y += ui.hint(rows.at(), rows.w, t);
+            }
+            ActionKind::ClickElement { target, how, wait_s, go_on } => {
+                self.target(ui, rows, ed, target, Want::Click);
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let right = ui.row(&mut sub, tr(zh, "怎么点", "Click type"), "", 212.0);
+                let ways = [
+                    (Press::Click, tr(zh, "单击", "Click")),
+                    (Press::Double, tr(zh, "双击", "Double")),
+                    (Press::Right, tr(zh, "右键", "Right")),
+                ];
+                ui.segmented("how", right, how, &ways);
+                rows.y = sub.y;
+                self.patience(ui, rows, Some(wait_s), go_on);
+            }
+            ActionKind::FillElement { target, text, wait_s, go_on } => {
+                self.target(ui, rows, ed, target, Want::Input);
+                self.text(ui, rows, ed, text, false);
+                rows.y += 8.0;
+                let t = tr(
+                    zh,
+                    "会替换控件里原来的内容；下拉框填选项的文字，滑块填数字。这里的文字原样存在配置里，不要填密码。",
+                    "Replaces what the control holds. For a list, enter the option; for a slider, a number. This text is stored as is in the settings, so do not put passwords here.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t) + 8.0;
+                self.patience(ui, rows, Some(wait_s), go_on);
+            }
+            ActionKind::ReadElement { target, var, wait_s, go_on } => {
+                self.target(ui, rows, ed, target, Want::Control);
+                field(ui, rows, tr(zh, "存进变量", "Store in variable"), var, tr(zh, "例如 状态", "e.g. status"));
+                self.patience(ui, rows, Some(wait_s), go_on);
+            }
+            ActionKind::WaitFor { what, target, limit_s, go_on } => {
+                let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+                let all = [
+                    (WaitWhat::Appears, tr(zh, "控件出现", "A control appears")),
+                    (WaitWhat::Goes, tr(zh, "控件消失", "A control goes away")),
+                    (WaitWhat::WindowOpens, tr(zh, "窗口打开", "A window opens")),
+                    (WaitWhat::WindowCloses, tr(zh, "窗口关闭", "A window closes")),
+                ];
+                ui.name_next(tr(zh, "等什么", "Wait for"));
+                if ui.select("what", r, what, &all) {
+                    ui.redo();
+                }
+                rows.y += CTRL_H + 12.0;
+                let want = if what.is_window() { Want::Window } else { Want::Control };
+                self.target(ui, rows, ed, target, want);
+                self.patience(ui, rows, Some(limit_s), go_on);
+            }
+            ActionKind::ActivateWindow { target, go_on } => {
+                self.target(ui, rows, ed, target, Want::Window);
+                self.patience(ui, rows, None, go_on);
             }
             ActionKind::Else => {
                 let t = tr(

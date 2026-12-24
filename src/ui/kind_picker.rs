@@ -14,9 +14,10 @@ use crate::model::{
 };
 
 /// 类型按用途分的组。
-pub const GROUPS: [(&str, &str, &[usize]); 5] = [
+pub const GROUPS: [(&str, &str, &[usize]); 6] = [
     ("按键与文字", "Keys and text", &[1, 3, 4, 5, 12, 2]),
     ("打开", "Open", &[6, 7, 8, 0]),
+    ("操作窗口", "Work in windows", &[19, 20, 21, 22, 23]),
     ("判断与脚本", "Logic and scripts", &[15, 16, 17, 14, 13]),
     ("系统", "System", &[10, 9, 11]),
     ("收尾", "End", &[18]),
@@ -43,6 +44,11 @@ fn about(i: usize, zh: bool) -> (&'static str, &'static str) {
         15 => (tr(zh, "条件成立才执行", "Run only if a condition holds"), "if condition 条件 判断"),
         16 => (tr(zh, "条件不成立时执行", "Run when the condition fails"), "else"),
         17 => (tr(zh, "把几个动作重复多次", "Run some steps many times"), "loop repeat 循环"),
+        19 => (tr(zh, "按名称找到按钮再点", "Find a button by name and click it"), "click button 按钮 鼠标 自动化"),
+        20 => (tr(zh, "把文字填进输入框", "Put text into a text box"), "fill input form 输入框 表单"),
+        21 => (tr(zh, "把控件上的文字存进变量", "Store a control's text in a variable"), "read text 文字 抓取"),
+        22 => (tr(zh, "等窗口或控件出现、消失", "Until a window or control shows or goes"), "wait until 窗口 控件"),
+        23 => (tr(zh, "把某个程序的窗口切到前面", "Bring an app's window to the front"), "activate focus 激活 前台"),
         _ => ("", ""),
     }
 }

@@ -106,6 +106,11 @@ pub enum Icon {
     Corner,
     Abbrev,
     Link,
+    // 操作窗口里的控件
+    Crosshair,
+    ClickAt,
+    ReadText,
+    Hourglass,
 }
 
 impl Icon {
@@ -142,6 +147,11 @@ impl Icon {
             ActionKind::Else => Icon::Otherwise,
             ActionKind::Repeat { .. } => Icon::Repeat,
             ActionKind::End => Icon::BlockEnd,
+            ActionKind::ClickElement { .. } => Icon::ClickAt,
+            ActionKind::FillElement { .. } => Icon::Abbrev,
+            ActionKind::ReadElement { .. } => Icon::ReadText,
+            ActionKind::WaitFor { .. } => Icon::Hourglass,
+            ActionKind::ActivateWindow { .. } => Icon::Window,
         }
     }
 }
@@ -150,6 +160,22 @@ impl Icon {
 #[rustfmt::skip]
 fn path_data(icon: Icon) -> &'static str {
     match icon {
+        // lucide: crosshair
+        Icon::Crosshair => {
+            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M22 12h-4 M6 12H2 M12 6V2 M12 22v-4"
+        }
+        // lucide: mouse-pointer-click
+        Icon::ClickAt => {
+            "M14 4.1L12 6 M5.1 8l-2.9-.8 M6 12l-1.9 2 M7.2 2.2L8 5.1 M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"
+        }
+        // lucide: scan-text
+        Icon::ReadText => {
+            "M3 7V5a2 2 0 0 1 2-2h2 M17 3h2a2 2 0 0 1 2 2v2 M21 17v2a2 2 0 0 1-2 2h-2 M7 21H5a2 2 0 0 1-2-2v-2 M7 8h8 M7 12h10 M7 16h6"
+        }
+        // lucide: hourglass
+        Icon::Hourglass => {
+            "M5 22h14 M5 2h14 M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22 M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"
+        }
         // lucide: terminal
         Icon::Terminal => {
             "M12 19h8 M4 17l6-6-6-6"
@@ -761,7 +787,7 @@ mod tests {
     #[test]
     fn every_action_icon_parses_inside_the_grid() {
         let kinds = (0..ActionKind::COUNT).map(|i| Icon::for_action(&ActionKind::default_for_index(i)));
-        for icon in kinds.chain([Icon::Corner, Icon::Abbrev, Icon::Touchpad, Icon::Link]) {
+        for icon in kinds.chain([Icon::Corner, Icon::Abbrev, Icon::Touchpad, Icon::Link, Icon::Crosshair]) {
             let b = bounds(icon);
             assert!(b.min.x >= 0.9 && b.min.y >= 0.9, "{icon:?} {b:?}");
             assert!(b.max.x <= 23.1 && b.max.y <= 23.1, "{icon:?} {b:?}");

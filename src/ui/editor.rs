@@ -100,6 +100,8 @@ pub enum Ask {
     EditRule(u64),
     DeleteRule(u64),
     Pick(Pick),
+    /// 在屏幕上选取控件；真为要能点的。
+    PickTarget(bool),
 }
 
 /// 按键序列里手动添加步骤的草稿与录制选项。
@@ -421,6 +423,7 @@ impl App {
                 }
                 Ask::DeleteRule(i) => self.confirm = Some(Confirm::DeleteRule(i)),
                 Ask::Pick(p) => self.pick(p),
+                Ask::PickTarget(clicking) => self.pick_target(clicking),
             }
         }
     }
@@ -1086,6 +1089,11 @@ impl Ctx<'_> {
         if ui.select("op", r, &mut t.op, &ops) {
             ui.redo();
         }
+        if t.subject == Subject::Element {
+            // 是哪个控件由调用方接着画
+            rows.y += CTRL_H + 12.0;
+            return;
+        }
         let r = Rect::from_min_size(rows.at() + vec2(w + 8.0, 0.0), vec2(rows.w - w - 8.0, CTRL_H));
         let hint = match t.subject {
             Subject::App | Subject::Running => tr(zh, "例如 chrome.exe", "e.g. chrome.exe"),
@@ -1093,6 +1101,8 @@ impl Ctx<'_> {
             Subject::Time => tr(zh, "例如 9:00-18:00", "e.g. 9:00-18:00"),
             Subject::Title | Subject::Clipboard => tr(zh, "文字", "Text"),
             Subject::Variable => tr(zh, "值；留空表示没设过", "Value; blank means not set"),
+            Subject::Window => tr(zh, "标题的一部分，或程序名", "Part of the title, or an app name"),
+            Subject::Element => "",
         };
         ui.name_next(tr(zh, "比较的内容", "Value"));
         let opt = TextOpt {

@@ -367,6 +367,8 @@ pub enum Subject {
     Running,
     File,
     Time,
+    Window,
+    Element,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -380,10 +382,12 @@ pub enum CmpOp {
 }
 
 impl Subject {
-    pub const ALL: [Subject; 7] = [
+    pub const ALL: [Subject; 9] = [
         Subject::Variable,
         Subject::App,
         Subject::Title,
+        Subject::Window,
+        Subject::Element,
         Subject::Clipboard,
         Subject::Running,
         Subject::File,
@@ -399,6 +403,8 @@ impl Subject {
             Subject::Running => ("正在运行的程序", "Running app"),
             Subject::File => ("文件或文件夹", "File or folder"),
             Subject::Time => ("现在的时间", "Current time"),
+            Subject::Window => ("打开着的窗口", "Open window"),
+            Subject::Element => ("窗口里的控件", "Control in a window"),
         };
         if zh {
             cn
@@ -421,8 +427,8 @@ impl Subject {
         let (cn, en) = match (self, op) {
             (Subject::Running, CmpOp::Ne) => ("没在运行", "is not running"),
             (Subject::Running, _) => ("在运行", "is running"),
-            (Subject::File, CmpOp::Ne) => ("不存在", "does not exist"),
-            (Subject::File, _) => ("存在", "exists"),
+            (Subject::File | Subject::Window | Subject::Element, CmpOp::Ne) => ("不存在", "does not exist"),
+            (Subject::File | Subject::Window | Subject::Element, _) => ("存在", "exists"),
             (Subject::Time, CmpOp::Ne) => ("不在时段内", "is outside"),
             (Subject::Time, _) => ("在时段内", "is within"),
             (Subject::App, CmpOp::Ne) => ("不是", "is not"),
@@ -450,6 +456,9 @@ pub struct Test {
     pub name: String,
     pub op: CmpOp,
     pub value: String,
+    /// 只有判断控件时用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<UiTarget>,
 }
 
 impl Test {
@@ -457,6 +466,7 @@ impl Test {
         match self.subject {
             Subject::Variable => crate::flow::valid_name(&self.name),
             Subject::Time => crate::flow::parse_span(&self.value).is_some(),
+            Subject::Element => self.target.as_ref().is_some_and(|t| t.is_ready(false)),
             _ => !self.value.trim().is_empty(),
         }
     }
@@ -469,9 +479,168 @@ impl Test {
         let op = self.subject.op_label(self.op, zh);
         let value: String = self.value.chars().take(24).collect();
         match self.subject {
-            Subject::Running | Subject::File => format!("{value} {op}"),
+            Subject::Running | Subject::File | Subject::Window => format!("{value} {op}"),
+            Subject::Element => {
+                let t = self.target.as_ref().map(|t| t.label(zh)).unwrap_or_default();
+                format!("{t} {op}")
+            }
             _ => format!("{what} {op} {value}"),
         }
+    }
+}
+
+/// 靠什么认出目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FindBy {
+    #[default]
+    Control,
+    /// 看画面上的文字，给不提供控件信息的程序用
+    Text,
+    /// 窗口里的固定位置
+    Point,
+}
+
+/// 别的程序窗口里的一个控件。写了的线索都要对上，没写的不管。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiTarget {
+    /// 程序文件名；和标题都空着就是当前窗口
+    pub app: String,
+    /// 窗口标题里含有的文字
+    pub title: String,
+    pub by: FindBy,
+    /// 控件名称或画面上的文字，写一部分也行
+    pub name: String,
+    /// 旁边的文字，没有名称的输入框靠它认
+    pub near: String,
+    /// 程序内部的编号，同名时用来区分
+    pub id: String,
+    /// UI Automation 的控件类型，0 为不限
+    pub role: i32,
+    /// 同样的控件里的第几个，从 0 数起
+    pub nth: u32,
+    /// 离窗口左上角多远，按 100% 缩放计
+    pub x: i32,
+    pub y: i32,
+}
+
+impl UiTarget {
+    /// `clicking`：点击时可以只有位置。
+    pub fn is_ready(&self, clicking: bool) -> bool {
+        match self.by {
+            FindBy::Point => return clicking && self.has_window(),
+            FindBy::Text => return !self.name.trim().is_empty(),
+            FindBy::Control => {}
+        }
+        self.role != 0 || !self.name.trim().is_empty() || !self.id.trim().is_empty()
+    }
+
+    pub fn has_window(&self) -> bool {
+        !self.app.trim().is_empty() || !self.title.trim().is_empty()
+    }
+
+    pub fn role_name(&self, zh: bool) -> &'static str {
+        let (cn, en) = match self.role {
+            50000 => ("按钮", "button"),
+            50002 => ("复选框", "check box"),
+            50003 => ("下拉框", "combo box"),
+            50004 => ("输入框", "text box"),
+            50005 => ("链接", "link"),
+            50006 => ("图片", "image"),
+            50007 => ("列表项", "list item"),
+            50008 => ("列表", "list"),
+            50009 => ("菜单", "menu"),
+            50011 => ("菜单项", "menu item"),
+            50013 => ("单选按钮", "radio button"),
+            50015 => ("滑块", "slider"),
+            50016 => ("数值框", "spinner"),
+            50019 => ("标签页", "tab"),
+            50020 => ("文字", "text"),
+            50024 => ("树节点", "tree item"),
+            50029 => ("表格行", "row"),
+            50030 => ("文档", "document"),
+            50031 => ("拆分按钮", "split button"),
+            _ => ("控件", "control"),
+        };
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+
+    fn short(s: &str) -> String {
+        let s = s.trim();
+        let cut: String = s.chars().take(24).collect();
+        if cut.len() < s.len() {
+            cut + "…"
+        } else {
+            cut
+        }
+    }
+
+    /// 窗口的叫法，没指定时是当前窗口。
+    pub fn window_label(&self, zh: bool) -> String {
+        let app = self.app.trim();
+        let app = app.strip_suffix(".exe").unwrap_or(app);
+        match (self.title.trim(), app) {
+            ("", "") if zh => "当前窗口".into(),
+            ("", "") => "current window".into(),
+            ("", a) => a.into(),
+            (t, _) if zh => format!("“{}”", Self::short(t)),
+            (t, _) => format!("\"{}\"", Self::short(t)),
+        }
+    }
+
+    pub fn label(&self, zh: bool) -> String {
+        if self.by == FindBy::Text {
+            let n = Self::short(&self.name);
+            return if zh { format!("画面上的“{n}”") } else { format!("on-screen \"{n}\"") };
+        }
+        if self.by == FindBy::Point {
+            let w = self.window_label(zh);
+            return match zh {
+                true => format!("{w} 里的固定位置"),
+                false => format!("Fixed point in {w}"),
+            };
+        }
+        let role = self.role_name(zh);
+        let name = match self.name.trim() {
+            "" => self.id.trim(),
+            n => n,
+        };
+        let near = Self::short(&self.near);
+        match (name, zh) {
+            ("", true) if !near.is_empty() => format!("“{near}”旁的{role}"),
+            ("", false) if !near.is_empty() => format!("{role} by \"{near}\""),
+            ("", true) => format!("第 {} 个{role}", self.nth + 1),
+            ("", false) => format!("{role} #{}", self.nth + 1),
+            (n, true) => format!("“{}”{role}", Self::short(n)),
+            (n, false) => format!("\"{}\" {role}", Self::short(n)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Press {
+    #[default]
+    Click,
+    Double,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaitWhat {
+    #[default]
+    Appears,
+    Goes,
+    WindowOpens,
+    WindowCloses,
+}
+
+impl WaitWhat {
+    pub fn is_window(self) -> bool {
+        matches!(self, WaitWhat::WindowOpens | WaitWhat::WindowCloses)
     }
 }
 
@@ -1211,6 +1380,54 @@ pub enum ActionKind {
         times: u32,
     },
     End,
+    // 操作别的程序的窗口。`go_on`：没做成时照样执行后面的动作
+    ClickElement {
+        #[serde(default)]
+        target: UiTarget,
+        #[serde(default)]
+        how: Press,
+        #[serde(default)]
+        wait_s: u32,
+        #[serde(default)]
+        go_on: bool,
+    },
+    FillElement {
+        #[serde(default)]
+        target: UiTarget,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        wait_s: u32,
+        #[serde(default)]
+        go_on: bool,
+    },
+    ReadElement {
+        #[serde(default)]
+        target: UiTarget,
+        /// 读到的文字存进哪个变量
+        #[serde(default)]
+        var: String,
+        #[serde(default)]
+        wait_s: u32,
+        #[serde(default)]
+        go_on: bool,
+    },
+    WaitFor {
+        #[serde(default)]
+        what: WaitWhat,
+        #[serde(default)]
+        target: UiTarget,
+        #[serde(default)]
+        limit_s: u32,
+        #[serde(default)]
+        go_on: bool,
+    },
+    ActivateWindow {
+        #[serde(default)]
+        target: UiTarget,
+        #[serde(default)]
+        go_on: bool,
+    },
 }
 
 /// v0.1 碰到不认识的动作种类会整份配置都读不出来，而它和测试版共用一份配置。
@@ -1259,7 +1476,7 @@ impl Default for ActionKind {
 
 impl ActionKind {
     /// 种类总数，编号从 0 到这里（不含）。
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 24;
 
     fn is_new(&self) -> bool {
         (13..Self::COUNT).contains(&self.type_index())
@@ -1271,6 +1488,26 @@ impl ActionKind {
             self,
             ActionKind::If { .. } | ActionKind::Else | ActionKind::Repeat { .. } | ActionKind::End
         )
+    }
+
+    /// 操作别的程序的窗口和控件。
+    pub fn is_on_screen(&self) -> bool {
+        (19..=23).contains(&self.type_index())
+    }
+
+    /// 要操作的控件或窗口；`If` 判断控件时也算。
+    pub fn target_mut(&mut self) -> Option<&mut UiTarget> {
+        match self {
+            ActionKind::ClickElement { target, .. }
+            | ActionKind::FillElement { target, .. }
+            | ActionKind::ReadElement { target, .. }
+            | ActionKind::WaitFor { target, .. }
+            | ActionKind::ActivateWindow { target, .. } => Some(target),
+            ActionKind::If { test } if test.subject == Subject::Element => {
+                Some(test.target.get_or_insert_with(UiTarget::default))
+            }
+            _ => None,
+        }
     }
 
     /// 只有跟在“如果”后面才有意义，不能当第一个动作。
@@ -1299,6 +1536,11 @@ impl ActionKind {
             ActionKind::Else => 16,
             ActionKind::Repeat { .. } => 17,
             ActionKind::End => 18,
+            ActionKind::ClickElement { .. } => 19,
+            ActionKind::FillElement { .. } => 20,
+            ActionKind::ReadElement { .. } => 21,
+            ActionKind::WaitFor { .. } => 22,
+            ActionKind::ActivateWindow { .. } => 23,
             ActionKind::MenuSeparator => 99,
         }
     }
@@ -1325,6 +1567,16 @@ impl ActionKind {
             }
             ActionKind::SetVariable { name, .. } => !crate::flow::valid_name(name),
             ActionKind::If { test } => !test.is_ready(),
+            ActionKind::ClickElement { target, .. } => !target.is_ready(true),
+            ActionKind::FillElement { target, .. } => {
+                target.by == FindBy::Text || !target.is_ready(false)
+            }
+            ActionKind::ReadElement { target, var, .. } => {
+                !target.is_ready(false) || !crate::flow::valid_name(var)
+            }
+            ActionKind::WaitFor { what, target, .. } if what.is_window() => !target.has_window(),
+            ActionKind::WaitFor { target, .. } => !target.is_ready(false),
+            ActionKind::ActivateWindow { target, .. } => !target.has_window(),
             _ => false,
         }
     }
@@ -1417,6 +1669,34 @@ impl ActionKind {
             16 => ActionKind::Else,
             17 => ActionKind::Repeat { times: 3 },
             18 => ActionKind::End,
+            19 => ActionKind::ClickElement {
+                target: UiTarget::default(),
+                how: Press::Click,
+                wait_s: 5,
+                go_on: false,
+            },
+            20 => ActionKind::FillElement {
+                target: UiTarget::default(),
+                text: String::new(),
+                wait_s: 5,
+                go_on: false,
+            },
+            21 => ActionKind::ReadElement {
+                target: UiTarget::default(),
+                var: String::new(),
+                wait_s: 5,
+                go_on: false,
+            },
+            22 => ActionKind::WaitFor {
+                what: WaitWhat::Appears,
+                target: UiTarget::default(),
+                limit_s: 30,
+                go_on: false,
+            },
+            23 => ActionKind::ActivateWindow {
+                target: UiTarget::default(),
+                go_on: false,
+            },
             _ => ActionKind::KeyCombination {
                 key: None,
                 modifiers: ModifierFlags::default(),
@@ -1448,6 +1728,11 @@ impl ActionKind {
                 16 => "否则",
                 17 => "重复",
                 18 => "结束",
+                19 => "点击控件",
+                20 => "填写控件",
+                21 => "读取控件",
+                22 => "等待",
+                23 => "切换到窗口",
                 _ => "动作",
             }
         } else {
@@ -1471,6 +1756,11 @@ impl ActionKind {
                 16 => "Else",
                 17 => "Repeat",
                 18 => "End",
+                19 => "Click a control",
+                20 => "Fill in a control",
+                21 => "Read a control",
+                22 => "Wait for",
+                23 => "Switch to window",
                 _ => "Action",
             }
         }
@@ -1506,6 +1796,11 @@ impl ActionKind {
             ActionKind::Else => "ELSE",
             ActionKind::Repeat { .. } => "LOOP",
             ActionKind::End => "END",
+            ActionKind::ClickElement { .. } => "CLICK",
+            ActionKind::FillElement { .. } => "FILL",
+            ActionKind::ReadElement { .. } => "READ",
+            ActionKind::WaitFor { .. } => "WAIT",
+            ActionKind::ActivateWindow { .. } => "WIN",
         }
     }
 
@@ -1760,6 +2055,47 @@ impl ActionKind {
                 let head = if zh { "如果" } else { "If" };
                 format!("{head} {}", test.summary(zh))
             }
+            ActionKind::ClickElement { target, how, .. } => {
+                let t = target.label(zh);
+                match (how, zh) {
+                    (Press::Click, true) => format!("点击 {t}"),
+                    (Press::Double, true) => format!("双击 {t}"),
+                    (Press::Right, true) => format!("右键点击 {t}"),
+                    (Press::Click, false) => format!("Click {t}"),
+                    (Press::Double, false) => format!("Double-click {t}"),
+                    (Press::Right, false) => format!("Right-click {t}"),
+                }
+            }
+            // 填的内容不写进名字，免得出现在列表和日志里
+            ActionKind::FillElement { target, .. } => {
+                format!("{} {}", if zh { "填写" } else { "Fill in" }, target.label(zh))
+            }
+            ActionKind::ReadElement { target, var, .. } => {
+                let (t, var) = (target.label(zh), var.trim());
+                match zh {
+                    true => format!("读取 {t} 到 {var}"),
+                    false => format!("Read {t} into {var}"),
+                }
+            }
+            ActionKind::WaitFor { what, target, .. } => {
+                let t = match what.is_window() {
+                    true => target.window_label(zh),
+                    false => target.label(zh),
+                };
+                match (what, zh) {
+                    (WaitWhat::Appears, true) => format!("等 {t} 出现"),
+                    (WaitWhat::Goes, true) => format!("等 {t} 消失"),
+                    (WaitWhat::WindowOpens, true) => format!("等窗口 {t} 打开"),
+                    (WaitWhat::WindowCloses, true) => format!("等窗口 {t} 关闭"),
+                    (WaitWhat::Appears, false) => format!("Wait for {t}"),
+                    (WaitWhat::Goes, false) => format!("Wait until {t} is gone"),
+                    (WaitWhat::WindowOpens, false) => format!("Wait for window {t}"),
+                    (WaitWhat::WindowCloses, false) => format!("Wait until {t} closes"),
+                }
+            }
+            ActionKind::ActivateWindow { target, .. } => {
+                format!("{} {}", if zh { "切换到" } else { "Switch to" }, target.window_label(zh))
+            }
             ActionKind::Repeat { times } if zh => format!("重复 {times} 次"),
             ActionKind::Repeat { times } => format!("Repeat {times} times"),
             ActionKind::Else | ActionKind::End => {
@@ -1974,6 +2310,8 @@ fn sanitize_key(key: &mut Option<InputKey>) {
 pub const MAX_REPEAT: u32 = 1_000;
 /// 脚本最长限时（秒）
 pub const MAX_SCRIPT_S: u32 = 86_400;
+/// 等窗口或控件最多等多少秒。
+pub const MAX_WAIT_S: u32 = 3_600;
 const MAX_COORD: i32 = 100_000;
 const MAX_MENU_OFFSET: i32 = 10_000;
 const MAX_WINDOW_SIZE: i32 = 100_000;
@@ -2052,6 +2390,10 @@ fn clamp_action_kind(kind: &mut ActionKind) {
         }
         ActionKind::Repeat { times } => *times = (*times).min(MAX_REPEAT),
         ActionKind::RunScript { limit_s, .. } => *limit_s = (*limit_s).min(MAX_SCRIPT_S),
+        ActionKind::ClickElement { wait_s, .. }
+        | ActionKind::FillElement { wait_s, .. }
+        | ActionKind::ReadElement { wait_s, .. }
+        | ActionKind::WaitFor { limit_s: wait_s, .. } => *wait_s = (*wait_s).min(MAX_WAIT_S),
         _ => {}
     }
 }

@@ -31,11 +31,13 @@ mod pages;
 mod popup;
 mod snap_page;
 mod steps;
+mod target;
 mod text;
 mod ui;
 mod widgets;
 mod window;
 
+pub use apps::program_of;
 pub use state::load_ui_state;
 pub use window::run;
 
