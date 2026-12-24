@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::{App, Confirm, Dialog, Pick};
-use super::dialogs::RuleState;
+use super::app::{App, AppSlot, Confirm, Dialog, Pick};
+use super::dialogs::{AppPicker, RuleState};
 use super::gfx::{font, strong};
 use super::access::Role;
 use super::icons::Icon;
@@ -21,7 +21,7 @@ use crate::gesture::{arrows, Dir, MAX_STROKES};
 use crate::keys::{InputKey, ModifierFlags};
 use crate::model::{
     ActionKind, ActionNode, AppConfig, CmpOp, ConditionSpec, CornerAnchor, CursorMoveMode, ExceptionScope,
-    ModKey, ScreenModeCondition, Side, Special, Subject, Test, TouchMotion, TriState, TriggerSpec,
+    ModKey, ScreenModeCondition, Side, Special, Subject, Test, TouchMotion, TriState, TriggerSpec, UiTarget,
     MAX_CORNER_WAIT_MS, MAX_REST_S, MAX_STEP_DELAY_MS, MAX_TYPED,
 };
 use crate::{remote, touchpad};
@@ -94,7 +94,7 @@ pub enum Target {
 }
 
 /// 编辑器请应用去做的事。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
     NewRule,
     EditRule(u64),
@@ -102,6 +102,10 @@ pub enum Ask {
     Pick(Pick),
     /// 在屏幕上选取控件；真为要能点的。
     PickTarget(bool),
+    /// 找找看，把找到的框出来；为真时只找窗口。
+    FindTarget(UiTarget, bool),
+    /// 打开选软件的名单。
+    PickApp(AppSlot),
 }
 
 /// 按键序列里手动添加步骤的草稿与录制选项。
@@ -122,6 +126,10 @@ pub struct Seq {
     pub delays: bool,
     pub mouse: bool,
     pub cursor: Option<CursorMoveMode>,
+    /// 开始录制时已有几步
+    pub from: Option<usize>,
+    /// 刚才那次什么也没录到
+    pub nothing: bool,
 }
 
 pub struct Editor {
@@ -147,6 +155,8 @@ pub struct Editor {
     /// 预览用的剪贴板内容：第一次用到时读取，之后手动刷新。
     pub clip: Option<String>,
     pub asks: Vec<Ask>,
+    /// 在运行的软件，“启动程序”还没填时列出来。
+    pub(super) running: Option<AppPicker>,
 }
 
 impl Editor {
@@ -163,6 +173,8 @@ impl Editor {
             expanded: true,
             extra: Vec::new(),
             rest_s: 0,
+            pause: false,
+            folded: false,
         };
         Self {
             is_new: true,
@@ -202,9 +214,12 @@ impl Editor {
                 delays: true,
                 mouse: true,
                 cursor: None,
+                from: None,
+                nothing: false,
             },
             clip: None,
             asks: Vec::new(),
+            running: None,
         }
     }
 
@@ -424,10 +439,28 @@ impl App {
                 }
                 Ask::DeleteRule(i) => self.confirm = Some(Confirm::DeleteRule(i)),
                 Ask::Pick(p) => self.pick(p),
+                Ask::PickApp(slot) => {
+                    let p = AppPicker::open(ui.icons.wake.clone());
+                    self.dialog = Some(Dialog::Apps(p, slot));
+                }
                 Ask::PickTarget(clicking) => self.pick_target(clicking),
+                Ask::FindTarget(t, window) => self.find_target(t, window),
             }
         }
     }
+}
+
+/// 填程序名的框，右端的按钮打开选软件的名单；点了返回真。
+pub(super) fn app_box(ui: &mut Ui, r: Rect, key: &str, value: &mut String, hint: &str, zh: bool) -> bool {
+    let opt = TextOpt {
+        hint,
+        right: 32.0,
+        ..Default::default()
+    };
+    ui.text_box(key, r, value, opt);
+    let b = Rect::from_center_size(pos2(r.max.x - 17.0, r.center().y), Vec2::splat(26.0));
+    let tip = tr(zh, "选择软件", "Choose app");
+    ui.icon_button(&format!("{key}-apps"), b, Icon::Apps, false, tip).clicked
 }
 
 impl Ctx<'_> {
@@ -1074,7 +1107,14 @@ impl Ctx<'_> {
     }
 
     /// 编辑一个判断；`fixed` 时只能看变量。
-    pub(super) fn test(&self, ui: &mut Ui, rows: &mut Rows, t: &mut Test, fixed: bool) {
+    pub(super) fn test(
+        &self,
+        ui: &mut Ui,
+        rows: &mut Rows,
+        t: &mut Test,
+        asks: &mut Vec<Ask>,
+        fixed: bool,
+    ) {
         let zh = self.zh;
         if !fixed {
             let subjects = Subject::ALL.map(|s| (s, s.label(zh)));
@@ -1129,7 +1169,12 @@ impl Ctx<'_> {
             hint,
             ..Default::default()
         };
-        ui.text_box("value", r, &mut t.value, opt);
+        let app = matches!(t.subject, Subject::App | Subject::Running | Subject::Window);
+        if !app {
+            ui.text_box("value", r, &mut t.value, opt);
+        } else if app_box(ui, r, "value", &mut t.value, hint, zh) {
+            asks.push(Ask::PickApp(AppSlot::Value));
+        }
         rows.y += CTRL_H + 8.0;
     }
 
@@ -1375,7 +1420,7 @@ impl Ctx<'_> {
         rows.y = sub.y;
         if let Some(t) = &mut c.variable {
             rows.y += 4.0;
-            ui.scoped("only-if", |ui| self.test(ui, rows, t, true));
+            ui.scoped("only-if", |ui| self.test(ui, rows, t, &mut Vec::new(), true));
         }
     }
 }

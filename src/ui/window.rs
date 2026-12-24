@@ -489,7 +489,7 @@ impl Win {
                     self.ui = Some(ui);
                 }
                 Err(e) => {
-                    eprintln!("Dction: Direct2D unavailable: {e}");
+                    crate::logs::error("界面", format!("Direct2D 不可用：{e}"));
                     return;
                 }
             }
@@ -514,7 +514,7 @@ impl Win {
             Ok(Next::Idle) => {}
             Err(e) => {
                 // 绘制目标失效：下一帧重建
-                eprintln!("Dction: draw failed: {e}");
+                crate::logs::warn("界面", format!("绘制失败，重建后再试：{e}"));
                 self.ui = None;
                 return self.schedule(Some(Duration::from_millis(100)));
             }
@@ -871,7 +871,7 @@ fn pick(hwnd: HWND, p: Pick) {
     let d = rfd::FileDialog::new().set_parent(&Parent(hwnd));
     let path = match p {
         Pick::LaunchFile => d.pick_file(),
-        Pick::RuleExe => d.add_filter("Executable", &["exe"]).pick_file(),
+        Pick::RuleExe | Pick::AppFile(_) => d.add_filter("Executable", &["exe"]).pick_file(),
         Pick::TransferFile => d.add_filter("ATNSOFT Key Manager", &["kps", "dat"]).pick_file(),
         Pick::LaunchFolder | Pick::ShotFolder | Pick::RuleFolder | Pick::TransferFolder => d.pick_folder(),
     };
@@ -1233,6 +1233,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     i.mouse = Some(pos2(x as f32 / s, y as f32 / s));
                     i.clicks = clicks.unwrap_or(i.clicks);
                     i.shift = held(VK_SHIFT);
+                    i.ctrl = held(VK_CONTROL);
                     i.pressed |= down;
                     i.released |= !down;
                     i.down = down;
@@ -1316,6 +1317,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_ENDSESSION if wp != 0 => {
             with(|w| w.app.shutdown());
+            crate::logs::stop();
             return 0;
         }
         WM_DESTROY => {

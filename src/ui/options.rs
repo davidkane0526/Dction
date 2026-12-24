@@ -17,7 +17,9 @@ use crate::remote;
 use crate::updater::{self, UpdateChannel};
 use crate::win_engine::apply_startup_registry;
 
-pub(super) const FORM_W: f32 = 760.0;
+/// 每栏至少这么宽，窗口够宽时分几栏排。
+const COL_W: f32 = 510.0;
+const COL_GAP: f32 = 20.0;
 pub(super) const SAVE_BAR_H: f32 = 56.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,17 +69,19 @@ fn slider_row(
     (lo, hi, step): (f32, f32, f32),
     readout: impl Fn(f32) -> String,
 ) -> bool {
-    let right = ui.row(rows, title, desc, 232.0);
-    let r = Rect::from_min_size(pos2(right.x - 232.0, right.y - 12.0), vec2(176.0, 24.0));
+    let len = (rows.w * 0.3).clamp(176.0, 340.0);
+    let right = ui.row(rows, title, desc, len + 56.0);
+    let r = Rect::from_min_size(pos2(right.x - len - 56.0, right.y - 12.0), vec2(len, 24.0));
     let changed = ui.slider(title, r, value, lo, hi, step);
     ui.text_right(right, &readout(*value), font(12.0), ui.pal.text_muted);
     changed
 }
 
 fn delay_row(ui: &mut Ui, rows: &mut Rows, title: &str, desc: &str, value: &mut u32, max: u32) {
-    let mut right = ui.row(rows, title, desc, 296.0);
+    let len = (rows.w * 0.28).clamp(160.0, 320.0);
+    let mut right = ui.row(rows, title, desc, len + 136.0);
     ui.number(title, &mut right, value, max, " ms");
-    let r = Rect::from_min_size(pos2(right.x - 160.0, right.y - 12.0), vec2(160.0, 24.0));
+    let r = Rect::from_min_size(pos2(right.x - len, right.y - 12.0), vec2(len, 24.0));
     let mut f = *value as f32;
     if ui.slider(title, r, &mut f, 0.0, max as f32, 1.0) {
         *value = f.round() as u32;
@@ -101,23 +105,42 @@ impl App {
             pos2(area.min.x - 4.0, top),
             pos2(area.max.x + 4.0, area.max.y - bar),
         );
-        let w = area.width().min(FORM_W);
+        let full = area.width();
+        let cols = (((full + COL_GAP) / (COL_W + COL_GAP)) as usize).clamp(1, 3);
+        let w = (full - COL_GAP * (cols - 1) as f32) / cols as f32;
         self.bar = bar;
         ui.scroll("options", view, |ui, top| {
             let mut at = top + vec2(4.0, 0.0);
             if let Some(e) = self.options.error.clone() {
-                at.y += ui.banner(at, w, Note::Error, &e) + 12.0;
+                at.y += ui.banner(at, full, Note::Error, &e) + 12.0;
             }
-            at.y = self.appearance(ui, at, w, zh);
-            at.y = self.language(ui, at, w, zh);
-            at.y = self.startup(ui, at, w, zh);
-            at.y = self.recording(ui, at, w, zh);
-            at.y = self.delays(ui, at, w, zh);
-            at.y = self.remapping(ui, at, w, zh);
-            at.y = self.external(ui, at, w, zh);
-            at.y = self.backup(ui, at, w, zh);
-            at.y = self.update_group(ui, at, w, zh);
-            at.y - top.y
+            type Group = fn(&mut App, &mut Ui, Pos2, f32, bool) -> f32;
+            let groups: [Group; 9] = [
+                Self::appearance,
+                Self::language,
+                Self::startup,
+                Self::recording,
+                Self::delays,
+                Self::remapping,
+                Self::external,
+                Self::backup,
+                Self::update_group,
+            ];
+            // 按顺序切成几段，每段一栏；分法固定，展开某一项时别的组不会跳到另一栏
+            let cuts: &[usize] = match cols {
+                1 => &[9],
+                2 => &[4, 9],
+                _ => &[3, 6, 9],
+            };
+            let (mut from, mut bottom) = (0, at.y);
+            for (i, to) in cuts.iter().enumerate() {
+                let mut p = at + vec2((w + COL_GAP) * i as f32, 0.0);
+                for g in &groups[from..*to] {
+                    p.y = g(self, ui, p, w, zh);
+                }
+                (from, bottom) = (*to, bottom.max(p.y));
+            }
+            bottom - top.y
         });
         if dirty {
             let r = Rect::from_min_max(pos2(area.min.x, area.max.y - bar), area.max);

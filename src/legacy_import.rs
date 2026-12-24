@@ -1799,6 +1799,8 @@ fn apply_profiles(
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             });
             imported_actions += 1;
             profile_imported += 1;

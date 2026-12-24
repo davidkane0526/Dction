@@ -89,8 +89,9 @@ pub struct Input {
     pub right: bool,
     /// 最近一次左键按下是连击的第几下。
     pub clicks: u8,
-    /// 鼠标按下时是否按着 Shift。
+    /// 鼠标按下时是否按着 Shift、Ctrl。
     pub shift: bool,
+    pub ctrl: bool,
     pub wheel: f32,
     pub keys: Vec<KeyPress>,
     pub compose: Option<Compose>,
@@ -745,7 +746,8 @@ impl Ui {
     pub(super) fn shadow(&self, r: Rect, radius: f32) {
         // (向下偏移, 模糊的标准差, 圈数, 每圈浓度)
         let layers: [(f32, f32, usize, u8); 2] = if self.pal.dark {
-            [(1.0, 1.2, 6, 5), (8.0, 9.0, 24, 4)]
+            // 深色下黑影叠重了像一圈脏边；层级主要靠更亮的面和 `edge` 描边
+            [(1.0, 1.6, 6, 3), (6.0, 10.0, 24, 1)]
         } else {
             [(1.0, 1.2, 6, 2), (8.0, 9.0, 22, 1)]
         };
@@ -775,6 +777,11 @@ impl Ui {
             }
             self.g.pop_clip();
         }
+    }
+
+    /// 浮在上面的面板的描边。
+    pub(super) fn edge(&self, r: Rect, radius: f32) {
+        self.stroke(r, radius, 1.0, self.pal.edge());
     }
 
     pub(super) fn ring(&self, r: &Resp, rect: Rect, radius: f32) {
@@ -1028,7 +1035,7 @@ impl Ui {
 
         self.shadow(r, 10.0);
         self.fill(r, 10.0, self.pal.elevated);
-        self.stroke(r, 10.0, 1.0, self.pal.border);
+        self.edge(r, 10.0);
         let start = view.min.y - self.g.px(p.scroll);
         let outer = self.region(id((p.owner, "menu")), Role::Menu, "", r);
         self.with_clip(view, |ui| {
@@ -1752,7 +1759,7 @@ impl Ui {
         let outer = self.region(self.key("dialog"), Role::Window, title, r);
         self.shadow(r, 12.0);
         self.fill(r, 12.0, pal.elevated);
-        self.stroke(r, 12.0, 1.0, pal.border);
+        self.edge(r, 12.0);
         self.pal = pal.on_elevated();
 
         let x = r.min.x + PAD;
@@ -1893,7 +1900,7 @@ impl Ui {
         let outer = self.region(id(("toast", key)), Role::Group, "", r);
         self.shadow(r, 10.0);
         self.fill(r, 10.0, self.pal.elevated);
-        self.stroke(r, 10.0, 1.0, self.pal.border);
+        self.edge(r, 10.0);
         let y = r.center().y - t.h / 2.0;
         self.icon(ic, pos2(r.min.x + 22.0, y + 9.0), 18.0, tint);
         self.draw(t, pos2(r.min.x + 40.0, y), self.pal.text);
@@ -2080,13 +2087,13 @@ mod tests {
             let drop = |x: usize, y: usize| 200 - px[y * 800 + x][0] as i32;
             let below: Vec<i32> = (0..40).map(|i| drop(320, 350 + i)).collect();
             // 向外只减不增，没有突然的台阶，最后完全消失
-            let step = if dark { 16 } else { 5 };
+            let step = if dark { 8 } else { 5 };
             assert!(below.windows(2).all(|w| (0..=step).contains(&(w[0] - w[1]))), "{below:?}");
             assert_eq!(below[36], 0);
-            assert!(below[0] > 0 && (dark || below[0] <= 28), "{below:?}");
+            assert!(below[0] > 0 && below[0] <= if dark { 48 } else { 28 }, "{below:?}");
             // 上方明显比下方淡，8px 外几乎看不见
             assert!(drop(320, 145) * 2 < below[4], "{} {below:?}", drop(320, 145));
-            assert!(drop(320, 141) <= if dark { 8 } else { 2 });
+            assert!(drop(320, 141) <= if dark { 3 } else { 2 });
         }
     }
 

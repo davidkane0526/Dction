@@ -94,7 +94,7 @@ pub struct Node {
     /// 真正管展开的那个控件。
     pub expander: Option<Id>,
     /// 没被裁剪过的范围，用来判断文字落在哪个控件里。
-    full: Rect,
+    pub(super) full: Rect,
     layer: u8,
 }
 

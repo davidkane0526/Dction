@@ -31,7 +31,7 @@ use super::text::TextOpt;
 use super::theme::Palette;
 use super::tr;
 use super::ui::{id, vk, KeyPress, Look, Next, Ui, CTRL_H, CTRL_RADIUS};
-use crate::ask::{Question, WINDOW};
+use crate::ask::{Question, ONE_STEP, WINDOW};
 use crate::model::AskHow;
 use crate::vault::{wipe, Secret, MAX_CHARS};
 use crate::win_engine::Failure;
@@ -104,6 +104,9 @@ impl Asking {
         }
         let mut y = 50.0;
         y += ui.paragraph(pos2(PAD, y), &self.q.message, strong(15.0), pal.text, w) + 14.0;
+        if let Some(d) = self.q.detail.as_ref().filter(|d| !d.is_empty()) {
+            y += ui.paragraph(pos2(PAD, y - 6.0), d, font(12.0), pal.text_muted, w) + 8.0;
+        }
         let old = ui.now.saturating_duration_since(self.opened) > GRACE;
         match self.q.how {
             AskHow::Confirm => {
@@ -173,6 +176,12 @@ impl Asking {
         };
         if ui.button(&mut right, tr(zh, "继续", "Continue"), look, None) {
             done = Some(self.result());
+        }
+        if self.q.detail.is_some() {
+            let t = tr(zh, "只走一步", "One step");
+            if ui.button(&mut right, t, Look::Secondary, None) {
+                done = Some(Done::Answer(Some(Secret::new(ONE_STEP.into()))));
+            }
         }
         let stop = tr(zh, "停止执行", "Stop here");
         if ui.button(&mut right, stop, Look::Secondary, None) {
@@ -334,7 +343,7 @@ impl What {
             pal.elevated
         };
         ui.fill(full, RADIUS, fill);
-        ui.stroke(full, RADIUS, 1.0, pal.border);
+        ui.stroke(full, RADIUS, 1.0, pal.edge());
         match self {
             What::Ask(a) => a.show(ui, zh),
             What::Tell(t) => t.show(ui, zh),
@@ -425,7 +434,7 @@ fn create(what: What, style: Style, near: HWND, on_look: fn(Failure)) -> Option<
     let gfx = match Gfx::new() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("Dction: prompt unavailable: {e}");
+            crate::logs::error("界面", format!("询问窗口打不开：{e}"));
             return None;
         }
     };
@@ -568,7 +577,7 @@ impl Win {
             match r {
                 Ok(n) => next = n,
                 Err(e) => {
-                    eprintln!("Dction: prompt draw failed: {e}");
+                    crate::logs::error("界面", format!("询问窗口绘制失败：{e}"));
                     return Some(Done::Close);
                 }
             }
@@ -876,6 +885,29 @@ mod tests {
         assert!(a.text.is_empty());
     }
 
+    /// 停在断点时三个按钮都放得下，“只走一步”有自己的回答。
+    #[test]
+    fn a_breakpoint_offers_one_step() {
+        let mut u = testing::ui();
+        u.acc.on = true;
+        let mut q = question(AskHow::Confirm);
+        q.message = "接下来是第 2/5 步：打开网页".into();
+        q.detail = Some("城市 = 东京\n单号 = 20261225".into());
+        let mut a = Asking::new(q);
+        frame(&mut a, &mut u);
+        let t = u.tree();
+        let find = |name: &str| t.nodes.iter().find(|n| n.name == name).unwrap().rect;
+        assert!(find("停止执行").min.x > PAD);
+        let c = find("只走一步").center();
+        u.input.mouse = Some(c);
+        (u.input.down, u.input.pressed, u.input.clicks) = (true, true, 1);
+        frame(&mut a, &mut u);
+        u.input = Default::default();
+        u.input.mouse = Some(c);
+        u.input.released = true;
+        assert_eq!(text(frame(&mut a, &mut u)).as_deref(), Some(ONE_STEP));
+    }
+
     #[test]
     fn early_enter_does_not_confirm() {
         let mut u = testing::ui();
@@ -911,7 +943,6 @@ mod tests {
             material: Default::default(),
             zh: true,
         };
-        let before = unsafe { GetForegroundWindow() };
         let q = question(AskHow::Secret);
         let hwnd = create(
             What::Ask(Asking::new(q.clone())),
@@ -950,7 +981,6 @@ mod tests {
         unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0) };
         assert_eq!(q.wait(&stop).err(), Some(crate::ask::Miss::Cancelled));
 
-        eprintln!("s6");
         static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let f = Failure {
             node: 7,
@@ -972,7 +1002,6 @@ mod tests {
         })
         .unwrap();
         let lp = (at.x as isize) | ((at.y as isize) << 16);
-        eprintln!("s7");
         for m in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
             unsafe { SendMessageW(hwnd, m, 0, lp) };
         }
@@ -984,7 +1013,6 @@ mod tests {
         // 建过窗口的线程退出时，系统的清理会一直等下去；软件里小窗都在主线程上，没有这一步
         println!("live_window ok");
         std::process::exit(0);
-        eprintln!("end");
     }
 
     /// 把几种小窗画成图片，目录由环境变量给出。

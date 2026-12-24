@@ -17,6 +17,7 @@ use crate::ask::{self, Question};
 use crate::flow::{self, say, Next, Walk};
 use crate::gesture::{Dir, Recognizer};
 use crate::keys::{extended_matches, InputKey, ModifierFlags};
+use crate::logs;
 use crate::model::{
     ActionKind, ActionNode, AppConfig, AppOptions, AskHow, ConditionSpec, CornerAnchor, CursorMoveMode,
     ExceptionEntry, ExceptionMode, ExceptionScope, ExtClipboardOp, ImageFormatKind, KmControlKind,
@@ -215,6 +216,11 @@ impl EngineState {
     }
 
     pub fn push_log(&mut self, msg: String) {
+        self.push_line(logs::Level::Info, msg);
+    }
+
+    pub fn push_line(&mut self, level: logs::Level, msg: String) {
+        logs::add(level, "引擎", without_seen(&msg));
         let ts = chrono::Local::now().format("%H:%M:%S");
         let line = format!("[{ts}] {msg}");
         self.recent_logs.push_front(line.clone());
@@ -725,6 +731,7 @@ fn collect_candidates(
 }
 
 fn build_snapshot(cfg: &AppConfig) -> ConfigSnapshot {
+    flow::set_params(&cfg.params);
     let mut candidates = Vec::new();
     let mut specials = Vec::new();
     if !cfg.profiles.is_empty() {
@@ -912,7 +919,7 @@ struct ReplayEvent {
 }
 
 enum JobKind {
-    Action(Arc<ActionNode>),
+    Action(Arc<ActionNode>, Option<Part>),
     Replay(Vec<ReplayEvent>),
     Held(ReplayEvent),
     InjectCombo {
@@ -1075,6 +1082,16 @@ impl Shared {
 
     /// 入队动作（去抖/限流）。返回是否接受。`by_hand`：在界面里点的，不受间隔限制。
     fn enqueue_action(self: &Arc<Self>, node: Arc<ActionNode>, by_hand: bool) -> bool {
+        self.enqueue_part(node, None, by_hand)
+    }
+
+    /// `part` 不为空时只执行这几步。
+    fn enqueue_part(
+        self: &Arc<Self>,
+        node: Arc<ActionNode>,
+        part: Option<Part>,
+        by_hand: bool,
+    ) -> bool {
         self.shutdown_requested.store(false, Ordering::SeqCst);
         {
             let mut inner = match self.dispatch.lock() {
@@ -1084,7 +1101,7 @@ impl Shared {
             let queued_actions = inner
                 .queue
                 .iter()
-                .filter(|j| matches!(j.kind, JobKind::Action(_)))
+                .filter(|j| matches!(j.kind, JobKind::Action(..)))
                 .count();
             if queued_actions >= MAX_QUEUED_ACTIONS {
                 drop(inner);
@@ -1111,13 +1128,13 @@ impl Shared {
             if let Some(t) = inner.rest.get(&node.id).filter(|_| node.rest_s > 0 && !by_hand) {
                 let left = (*t - now).as_secs() + 1;
                 drop(inner);
-                self.log_try(format!("{}: 刚执行过，{left} 秒后才会再次执行", node.name));
+                self.log_try(format!("{}: 刚执行过，{left} 秒后才会再次执行", log_title(&node)));
                 return false;
             }
             let id = Self::next_job_id(&mut inner);
             inner.queue.push_back(Job {
                 id,
-                kind: JobKind::Action(node.clone()),
+                kind: JobKind::Action(node.clone(), part),
                 stop: Arc::new(AtomicBool::new(false)),
                 node_id: Some(node.id),
                 gate: false,
@@ -1196,7 +1213,7 @@ impl Shared {
             r.stop.store(true, Ordering::SeqCst);
         }
         inner.queue.retain(|j| {
-            if matches!(j.kind, JobKind::Action(_)) {
+            if matches!(j.kind, JobKind::Action(..)) {
                 j.stop.store(true, Ordering::SeqCst);
                 false
             } else {
@@ -1518,9 +1535,10 @@ fn run_job(shared: &Arc<Shared>, job: Job) {
         let job_id = job.id;
         let mut rest = None;
         match job.kind {
-            JobKind::Action(node) => {
-                execute_action_node(&node, &shared.state, &job.stop);
-                rest = (node.rest_s > 0).then_some((node.id, node.rest_s));
+            JobKind::Action(node, part) => {
+                let whole = part.is_none();
+                execute_part(&node, part, &shared.state, &job.stop);
+                rest = (node.rest_s > 0 && whole).then_some((node.id, node.rest_s));
             }
             JobKind::Replay(events) => {
                 for ev in &events {
@@ -1627,7 +1645,7 @@ impl KeyManagerEngine {
                         if let Ok(mut st) = shared.state.lock() {
                             st.hook_active = false;
                             st.hook_error = Some("钩子线程异常退出".into());
-                            st.push_log("钩子线程异常退出，已停止".into());
+                            st.push_line(logs::Level::Error, "钩子线程异常退出，已停止".into());
                             st.notify_ui();
                         }
                     }
@@ -1682,13 +1700,20 @@ impl KeyManagerEngine {
     }
 
     /// 在界面里点“立即执行”：明确要执行，不受间隔限制。
-    pub fn run_by_hand(&self, node: ActionNode) {
+    /// 返回假表示它还在执行，这次没有开始。
+    pub fn run_by_hand(&self, node: ActionNode) -> bool {
         let alone = matches!(node.kind, ActionKind::KeyManagerControl { .. }) && node.extra.is_empty();
         if alone {
             self.execute_node_async(node);
+            true
         } else {
-            self.shared.enqueue_action(Arc::new(node), true);
+            self.shared.enqueue_action(Arc::new(node), true)
         }
+    }
+
+    /// 只执行其中几步，用来试。
+    pub fn run_part(&self, node: ActionNode, part: Part) -> bool {
+        self.shared.enqueue_part(Arc::new(node), Some(part), true)
     }
 
     /// 处理命令行或网址送来的要求。
@@ -1828,6 +1853,53 @@ fn log_to_state(state: &Arc<Mutex<EngineState>>, msg: String) {
 // 动作执行（工作线程；全部动作类型）
 // ---------------------------------------------------------------------------
 
+/// 写进日志的动作名：不带要输入的文字、变量值、脚本和网址参数。
+fn log_name(kind: &ActionKind) -> String {
+    let bare = || ActionKind::type_name_by_index(kind.type_index(), true).to_owned();
+    match kind {
+        ActionKind::TypeText { .. }
+        | ActionKind::PasteText { .. }
+        | ActionKind::RunScript { .. }
+        | ActionKind::CreateEmail { .. } => bare(),
+        ActionKind::SetVariable { name, .. } => format!("{} {}", bare(), name.trim()),
+        ActionKind::OpenWebPage { url, .. } => format!("{} {}", bare(), without_query(url)),
+        _ => kind.auto_name(&[], true),
+    }
+}
+
+/// 触发器的名字；自动生成的可能带着内容，换成 `log_name`。
+fn log_title(node: &ActionNode) -> String {
+    match node.auto_name {
+        true => log_name(&node.kind),
+        false => node.name.clone(),
+    }
+}
+
+/// 网址问号后面常带着登录凭据之类的东西。
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or("")
+}
+
+/// 失败原因里“现在是什么”的开头。
+const SEEN: [&str; 2] = ["，现在是“", "; it is now “"];
+
+/// 从别的程序读到的文字只在界面里提示，不写进日志。
+fn without_seen(msg: &str) -> String {
+    let cut = SEEN.iter().find_map(|s| Some((msg.find(s)?, msg.rfind('”')?)));
+    match cut {
+        Some((a, b)) if a < b => format!("{}{}", &msg[..a], &msg[b + '”'.len_utf8()..]),
+        _ => msg.to_owned(),
+    }
+}
+
+/// 只执行其中几步。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub steps: Vec<usize>,
+    /// 每一步都先停下来问
+    pub walk: bool,
+}
+
 /// 执行单个动作节点（在工作线程中运行）。
 /// `stop` 是该动作独立的停止标志：置位后 PasteText 不再发 Ctrl+V、
 /// KeySequence/TypeText 释放已按下的合成修饰键后退出。
@@ -1836,10 +1908,20 @@ pub fn execute_action_node(
     state: &Arc<Mutex<EngineState>>,
     stop: &Arc<AtomicBool>,
 ) {
+    execute_part(node, None, state, stop);
+}
+
+fn execute_part(
+    node: &ActionNode,
+    part: Option<Part>,
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+) {
     let secret = |k: &ActionKind| k.secret_text().is_some_and(|t| !secrets_in(t).is_empty());
     let mut kinds = vec![&node.kind];
     kinds.extend(node.extra.iter().map(|s| &s.kind));
-    if kinds.len() == 1 && !node.kind.is_flow() && !node.kind.is_step() && !secret(&node.kind) {
+    let plain = !node.pause && !part.as_ref().is_some_and(|p| p.walk);
+    if kinds.len() == 1 && plain && !node.kind.is_flow() && !node.kind.is_step() && !secret(&node.kind) {
         return execute_single(node, state, stop);
     }
     // 问到的保密内容只在这一次执行里有效
@@ -1850,19 +1932,31 @@ pub fn execute_action_node(
             st.notify_ui();
         }
     };
-    let preflight = preflight(node, &kinds);
-    let ended = preflight.clone().and_then(|()| run_steps(node, &kinds, state, stop, &mark));
+    let off = |i: usize| {
+        part.as_ref().is_some_and(|p| !p.steps.contains(&i))
+            || i.checked_sub(1).is_some_and(|i| node.extra[i].disabled && part.as_ref().is_none_or(|p| p.steps.len() > 1))
+    };
+    let preflight = preflight(&kinds, &off);
+    // 点名只执行一步时不必再停下来问
+    let hold = match &part {
+        Some(p) if p.walk => Hold::Each,
+        Some(p) if p.steps.len() == 1 => Hold::Never,
+        _ => Hold::Marked,
+    };
+    let ended = preflight.clone().and_then(|()| run_steps(node, &kinds, &off, hold, state, stop, &mark));
     mark(None);
     let Err((step, end)) = ended else { return };
-    let name = kinds[step].auto_name(&[], true);
+    let name = log_name(kinds[step]);
     let Halt::Failed(why) = end else {
         if end == Halt::Cancelled {
             log_to_state(state, format!("{name}: 已取消，后面的动作不再执行"));
         }
         return;
     };
-    log_to_state(state, format!("{name}: {why}，后面的动作不再执行"));
     if let Ok(mut st) = state.lock() {
+        let at = format!("第 {}/{} 步", step + 1, kinds.len());
+        let msg = format!("“{}”{at} {name}: {why}，后面的动作不再执行", log_title(node));
+        st.push_line(logs::Level::Error, msg);
         let zh = st.config.language == UiLanguage::Chinese;
         st.push_ui_event(EngineUiEvent::Failed(Failure {
             node: node.id,
@@ -1886,10 +1980,10 @@ enum Halt {
 }
 
 /// 动手之前先看一遍，缺东西就一步也不做，免得停在半路上。
-fn preflight(node: &ActionNode, kinds: &[&ActionKind]) -> Result<(), (usize, Halt)> {
+fn preflight(kinds: &[&ActionKind], off: &dyn Fn(usize) -> bool) -> Result<(), (usize, Halt)> {
     let mut asked = HashSet::new();
     for (i, kind) in kinds.iter().enumerate() {
-        if i > 0 && node.extra[i - 1].disabled {
+        if off(i) {
             continue;
         }
         if kind.is_step() && kind.is_incomplete() {
@@ -1910,6 +2004,8 @@ fn preflight(node: &ActionNode, kinds: &[&ActionKind]) -> Result<(), (usize, Hal
 fn run_steps(
     node: &ActionNode,
     kinds: &[&ActionKind],
+    off: &dyn Fn(usize) -> bool,
+    mut hold: Hold,
     state: &Arc<Mutex<EngineState>>,
     stop: &Arc<AtomicBool>,
     mark: &dyn Fn(Option<usize>),
@@ -1917,11 +2013,15 @@ fn run_steps(
     let step = |i: usize| i.checked_sub(1).map(|i| &node.extra[i]);
     let mut walk = Walk::new(kinds);
     loop {
-        let next = walk.next(|i| step(i).is_some_and(|s| s.disabled));
+        let next = walk.next(off);
         let (Next::Run(i) | Next::Ask(i)) = next else {
             return Ok(());
         };
         mark(Some(i));
+        let marked = step(i).map_or(node.pause, |s| s.pause);
+        if hold == Hold::Each || marked && hold == Hold::Marked {
+            hold = pause_at(node, kinds, i, state, stop).map_err(|e| (i, e))?;
+        }
         let delay = step(i).map_or(0, |s| s.delay_ms) as u64;
         if delay > 0 {
             keep_replaying(state, || sleep_interruptible(delay, stop));
@@ -1929,6 +2029,7 @@ fn run_steps(
         if i > 0 && stop.load(Ordering::SeqCst) {
             return Err((i, Halt::Stopped));
         }
+        let began = Instant::now();
         match kinds[i] {
             ActionKind::If { test } => {
                 let yes = test_holds(test, state, stop);
@@ -1956,7 +2057,75 @@ fn run_steps(
                 execute_single(&next, state, stop);
             }
         }
+        if kinds[i].is_step() || kinds.len() > 1 {
+            let ms = began.elapsed().as_millis();
+            log_to_state(state, format!("第 {}/{} 步做完，用时 {ms} 毫秒", i + 1, kinds.len()));
+        }
     }
+}
+
+/// 走到哪些步骤要先停下来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Never,
+    /// 设了断点的
+    Marked,
+    /// 每一步
+    Each,
+}
+
+/// 停在断点上等用户决定，返回接下来怎么停。
+fn pause_at(
+    node: &ActionNode,
+    kinds: &[&ActionKind],
+    i: usize,
+    state: &Arc<Mutex<EngineState>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Hold, Halt> {
+    let zh = state.lock().map(|s| s.config.language == UiLanguage::Chinese).unwrap_or(true);
+    let name = kinds[i].auto_name(&[], zh);
+    let at = format!("{}/{}", i + 1, kinds.len());
+    let text = match zh {
+        true => format!("接下来是第 {at} 步：{name}"),
+        false => format!("Next is step {at}: {name}"),
+    };
+    let front = win_impl::front_window();
+    let mut q = Question::new(node.name.clone(), AskHow::Confirm, text, PAUSE_LIMIT, front);
+    q.detail = Some(shown_vars());
+    let Ok(mut st) = state.lock() else {
+        return Err(Halt::Stopped);
+    };
+    st.push_log(format!("停在断点：第 {at} 步 {}", log_name(kinds[i])));
+    st.push_ui_event(EngineUiEvent::Ask(q.clone()));
+    drop(st);
+    let answer = keep_replaying(state, || q.wait(stop)).map_err(|m| match m {
+        ask::Miss::Stopped => Halt::Stopped,
+        _ => Halt::Cancelled,
+    })?;
+    win_impl::return_to(front);
+    Ok(if *answer == *ask::ONE_STEP { Hold::Each } else { Hold::Marked })
+}
+
+/// 停下来最多等这么久。
+const PAUSE_LIMIT: Duration = Duration::from_secs(3600);
+
+/// 停在断点时给用户看的变量，太多太长就省略。
+fn shown_vars() -> String {
+    const ROWS: usize = 8;
+    let all = flow::set_vars();
+    let mut out: Vec<String> = Vec::new();
+    for (k, v) in all.iter().take(ROWS) {
+        let line = v.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut short: String = line.chars().take(40).collect();
+        if short.len() < line.len() {
+            short.push('…');
+        }
+        out.push(format!("{k} = {short}"));
+    }
+    if all.len() > ROWS {
+        out.push("…".into());
+    }
+    out.join("\n")
 }
 
 /// 弹出小窗问用户，答案存进变量；保密的只记到这次执行完。
@@ -2050,7 +2219,7 @@ fn check(
     }
     let now = match flow::found(t, &System) {
         Some(s) if s.is_empty() => say("，现在是空的", "; it is empty now"),
-        Some(s) => format!("{}“{s}”", say("，现在是", "; it is now ")),
+        Some(s) => format!("{}{s}”", say(SEEN[0], SEEN[1])),
         None if t.subject == Subject::ElementText => say("，没有读到文字", "; no text was found"),
         None => String::new(),
     };
@@ -2100,6 +2269,12 @@ fn on_screen(
                     let backup = opts.restore_clipboard.then(get_clipboard_text).flatten();
                     paste_text(&text, PasteFormat::PlainText, backup, &opts, state, stop);
                 }
+                if !text.trim().is_empty() && !stop.load(Ordering::SeqCst) && element::still_empty(target) {
+                    if let Ok(mut st) = state.lock() {
+                        let msg = format!("{name}: 填写后读回来还是空的，可能没写进去");
+                        st.push_line(logs::Level::Warn, msg);
+                    }
+                }
             }
             (r, go_on)
         }
@@ -2127,7 +2302,9 @@ fn on_screen(
     if !*go_on {
         return Err(Halt::Failed(why));
     }
-    log_to_state(state, format!("{name}: {why}"));
+    if let Ok(mut st) = state.lock() {
+        st.push_line(logs::Level::Warn, format!("{name}: {why}，按设置继续"));
+    }
     Ok(())
 }
 
@@ -2260,7 +2437,7 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
     };
     let profile_count = profile_names.len();
 
-    log_to_state(state, format!("执行动作: {}", node.name));
+    log_to_state(state, format!("执行动作: {}", log_title(node)));
 
     match &node.kind {
         ActionKind::PopupMenu {
@@ -2516,7 +2693,7 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
                 exp_url = format!("https://{exp_url}");
             }
             if !exp_url.is_empty() && !shell_execute(&exp_url, "", show_mode.to_win32_sw()) {
-                log_to_state(state, format!("打开网页失败: {exp_url}"));
+                log_to_state(state, format!("打开网页失败: {}", without_query(&exp_url)));
             }
         }
         ActionKind::CreateEmail {
@@ -3421,7 +3598,7 @@ mod win_impl {
                 st.hook_error = Some(format!("创建全局钩子失败 (GetLastError={:?})", unsafe {
                     GetLastError()
                 }));
-                st.push_log("创建全局键盘或鼠标钩子失败".into());
+                st.push_line(logs::Level::Error, "创建全局键盘或鼠标钩子失败".into());
                 st.notify_ui();
             } else {
                 st.hook_active = true;
@@ -4435,7 +4612,7 @@ mod win_impl {
 
         // 4. 松开事件
         if !is_down {
-            return handle_key_up(shared, &snapshot, &mode, key, extended, injected, pos);
+            return handle_key_up(shared, &snapshot, &mode, key, extended, pos);
         }
 
         // 5. 捕获模式（合成输入不参与捕获，避免被其它程序误绑）
@@ -4448,12 +4625,9 @@ mod win_impl {
             }
         }
 
-        // 6. 录制模式（不录合成输入；停止键优先）
+        // 6. 录制模式（停止键优先）。别的程序模拟的按键也录，自己发出的进不到这里
         if let Some(m) = &mode {
             if m.record.active {
-                if injected {
-                    return false;
-                }
                 if let InputKey::VirtualKey(vk) = key {
                     if !is_repeat && vk == m.record_stop_vk {
                         if let Ok(mut st) = shared.state.try_lock() {
@@ -4691,7 +4865,6 @@ mod win_impl {
         mode: &Option<ModeSnapshot>,
         key: InputKey,
         extended: bool,
-        injected: bool,
         pos: (i32, i32),
     ) -> bool {
         let drawn = {
@@ -4753,7 +4926,7 @@ mod win_impl {
 
         // 录制中的松开（只录按下时录过的键，避免孤儿 up 步骤）
         if let Some(m) = mode {
-            if m.record.active && !injected {
+            if m.record.active {
                 let was_recorded = {
                     let mut tr = lock_tracker(shared);
                     let hit = tr.recorded_down.remove(&key);
@@ -7056,7 +7229,7 @@ mod win_impl {
             q.queue
                 .drain(..)
                 .map(|j| match j.kind {
-                    JobKind::Action(n) => n.id.to_string(),
+                    JobKind::Action(n, _) => n.id.to_string(),
                     JobKind::Replay(ev) => format!("replay{}", ev.len()),
                     _ => "other".into(),
                 })
@@ -7567,6 +7740,8 @@ mod tests {
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             }),
             trigger_key: trigger.key.unwrap(),
             modifiers: trigger.modifiers,
@@ -7676,6 +7851,7 @@ mod tests {
             disabled,
             delay_ms,
             kind: ActionKind::default_for_index(i),
+            ..Default::default()
         };
         let mut st = EngineState::new(AppConfig::default());
         st.config.profiles.clear();
@@ -7798,6 +7974,88 @@ mod tests {
         }
         assert!(state.lock().unwrap().progress.is_none());
         (logs, failed)
+    }
+
+    #[test]
+    fn only_the_chosen_part_runs() {
+        let node = ActionNode {
+            kind: set_step("part_a", "1").kind,
+            extra: vec![
+                set_step("part_b", "1"),
+                crate::model::ActionStep { disabled: true, ..set_step("part_c", "1") },
+                set_step("part_d", "1"),
+            ],
+            ..Default::default()
+        };
+        let part = |s: &[usize]| Some(Part { steps: s.to_vec(), walk: false });
+        let run = |part| {
+            let vars = ["part_a", "part_b", "part_c", "part_d"];
+            vars.iter().for_each(|v| assert!(flow::set_var(v, "")));
+            let state = Arc::new(Mutex::new(EngineState::new(AppConfig::default())));
+            execute_part(&node, part, &state, &Arc::new(AtomicBool::new(false)));
+            vars.map(flow::var).concat().len() * 10
+                + vars.iter().position(|v| flow::var(v) == "1").unwrap_or(9)
+        };
+        // 十位是执行了几步，个位是从哪一步开始
+        assert_eq!(run(None), 30);
+        assert_eq!(run(part(&[1])), 11);
+        assert_eq!(run(part(&[1, 2, 3])), 21);
+        // 中间可以隔着没选的
+        assert_eq!(run(part(&[0, 3])), 20);
+        // 单独点名执行一个停用的步骤，就执行它
+        assert_eq!(run(part(&[2])), 12);
+    }
+
+    /// 断点处停下来：只走一步、继续、停止各是什么结果。
+    #[test]
+    fn breakpoints_stop_and_step() {
+        let mark = |s: crate::model::ActionStep| crate::model::ActionStep { pause: true, ..s };
+        let node = ActionNode {
+            kind: set_step("bp_a", "1").kind,
+            extra: vec![mark(set_step("bp_b", "1")), set_step("bp_c", "1"), mark(set_step("bp_d", "1"))],
+            ..Default::default()
+        };
+        // 依次回答，空是停止；返回问了几次、做了哪些
+        let run = |walk: bool, answers: &[Option<&str>]| {
+            let vars = ["bp_a", "bp_b", "bp_c", "bp_d"];
+            vars.iter().for_each(|v| assert!(flow::set_var(v, "")));
+            let state = Arc::new(Mutex::new(EngineState::new(AppConfig::default())));
+            let part = walk.then(|| Part { steps: (0..4).collect(), walk });
+            let (s, n) = (state.clone(), node.clone());
+            let work = std::thread::spawn(move || {
+                execute_part(&n, part, &s, &Arc::new(AtomicBool::new(false)));
+            });
+            let (mut asked, mut answers) = (0, answers.iter());
+            while !work.is_finished() {
+                let events: Vec<_> = state.lock().unwrap().ui_events.drain(..).collect();
+                for e in events {
+                    if let EngineUiEvent::Ask(q) = e {
+                        asked += 1;
+                        assert!(q.detail.is_some());
+                        let a = answers.next().copied().flatten();
+                        q.answer(a.map(|a| crate::vault::Secret::new(a.into())));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            work.join().unwrap();
+            (asked, vars.map(flow::var).concat().len())
+        };
+        assert_eq!(run(false, &[Some(""), Some("")]), (2, 4));
+        assert_eq!(run(false, &[None]), (1, 1));
+        assert_eq!(run(false, &[Some(ask::ONE_STEP), Some(""), Some("")]), (3, 4));
+        assert_eq!(run(true, &[Some(ask::ONE_STEP), None]), (2, 1));
+    }
+
+    #[test]
+    fn logs_leave_out_what_was_typed_or_read() {
+        let text = ActionKind::TypeText { text: "我的地址".into() };
+        assert!(!log_name(&text).contains("地址"));
+        let node = ActionNode { name: text.auto_name(&[], true), kind: text, ..Default::default() };
+        assert!(node.name.contains("地址") && !log_title(&node).contains("地址"));
+        let why = format!("第 2/3 步 核对: 没有通过{}机密”，后面的动作不再执行", SEEN[0]);
+        assert_eq!(without_seen(&why), "第 2/3 步 核对: 没有通过，后面的动作不再执行");
+        assert_eq!(without_query("https://a.b/c?token=1"), "https://a.b/c");
     }
 
     #[test]

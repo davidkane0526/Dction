@@ -18,14 +18,17 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_Programs, IShellItemImageFactory, IShellLinkW,
-    SHCreateItemFromParsingName, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SIIGBF_ICONONLY,
+    BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_CommonPrograms, FOLDERID_Programs,
+    IEnumShellItems, IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
+    SHGetKnownFolderItem, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SIGDN,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, SearchPathW, VerQueryValueW,
 };
+use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
@@ -40,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::app::Wake;
 use super::gfx::Gfx;
 use super::icons::Icon;
-use crate::model::{ExceptionEntry, ExceptionRule};
+use crate::model::{ExceptionEntry, ExceptionRule, APPS_FOLDER};
 
 /// 列表项前的图：线性图标，或某个程序的图标（读不到时用后面的线性图标）。
 #[derive(Clone, Copy)]
@@ -194,6 +197,7 @@ unsafe fn pixels(bmp: HBITMAP, px: u32) -> Option<Vec<u8>> {
         return None;
     }
     premultiply(&mut out);
+    tone_white(&mut out);
     Some(out)
 }
 
@@ -214,6 +218,23 @@ fn premultiply(px: &mut [u8]) {
     }
 }
 
+/// 有些商店应用的图标是纯白的，浅色背景上看不见；压成深浅色上都看得清的灰。
+fn tone_white(px: &mut [u8]) {
+    // 半透明的边缘预乘后有取整误差，放宽几级
+    let white = |p: &[u8]| {
+        p[..3]
+            .iter()
+            .all(|c| (*c as u32 + 4) * 100 >= p[3] as u32 * 92)
+    };
+    if px.chunks_exact(4).all(white) {
+        for p in px.chunks_exact_mut(4) {
+            for c in &mut p[..3] {
+                *c = (*c as u32 * 55 / 100) as u8;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 找到程序
 
 fn wide(s: &str) -> Vec<u16> {
@@ -223,6 +244,10 @@ fn wide(s: &str) -> Vec<u16> {
 /// 规则里可能只有文件名，或者程序升级后换了目录。
 fn locate(path: &str) -> Option<PathBuf> {
     let path = path.trim().trim_matches('"');
+    // 商店应用没有能直接用的文件，系统认这种写法
+    if path.starts_with(APPS_FOLDER) {
+        return Some(path.into());
+    }
     if path.contains('\\') && Path::new(path).exists() {
         return Some(path.into());
     }
@@ -295,21 +320,29 @@ pub struct AppInfo {
     pub name: String,
     /// 图标与说明用的程序路径。
     pub path: String,
-    /// 选中后加进规则的条目。
-    pub entry: ExceptionEntry,
+    /// 加进规则的条目；没在运行的商店应用不知道是哪个程序，加不了。
+    pub entry: Option<ExceptionEntry>,
+    /// “启动程序”用的写法。
+    pub launch: String,
     pub running: bool,
 }
 
 impl AppInfo {
     pub fn matches(&self, q: &str) -> bool {
-        let file = self.path.rsplit('\\').next().unwrap_or("");
+        let file = self.file().unwrap_or("");
         let hay = format!("{} {file}", self.name).to_lowercase();
         q.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+    }
+    /// 程序的文件名，用来认窗口；不知道时为空。
+    pub fn file(&self) -> Option<&str> {
+        self.entry.as_ref()?;
+        self.path.rsplit('\\').next().filter(|n| !n.is_empty())
     }
 }
 
 /// 在后台列出软件：先是在运行的，再是已安装的。每一批送来完整的名单。
-pub fn list(wake: Option<Wake>) -> Receiver<Vec<AppInfo>> {
+/// `installed` 为假时只要在运行的。
+pub fn list(wake: Option<Wake>, installed: bool) -> Receiver<Vec<AppInfo>> {
     let (tx, rx) = channel();
     let work = move |wake: Option<Wake>| {
         let _com = Com::new();
@@ -317,6 +350,9 @@ pub fn list(wake: Option<Wake>) -> Receiver<Vec<AppInfo>> {
         let _ = tx.send(all.clone());
         if let Some(w) = &wake {
             w();
+        }
+        if !installed {
+            return;
         }
         add_installed(&mut all);
         let _ = tx.send(all);
@@ -337,6 +373,8 @@ struct Window {
     exe: String,
     /// 商店应用的窗口都属于同一个系统进程，内容在它的子窗口里。
     hosted: Option<String>,
+    /// 商店应用的编号，启动时用。
+    store: Option<String>,
 }
 
 /// 任务栏上会出现的那些窗口。
@@ -389,7 +427,13 @@ unsafe fn describe(hwnd: HWND) -> Option<Window> {
         .ends_with("\\applicationframehost.exe")
         .then(|| guest(hwnd, pid))
         .flatten();
-    Some(Window { title, exe, hosted })
+    let store = store_id(hosted.unwrap_or(pid));
+    Some(Window {
+        title,
+        exe,
+        hosted: hosted.and_then(exe_of),
+        store,
+    })
 }
 
 /// 窗口属于哪个程序；商店应用取框里面真正的那个。
@@ -398,7 +442,7 @@ pub fn program_of(hwnd: HWND) -> Option<String> {
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     let exe = exe_of(pid)?;
     if exe.to_lowercase().ends_with("\\applicationframehost.exe") {
-        return unsafe { guest(hwnd, pid) }.or(Some(exe));
+        return unsafe { guest(hwnd, pid) }.and_then(exe_of).or(Some(exe));
     }
     Some(exe)
 }
@@ -417,8 +461,23 @@ fn exe_of(pid: u32) -> Option<String> {
     }
 }
 
-/// 系统窗口框里真正的商店应用。
-unsafe fn guest(hwnd: HWND, frame: u32) -> Option<String> {
+/// 商店应用的编号；普通程序没有。
+fn store_id(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        let ok = GetApplicationUserModelId(h, &mut n, buf.as_mut_ptr()) == 0;
+        CloseHandle(h);
+        ok.then(|| until_nul(&buf)).filter(|s| s.contains('!'))
+    }
+}
+
+/// 系统窗口框里真正的商店应用，返回进程号。
+unsafe fn guest(hwnd: HWND, frame: u32) -> Option<u32> {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> i32 {
         let out = &mut *(lp as *mut (u32, u32));
         let mut pid = 0;
@@ -431,7 +490,7 @@ unsafe fn guest(hwnd: HWND, frame: u32) -> Option<String> {
     }
     let mut found = (frame, 0u32);
     EnumChildWindows(hwnd, Some(each), (&mut found as *mut (u32, u32)) as LPARAM);
-    (found.1 != 0).then(|| exe_of(found.1)).flatten()
+    (found.1 != 0).then_some(found.1)
 }
 
 fn running() -> Vec<AppInfo> {
@@ -448,10 +507,14 @@ fn running() -> Vec<AppInfo> {
                 let name = display_name(&w.exe);
                 (name, w.exe.clone(), ExceptionEntry::ExePath(w.exe))
             };
+            let launch = w
+                .store
+                .map_or(path.clone(), |s| format!("{APPS_FOLDER}{s}"));
             seen.insert(path.to_lowercase()).then_some(AppInfo {
                 name,
                 path,
-                entry,
+                entry: Some(entry),
+                launch,
                 running: true,
             })
         })
@@ -535,13 +598,60 @@ fn add_installed(all: &mut Vec<AppInfo>) {
         if !skip && Path::new(&path).exists() && seen.insert(low) {
             all.push(AppInfo {
                 name,
-                entry: ExceptionEntry::ExePath(path.clone()),
+                entry: Some(ExceptionEntry::ExePath(path.clone())),
+                launch: path.clone(),
                 path,
                 running: false,
             });
         }
     }
+    add_store(all);
     sort(all);
+}
+
+/// 商店应用不在开始菜单的文件夹里，要问系统。
+fn add_store(all: &mut Vec<AppInfo>) {
+    let mut seen: HashSet<String> = all.iter().map(|a| a.launch.to_lowercase()).collect();
+    let text = |i: &IShellItem, how: SIGDN| unsafe {
+        let p = i.GetDisplayName(how).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast()));
+        s
+    };
+    unsafe {
+        let folder: windows::core::Result<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None);
+        let Ok(folder) = folder else { return };
+        let items: windows::core::Result<IEnumShellItems> =
+            folder.BindToHandler(None, &BHID_EnumItems);
+        let Ok(items) = items else { return };
+        loop {
+            let mut one = [None];
+            if items.Next(&mut one, None).is_err() {
+                return;
+            }
+            let [Some(item)] = one else { return };
+            let Some(store) = text(&item, SIGDN_PARENTRELATIVEPARSING).filter(|s| s.contains('!'))
+            else {
+                continue;
+            };
+            let Some(name) = text(&item, SIGDN_NORMALDISPLAY)
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("ms-resource:"))
+            else {
+                continue;
+            };
+            let launch = format!("{APPS_FOLDER}{store}");
+            if seen.insert(launch.to_lowercase()) {
+                all.push(AppInfo {
+                    name,
+                    path: launch.clone(),
+                    entry: None,
+                    launch,
+                    running: false,
+                });
+            }
+        }
+    }
 }
 
 fn collect_links(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -605,13 +715,36 @@ mod tests {
     }
 
     #[test]
+    fn white_icons_get_a_visible_tone() {
+        let mut px = vec![
+            255, 255, 255, 255, 0, 0, 0, 0, 100, 100, 100, 100, 1, 1, 1, 3,
+        ];
+        tone_white(&mut px);
+        assert_eq!(
+            px,
+            [140, 140, 140, 255, 0, 0, 0, 0, 55, 55, 55, 100, 0, 0, 0, 3]
+        );
+        let mut px = vec![255, 255, 255, 255, 200, 0, 0, 255];
+        let same = px.clone();
+        tone_white(&mut px);
+        assert_eq!(px, same);
+    }
+
+    #[test]
     fn installed_apps_are_listed_once_with_real_paths() {
-        let all = list(None).iter().last().unwrap();
+        let all = list(None, true).iter().last().unwrap();
         let mut seen = HashSet::new();
         for a in &all {
             assert!(!a.name.trim().is_empty(), "{a:?}");
             assert!(seen.insert(a.path.to_lowercase()), "重复：{a:?}");
         }
+        let store = |a: &&AppInfo| a.launch.starts_with(APPS_FOLDER);
+        let _com = Com::new();
+        // 有的精简系统没有商店应用；有就得能读到图标，也就是这种写法系统认得
+        if let Some(a) = all.iter().find(store) {
+            assert!(load(&a.launch, 40).is_some(), "{a:?}");
+        }
+        assert!(list(None, false).iter().flatten().all(|a| a.running));
     }
 
     #[test]
@@ -619,10 +752,12 @@ mod tests {
         let a = AppInfo {
             name: "Google Chrome".into(),
             path: "C:\\x\\chrome.exe".into(),
-            entry: ExceptionEntry::ExePath("C:\\x\\chrome.exe".into()),
+            entry: Some(ExceptionEntry::ExePath("C:\\x\\chrome.exe".into())),
+            launch: "C:\\x\\chrome.exe".into(),
             running: true,
         };
         assert!(a.matches("") && a.matches("goo chr") && a.matches("CHROME.EXE"));
+        assert_eq!(a.file(), Some("chrome.exe"));
         assert!(!a.matches("edge") && !a.matches("x\\"));
     }
 }

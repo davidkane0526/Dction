@@ -200,6 +200,15 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// 浮层的描边：深色下影子不明显，要靠它把面板和背景分开。
+    pub fn edge(&self) -> Color32 {
+        if self.dark {
+            alpha(0xFFFFFF, 0.13)
+        } else {
+            self.border
+        }
+    }
+
     /// `opacity_pct` 只影响材质之上的整窗着色（canvas），浮层与控件始终保持实底可读。
     pub fn resolve_with_opacity(dark: bool, translucent: bool, opacity_pct: u8) -> Self {
         let o = opacity_pct.clamp(30, 100) as f32 / 100.0;

@@ -1,17 +1,19 @@
 //! 应用状态与外壳绘制：引擎、托盘、更新事件，以及标题栏、侧栏和通知。
 //! 不直接碰窗口；需要窗口做的事放进 `cmds`，由 `window` 在绘制结束后执行。
 
-use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
+use super::params::ParamDraft;
+use super::replace::ReplaceState;
 use super::secrets::Draft;
+use super::versions::Versions;
 use super::actions::{Act, ActionsState};
 use super::board::Inspect;
-use super::dialogs::{ProfileState, RuleState, TransferState};
+use super::dialogs::{AppPicker, ProfileState, RuleState, TransferState};
 use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
@@ -27,6 +29,7 @@ use super::ui::{MenuItem, Ui};
 use super::{tr, tray_menu, LaunchOptions};
 use crate::ask::Question;
 use crate::keys::{InputKey, ModifierFlags};
+use crate::logs;
 use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage, UiTarget};
 use crate::storage::{self, NoticeLevel};
 use crate::updater::{self, CheckOutcome, UpdateChannel, UpdateInfo, UpdateProgress};
@@ -41,7 +44,6 @@ pub const CAPTION_H: f32 = 32.0;
 const SIDEBAR_W: f32 = 216.0;
 const SAVE_DELAY: Duration = Duration::from_millis(800);
 const TOAST_TIME: Duration = Duration::from_secs(5);
-const MAX_LOGS: usize = 150;
 const MAX_UNDO: usize = 10;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -58,11 +60,23 @@ pub enum Cmd {
     Raise,
 }
 
+/// 选来的软件填在动作的哪里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppSlot {
+    /// 要启动的
+    Launch,
+    /// 目标窗口属于哪个程序
+    Target,
+    /// 判断里比较的内容
+    Value,
+}
+
 /// 选来的文件或文件夹用在哪里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     LaunchFile,
     LaunchFolder,
+    AppFile(AppSlot),
     ShotFolder,
     RuleExe,
     RuleFolder,
@@ -79,6 +93,7 @@ pub enum Confirm {
     DeleteRule(u64),
     /// 按名称
     DeleteSecret(String),
+    DeleteParam(String),
 }
 
 /// 编辑器之外的对话框，同时只开一个；例外规则可以叠在编辑器上。
@@ -88,6 +103,12 @@ pub enum Dialog {
     Transfer(TransferState),
     /// 选动作类型。
     Kinds(KindPicker),
+    /// 给动作选软件。
+    Apps(AppPicker, AppSlot),
+    /// 批量替换文字
+    Replace(ReplaceState),
+    /// 配置的历史版本
+    Versions(Versions),
     About,
 }
 
@@ -153,7 +174,8 @@ pub struct App {
     /// 配置每次改动加一，搜索结果据此失效。
     pub(super) version: u64,
     undo: Vec<(String, AppConfig)>,
-    pub(super) logs: VecDeque<String>,
+    /// 日志页只看警告和错误
+    pub(super) problems_only: bool,
     pub(super) log_menu: Option<String>,
     pub(super) rule: Option<RuleState>,
     pub(super) mods: Option<Mods>,
@@ -170,7 +192,9 @@ pub struct App {
     pub(super) dialog: Option<Dialog>,
     pub(super) confirm: Option<Confirm>,
     /// 正在屏幕上选取控件。
-    pub(super) picking: Option<Receiver<Option<UiTarget>>>,
+    pub(super) picking: Option<Receiver<crate::picker::Picked>>,
+    /// 正在试着找的目标，结果是一句话
+    pub(super) finding: Option<Receiver<(Tone, String)>>,
     /// 这一帧保存条占用的高度，通知要让开它。
     pub(super) bar: f32,
     /// 等窗口去打开的弹出菜单。
@@ -181,6 +205,7 @@ pub struct App {
     /// 最近一次停在哪一步，步骤列表里标出来；再执行或改动后清掉。
     pub(super) failed: Option<Failure>,
     pub(super) secret: Draft,
+    pub(super) param: ParamDraft,
     /// 有对话框时通知先收着，免得盖住按钮；关掉后再显示并重新计时。
     held: bool,
 }
@@ -235,7 +260,7 @@ impl App {
             actions: ActionsState::default(),
             version: 0,
             undo: Vec::new(),
-            logs: VecDeque::new(),
+            problems_only: false,
             log_menu: None,
             rule: None,
             mods: None,
@@ -248,12 +273,14 @@ impl App {
             dialog: None,
             confirm: None,
             picking: None,
+            finding: None,
             bar: 0.0,
             popup: None,
             question: None,
             failure: None,
             failed: None,
             secret: Draft::default(),
+            param: ParamDraft::default(),
             held: false,
         };
         let items = &app.config.active_profile().items;
@@ -287,8 +314,15 @@ impl App {
                 NoticeLevel::Warning => Tone::Warning,
                 NoticeLevel::Error => Tone::Error,
             };
-            app.log(n.clone());
             app.toast(tone, n.clone());
+        }
+        if launch.crashed {
+            let t = tr(
+                zh,
+                "上次运行时崩溃了，报告已存好，可以在“日志”页打开",
+                "Dction crashed last time. The report is saved; open it from the Logs page",
+            );
+            app.toast(Tone::Error, t.into());
         }
         // exe 移动或更新后，让开机启动指向现在这个文件
         if app.config.options.launch_on_startup && !inert {
@@ -298,7 +332,6 @@ impl App {
                 } else {
                     format!("Failed to repair startup entry: {e}")
                 };
-                app.log(msg.clone());
                 app.toast(Tone::Error, msg);
             }
         }
@@ -340,12 +373,18 @@ impl App {
                 let i = self.config.alloc_id();
                 self.dialog = Some(Dialog::Rule(RuleState::new(i).with_apps()));
             }
+            "choose-app" => {
+                self.show_action_tab();
+                self.dialog = Some(Dialog::Apps(AppPicker::open(None), AppSlot::Launch));
+            }
             "import" => self.open_transfer(false),
             "export" => self.open_transfer(true),
             "kinds" => {
                 self.show_action_tab();
                 self.act(Act::PickKind(None));
             }
+            "history" => self.open_versions(),
+            "replace" => self.open_replace(),
             "about" => self.dialog = Some(Dialog::About),
             _ => {}
         }
@@ -365,6 +404,11 @@ impl App {
     }
 
     pub(super) fn push_toast(&mut self, tone: Tone, text: String, undo: bool) {
+        match tone {
+            Tone::Error => logs::error("提示", text.clone()),
+            Tone::Warning => logs::warn("提示", text.clone()),
+            _ => {}
+        }
         let id = self.next_toast;
         self.next_toast += 1;
         self.toasts.push(Toast {
@@ -379,9 +423,8 @@ impl App {
         }
     }
 
-    fn log(&mut self, line: String) {
-        self.logs.push_front(line);
-        self.logs.truncate(MAX_LOGS);
+    fn log(&self, line: String) {
+        logs::info("界面", line);
     }
 
     /// 改动之前记下整份配置。
@@ -420,6 +463,7 @@ impl App {
             self.flush_clipboard();
             self.cancel_capture();
             self.secret.clear();
+            self.param = ParamDraft::default();
             self.page = page;
             self.mark_state_dirty();
         }
@@ -449,6 +493,10 @@ impl App {
                 {
                     *to = path;
                 }
+            }
+            Pick::AppFile(slot) => {
+                let file = path.rsplit('\\').next().unwrap_or(&path);
+                self.fill_app(slot, file);
             }
             Pick::ShotFolder => {
                 if let Some(ActionKind::MakeScreenshot { folder, .. }) =
@@ -652,6 +700,7 @@ impl App {
         self.drain_capture();
         self.poll_transfer();
         self.poll_target();
+        self.poll_found();
         self.poll_updates();
         let now = Instant::now();
         if self.clip_at.is_some_and(|c| c.1 <= now) {
@@ -726,7 +775,6 @@ impl App {
                     }
                     self.failed = Some(f);
                 }
-                EngineUiEvent::Log(line) => self.log(line),
                 _ => {}
             }
         }
@@ -1006,6 +1054,7 @@ impl App {
             Page::Modifiers => self.modifiers_page(ui, area),
             Page::Clipboard => self.clipboard_page(ui, area),
             Page::Secrets => self.secrets_page(ui, area),
+            Page::Params => self.params_page(ui, area),
             Page::Logs => self.logs_page(ui, area),
             Page::Options => self.options_page(ui, area),
         });
@@ -1060,6 +1109,7 @@ impl App {
             (Page::Modifiers, Icon::ModifierKey, 0),
             (Page::Clipboard, Icon::Clipboard, clips),
             (Page::Secrets, Icon::Lock, 0),
+            (Page::Params, Icon::Variable, self.config.params.len()),
             (Page::Snap, Icon::Snap, 0),
             (Page::Logs, Icon::Logs, 0),
             (Page::Options, Icon::Sliders, 0),
@@ -1141,6 +1191,8 @@ impl App {
                 item(Icon::Import, tr(zh, "导入配置", "Import settings")),
                 item(Icon::Export, tr(zh, "导出配置", "Export settings")),
                 item(Icon::Save, tr(zh, "立即保存", "Save now")),
+                item(Icon::History, tr(zh, "版本历史", "Version history")),
+                item(Icon::Replace, tr(zh, "批量替换文本", "Replace text")).note("Ctrl+H"),
                 MenuItem::separator(),
                 item(Icon::Language, tr(zh, "English", "简体中文")),
                 item(Icon::Info, tr(zh, "关于 Dction", "About Dction")),
@@ -1154,7 +1206,9 @@ impl App {
             Some(2) if self.persist_and_sync() => {
                 self.toast(Tone::Success, tr(zh, "配置已保存", "Settings saved").into());
             }
-            Some(4) => {
+            Some(3) => self.open_versions(),
+            Some(4) => self.open_replace(),
+            Some(6) => {
                 self.config.language = if zh {
                     UiLanguage::English
                 } else {
@@ -1162,8 +1216,8 @@ impl App {
                 };
                 self.persist_and_sync();
             }
-            Some(5) => self.dialog = Some(Dialog::About),
-            Some(7) => self.cmds.push(Cmd::Quit),
+            Some(7) => self.dialog = Some(Dialog::About),
+            Some(9) => self.cmds.push(Cmd::Quit),
             _ => {}
         }
     }
@@ -1234,7 +1288,6 @@ impl App {
         self.cancel_capture();
         self.flush_edits();
         self.flush_clipboard();
-        self.logs.shrink_to_fit();
         self.options = OptionsState::new(&self.config);
         self.save_state();
         let _ = storage::save_config(&self.config);
@@ -1319,6 +1372,7 @@ mod tests {
         let launch = LaunchOptions {
             load_notice: None,
             load_notice_level: NoticeLevel::Info,
+            crashed: false,
             screenshot_path: None,
             updated: false,
             preview: true,
@@ -1376,6 +1430,8 @@ mod tests {
                 "modifiers",
                 "clipboard",
                 "snap",
+                "secrets",
+                "params",
                 "logs",
                 "options",
             ] {
@@ -1409,7 +1465,7 @@ mod tests {
     #[test]
     fn every_control_has_a_name() {
         for zh in [true, false] {
-            for p in ["actions", "exceptions", "modifiers", "clipboard", "snap", "logs", "options"] {
+            for p in ["actions", "exceptions", "modifiers", "clipboard", "params", "snap", "logs", "options"] {
                 let (mut a, mut u) = (app(p), testing::ui());
                 a.config.language = if zh {
                     UiLanguage::Chinese
@@ -1468,7 +1524,8 @@ mod tests {
         let info = |name: &str, running| AppInfo {
             name: name.into(),
             path: format!("C:\\{name}.exe"),
-            entry: ExceptionEntry::ExePath(format!("C:\\{name}.exe")),
+            entry: Some(ExceptionEntry::ExePath(format!("C:\\{name}.exe"))),
+            launch: format!("C:\\{name}.exe"),
             running,
         };
         let (mut a, mut u) = (app("actions"), testing::ui());
@@ -1493,6 +1550,99 @@ mod tests {
         // 回车选中第一个结果
         press(&mut a, &mut u, vk::RETURN, false);
         assert_eq!(entries(&a), 1);
+    }
+
+    #[test]
+    fn choosing_an_app_fills_the_action() {
+        use super::super::apps::AppInfo;
+        let list = || {
+            vec![
+                AppInfo {
+                    name: "Alpha".into(),
+                    path: r"C:\a\alpha.exe".into(),
+                    entry: Some(ExceptionEntry::ExePath(r"C:\a\alpha.exe".into())),
+                    launch: r"C:\a\alpha.exe".into(),
+                    running: true,
+                },
+                AppInfo {
+                    name: "Store".into(),
+                    path: r"shell:AppsFolder\Store_1!App".into(),
+                    entry: None,
+                    launch: r"shell:AppsFolder\Store_1!App".into(),
+                    running: false,
+                },
+            ]
+        };
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        let mut set = |a: &mut App, kind: ActionKind| {
+            a.config.active_profile_mut().items[1].kind = kind;
+            draw(a, &mut u);
+            a.show_action_tab();
+            draw(a, &mut u);
+            // 每一种都有按钮能打开名单
+            remote(a, &mut u, Role::Button, "选择软件", Remote::Press);
+            let Some(Dialog::Apps(p, _)) = &mut a.dialog else {
+                panic!("没有打开名单");
+            };
+            *p = AppPicker::fixed(list());
+            let names = tree(a, &mut u).nodes.iter().any(|n| n.name == "Store");
+            (names, std::mem::replace(&mut u, testing::ui()))
+        };
+        let (store, mut v) = set(&mut a, ActionKind::default_for_index(6));
+        assert!(store, "启动时能选商店应用");
+        remote(&mut a, &mut v, Role::ListItem, "Store", Remote::Press);
+        assert!(a.dialog.is_none(), "选了就关");
+        let ActionKind::LaunchProgram { path, .. } = &root(&a, 1).kind else {
+            panic!()
+        };
+        assert_eq!(path, r"shell:AppsFolder\Store_1!App");
+
+        let (store, mut v) = set(&mut a, ActionKind::default_for_index(23));
+        assert!(!store, "认窗口要知道是哪个程序");
+        remote(&mut a, &mut v, Role::ListItem, "Alpha", Remote::Press);
+        let ActionKind::ActivateWindow { target, .. } = &root(&a, 1).kind else {
+            panic!()
+        };
+        assert_eq!(target.app, "alpha.exe");
+
+        let mut kind = ActionKind::default_for_index(15);
+        if let ActionKind::If { test } = &mut kind {
+            test.subject = crate::model::Subject::Running;
+        }
+        let (_, mut v) = set(&mut a, kind);
+        remote(&mut a, &mut v, Role::ListItem, "Alpha", Remote::Press);
+        let ActionKind::If { test } = &root(&a, 1).kind else {
+            panic!()
+        };
+        assert_eq!(test.value, "alpha.exe");
+    }
+
+    /// 窗口拉宽，内容要跟着铺开；任何宽度都不能超出去。
+    #[test]
+    fn pages_follow_the_window_width() {
+        for page in ["options", "modifiers", "clipboard", "secrets", "snap", "exceptions", "actions"] {
+            let mut last = 0.0;
+            for w in [980, 1240, 1500, 2000, 2600] {
+                let (mut a, mut u) = (app(page), testing::ui());
+                u.acc.on = true;
+                for _ in 0..3 {
+                    u.frame((w, 900), 1.0, |ui| a.render(ui)).unwrap();
+                }
+                let right = |n: &super::super::access::Node| n.full.max.x;
+                let t = u.tree();
+                let far = t.nodes.iter().map(right).fold(0.0, f32::max);
+                assert!(far <= w as f32 + 0.5, "{page} {w}: {far}");
+                // 正文区里最靠右的控件，标题栏的不算
+                let shown = |n: &&super::super::access::Node| n.focusable || n.role == Role::Edit;
+                let body = t.nodes.iter().filter(|n| shown(n) && n.full.min.y > 110.0);
+                let far = body.map(right).fold(0.0, f32::max);
+                assert!(far > last, "{page} {w}: {far} 没有变宽");
+                assert!(w as f32 - far < 120.0, "{page} {w}: 右边空着 {}", w as f32 - far);
+                last = far;
+            }
+        }
     }
 
     #[test]
@@ -1865,6 +2015,209 @@ mod tests {
         a.picked_target(hit);
         a.pick_target(true);
         assert!(a.picking.is_none() && a.cmds.is_empty());
+    }
+
+    #[test]
+    fn picking_always_says_how_it_ended() {
+        use crate::picker::Picked;
+        let mut a = app("actions");
+        for (end, want) in [(Some(Picked::Cancelled), "取消"), (Some(Picked::Late), "两分钟"), (None, "出错")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            a.config.language = UiLanguage::Chinese;
+            a.picking = Some(rx);
+            a.poll_target();
+            assert!(a.picking.is_some(), "还没选完不该收场");
+            if let Some(e) = end {
+                tx.send(e).unwrap();
+            }
+            drop(tx);
+            a.poll_target();
+            assert!(a.picking.is_none() && a.toasts.last().unwrap().text.contains(want));
+        }
+    }
+
+    /// 几步一起剪下来，粘贴到另一个触发器。
+    #[test]
+    fn steps_move_between_triggers() {
+        use super::super::actions::Many;
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [7, 6] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        let kinds = |a: &App, i| root(a, i).extra.iter().map(|s| s.kind.type_index()).collect::<Vec<_>>();
+        assert_eq!(kinds(&a, 1), [7, 6]);
+        assert_eq!(a.click_step(1, false, false), Some(1));
+        a.act(Act::Step(1));
+        assert_eq!(a.click_step(2, true, false), Some(2));
+        a.act(Act::Step(2));
+        assert_eq!(a.picked_steps(), [1, 2]);
+        // 再点一次去掉；Shift 从上次点的地方连选
+        // （打开着的那步被去掉时，换成还选着的）
+        let next = a.click_step(2, true, false).unwrap();
+        a.act(Act::Step(next));
+        assert_eq!(a.picked_steps(), [1]);
+        a.click_step(0, false, true);
+        assert_eq!(a.picked_steps(), [0, 1, 2]);
+        a.act(Act::Steps(vec![1, 2], Many::On(false)));
+        draw(&mut a, &mut u);
+        assert!(root(&a, 1).extra.iter().all(|s| s.disabled));
+        a.click_step(1, false, false);
+        a.click_step(2, true, false);
+        let kept = root(&a, 1).id;
+        press(&mut a, &mut u, b'X' as u16, true);
+        draw(&mut a, &mut u);
+        assert!(root(&a, 1).extra.is_empty() && root(&a, 1).id == kept);
+        let other = a.config.active_profile().items[0].id;
+        let before = root(&a, 0).extra.len();
+        a.act(Act::Select(other));
+        draw(&mut a, &mut u);
+        a.act(Act::Steps(vec![0], Many::Paste));
+        draw(&mut a, &mut u);
+        assert_eq!(kinds(&a, 0)[..2], [7, 6]);
+        assert_eq!(root(&a, 0).extra.len(), before + 2);
+        assert_eq!(a.picked_steps(), [1, 2], "刚粘贴的留着选中");
+    }
+
+    /// 用鼠标点：Ctrl 加选，右键打开的菜单管着所有选中的步骤。
+    #[test]
+    fn the_mouse_picks_steps_and_opens_their_menu() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [7, 6, 4] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        let row = |a: &mut App, u: &mut Ui, name: &str| {
+            let t = tree(a, u);
+            let n = t.nodes.iter().find(|n| n.role == Role::ListItem && n.name.starts_with(name));
+            let r = n.unwrap_or_else(|| panic!("没有 {name}")).rect;
+            pos2(r.min.x + 40.0, r.center().y)
+        };
+        let at = row(&mut a, &mut u, "打开网页");
+        click(&mut a, &mut u, at);
+        assert_eq!(a.picked_steps(), [1]);
+        let at = row(&mut a, &mut u, "模拟输入文本");
+        u.input.ctrl = true;
+        click(&mut a, &mut u, at);
+        u.input.ctrl = false;
+        draw(&mut a, &mut u);
+        assert_eq!(a.picked_steps(), [1, 3]);
+        u.input.mouse = Some(at);
+        u.input.right = true;
+        draw(&mut a, &mut u);
+        u.input.right = false;
+        draw(&mut a, &mut u);
+        assert_eq!(a.picked_steps(), [1, 3], "在选中的上面点右键不该丢掉选择");
+        remote(&mut a, &mut u, Role::MenuItem, "删除", Remote::Press);
+        draw(&mut a, &mut u);
+        let left: Vec<_> = root(&a, 1).extra.iter().map(|s| s.kind.type_index()).collect();
+        assert_eq!(left, [6]);
+    }
+
+    /// “如果”收起来以后里面的看不见；要看里面的某一步会自己展开。
+    #[test]
+    fn blocks_fold_and_open_again() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [15, 7] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        let rows = |a: &mut App, u: &mut Ui| {
+            let t = tree(a, u);
+            let row = |n: &&super::super::access::Node| n.role == Role::ListItem && n.rect.min.x > 400.0;
+            t.nodes.iter().filter(row).count()
+        };
+        // 第一个动作、如果、打开网页、结束
+        assert_eq!(rows(&mut a, &mut u), 4);
+        let undos = a.undo.len();
+        remote(&mut a, &mut u, Role::Button, "收起", Remote::Press);
+        draw(&mut a, &mut u);
+        assert_eq!(rows(&mut a, &mut u), 2);
+        assert!(root(&a, 1).extra[0].folded);
+        assert_eq!(a.inspect.as_ref().unwrap().step, 1, "正打开的一步收进去了，停在外面");
+        assert_eq!(a.undo.len(), undos, "收起不占撤销");
+        a.show_step(2);
+        draw(&mut a, &mut u);
+        assert_eq!(rows(&mut a, &mut u), 4);
+    }
+
+    #[test]
+    fn f9_sets_a_breakpoint_on_the_chosen_steps() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [15, 7] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        for (k, ctrl) in [(0, false), (1, true)] {
+            let step = a.click_step(k, ctrl, false).unwrap();
+            a.act(Act::Step(step));
+        }
+        press(&mut a, &mut u, 0x78, false);
+        draw(&mut a, &mut u);
+        let n = root(&a, 1);
+        let marks: Vec<_> = n.extra.iter().map(|s| s.pause).collect();
+        // “结束”不会停，标上也没有意义
+        assert_eq!((n.pause, marks), (true, vec![true, true, false]));
+        press(&mut a, &mut u, 0x78, false);
+        draw(&mut a, &mut u);
+        assert!(!root(&a, 1).pause && root(&a, 1).extra.iter().all(|s| !s.pause));
+    }
+
+    #[test]
+    fn a_renamed_parameter_keeps_working() {
+        let (mut a, mut u) = (app("params"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.config.profiles[0].items[1].kind = ActionKind::TypeText { text: "寄到 %km_var{地址}".into() };
+        assert_eq!(a.try_param(None, "地址", "东京"), Ok(0));
+        assert!(a.try_param(None, "地址", "重名").is_err());
+        assert_eq!(a.param_uses("地址"), 1);
+        assert_eq!(a.try_param(Some("地址"), "收货地址", "大阪"), Ok(1));
+        assert_eq!((a.param_uses("收货地址"), a.config.params.len()), (1, 1));
+        // 有动作在用，删之前要确认
+        remote(&mut a, &mut u, Role::Button, "删除", Remote::Press);
+        assert!(matches!(a.confirm, Some(Confirm::DeleteParam(_))));
+        a.confirm = None;
+        a.delete_param("收货地址");
+        assert!(a.config.params.is_empty());
+        a.undo();
+        assert_eq!(a.config.params[0].value, "大阪");
+    }
+
+    #[test]
+    fn replacing_and_restoring_can_be_undone() {
+        use super::super::versions::Versions;
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        let text = |t: &str| ActionKind::TypeText { text: t.into() };
+        a.config.profiles[0].items[1].kind = text("旧的地址");
+        let old = a.config.clone();
+        a.open_replace();
+        draw(&mut a, &mut u);
+        remote(&mut a, &mut u, Role::Edit, "查找", Remote::Text("旧的".into()));
+        remote(&mut a, &mut u, Role::Edit, "替换为", Remote::Text("新的".into()));
+        draw(&mut a, &mut u);
+        remote(&mut a, &mut u, Role::Button, "替换 1 处", Remote::Press);
+        assert!(a.dialog.is_none());
+        assert_eq!(root(&a, 1).kind, text("新的地址"));
+        let v = crate::history::Version::sample(old, "改之前", 30);
+        a.dialog = Some(Dialog::Versions(Versions::new(vec![v])));
+        draw(&mut a, &mut u);
+        draw(&mut a, &mut u);
+        remote(&mut a, &mut u, Role::Button, "恢复这个版本", Remote::Press);
+        assert!(a.dialog.is_none());
+        assert_eq!(root(&a, 1).kind, text("旧的地址"));
+        a.undo();
+        assert_eq!(root(&a, 1).kind, text("新的地址"));
     }
 
     #[test]

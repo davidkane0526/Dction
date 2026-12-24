@@ -7,8 +7,10 @@ mod ask;
 mod element;
 mod flow;
 mod gesture;
+mod history;
 mod keys;
 mod legacy_import;
+mod logs;
 mod model;
 mod ocr;
 mod picker;
@@ -50,7 +52,10 @@ const OPEN_DIALOGS: &[&str] = &[
     "import",
     "export",
     "apps",
+    "choose-app",
     "kinds",
+    "history",
+    "replace",
     "about",
 ];
 
@@ -60,6 +65,7 @@ const PAGES: &[&str] = &[
     "modifiers",
     "clipboard",
     "secrets",
+    "params",
     "snap",
     "logs",
     "options",
@@ -228,6 +234,10 @@ fn main() {
         script::clean_up();
     }
 
+    let last = match standalone {
+        true => logs::Last::Clean,
+        false => logs::start(),
+    };
     let report = storage::load_config_detailed();
     let config = report.config;
     let ui_state = ui::load_ui_state();
@@ -235,6 +245,7 @@ fn main() {
         let launch = LaunchOptions {
             load_notice: report.notice,
             load_notice_level: report.notice_level,
+            crashed: matches!(last, logs::Last::Crashed(_)),
             screenshot_path: cli.screenshot,
             updated: cli.updated,
             preview: cli.preview,
@@ -246,8 +257,11 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("Dction: {e}");
+        logs::error("界面", e);
+        logs::stop();
         std::process::exit(1);
     }
+    logs::stop();
 }
 
 #[cfg(test)]

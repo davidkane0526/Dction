@@ -27,7 +27,7 @@
 //! 的原子读写、备份轮换与导入导出。
 
 use crate::model::{
-    AppConfig, AppOptions, ExceptionRule, Profile, UserModifier, CURRENT_SCHEMA_VERSION,
+    AppConfig, AppOptions, ExceptionRule, Param, Profile, UserModifier, CURRENT_SCHEMA_VERSION,
     EXTENDED_CLIPBOARD_SLOTS, USER_MODIFIER_SLOTS,
 };
 use serde::{Deserialize, Serialize};
@@ -253,7 +253,7 @@ pub(crate) fn read_capped(path: &Path, what: &str) -> Result<Vec<u8>, String> {
 
 /// JSON 嵌套深度预检（忽略字符串内部的括号），在 serde 解析前拦截
 /// 深层嵌套，避免反序列化递归栈溢出。
-fn check_json_nesting(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn check_json_nesting(bytes: &[u8]) -> Result<(), String> {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -822,6 +822,7 @@ fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
 
     // 轮换上一版本备份：仅当现有主配置本身可解析时才覆盖 .bak，
     // 避免把损坏的主配置复制过去毁掉好备份；主配置已损坏时先隔离保留。
+    let mut before = None;
     if path.exists() {
         match read_capped(path, "现有配置文件").and_then(|b| parse_config_bytes(&b)) {
             Ok((old_cfg, _, _)) => {
@@ -832,6 +833,7 @@ fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
                 write_atomic(&backup_path(path), old_json.as_bytes()).map_err(|e| {
                     format!("备份上一版本配置失败，已取消保存（原配置未改动）: {e}")
                 })?;
+                before = Some(old_cfg);
             }
             Err(_) => {
                 quarantine(path).map_err(|e| {
@@ -843,6 +845,9 @@ fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
 
     write_atomic(path, json.as_bytes())?;
     remember_stamp(path, stamp_of(path));
+    if let (Some(old), Some(dir)) = (before, path.parent()) {
+        crate::history::before_change(dir, &old, cfg);
+    }
     Ok(())
 }
 
@@ -871,6 +876,8 @@ struct ProfilesBackupFile {
     user_modifiers: Vec<UserModifier>,
     user_modifiers_auto_name: bool,
     extended_clipboard: Vec<String>,
+    /// 旧的备份没有这一项，导入时保留现有的
+    params: Option<Vec<Param>>,
 }
 
 impl Default for ProfilesBackupFile {
@@ -884,6 +891,7 @@ impl Default for ProfilesBackupFile {
             user_modifiers: Vec::new(),
             user_modifiers_auto_name: true,
             extended_clipboard: Vec::new(),
+            params: None,
         }
     }
 }
@@ -928,6 +936,7 @@ pub fn export_to_folder(
         user_modifiers,
         user_modifiers_auto_name: cfg.user_modifiers_auto_name,
         extended_clipboard,
+        params: Some(cfg.params.clone()),
     };
     let profiles_json =
         serde_json::to_string_pretty(&backup).map_err(|e| format!("序列化备份失败: {e}"))?;
@@ -1044,6 +1053,9 @@ pub fn import_from_folder(
     candidate.active_profile_idx = 0;
     candidate.schema_version = CURRENT_SCHEMA_VERSION;
     candidate.next_id = cfg.next_id.max(backup.next_id);
+    if let Some(p) = backup.params {
+        candidate.params = p;
+    }
     let clipboard_applied = backup.clipboard_included;
     if clipboard_applied {
         candidate.extended_clipboard = backup.extended_clipboard;

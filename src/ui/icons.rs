@@ -115,6 +115,8 @@ pub enum Icon {
     Ask,
     Verify,
     Lock,
+    History,
+    Replace,
     Eye,
     EyeOff,
 }
@@ -195,6 +197,14 @@ fn path_data(icon: Icon) -> &'static str {
         // lucide: lock
         Icon::Lock => {
             "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z M7 11V7a5 5 0 0 1 10 0v4"
+        }
+        // lucide: history
+        Icon::History => {
+            "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5 M12 7v5l4 2"
+        }
+        // lucide: text-search
+        Icon::Replace => {
+            "M21 6H3 M10 12H3 M10 18H3 M14 15a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M21 19l-1.9-1.9"
         }
         // lucide: eye
         Icon::Eye => {

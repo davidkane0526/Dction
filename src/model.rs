@@ -658,6 +658,8 @@ pub enum Press {
 pub enum WaitWhat {
     #[default]
     Appears,
+    /// 看得见、没有灰掉，可以操作了
+    Ready,
     Goes,
     WindowOpens,
     WindowCloses,
@@ -1134,6 +1136,12 @@ pub struct ActionStep {
     pub disabled: bool,
     /// 上一步结束后等多久（毫秒）
     pub delay_ms: u32,
+    /// 断点：走到这一步先停下来问
+    #[serde(skip_serializing_if = "is_false")]
+    pub pause: bool,
+    /// “如果”“重复”在列表里收起来
+    #[serde(skip_serializing_if = "is_false")]
+    pub folded: bool,
     #[serde(flatten, with = "kind_format")]
     pub kind: ActionKind,
 }
@@ -1522,6 +1530,19 @@ impl Default for ActionKind {
             direct_global_remap: false,
         }
     }
+}
+
+/// 商店应用没有固定的文件路径，用这个开头加上应用编号来启动。
+pub const APPS_FOLDER: &str = r"shell:AppsFolder\";
+
+/// 从 `OpenAI.Codex_2p2nqsd0c76g0!App` 里取出看得懂的名字。
+fn store_name(id: &str) -> &str {
+    let (package, app) = id.split_once('!').unwrap_or((id, ""));
+    if !app.is_empty() && !app.eq_ignore_ascii_case("app") && !app.contains('.') {
+        return app;
+    }
+    let package = package.split('_').next().unwrap_or(package);
+    package.rsplit('.').next().filter(|s| !s.is_empty()).unwrap_or(id)
 }
 
 impl ActionKind {
@@ -1968,10 +1989,13 @@ impl ActionKind {
                 }
             }
             ActionKind::LaunchProgram { path, .. } => {
-                let file = std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(path);
+                let file = match path.trim().strip_prefix(APPS_FOLDER) {
+                    Some(id) => store_name(id),
+                    None => std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path),
+                };
                 if zh {
                     format!("打开 {}", file)
                 } else {
@@ -2176,6 +2200,8 @@ impl ActionKind {
                 };
                 match (what, zh) {
                     (WaitWhat::Appears, true) => format!("等 {t} 出现"),
+                    (WaitWhat::Ready, true) => format!("等 {t} 可以操作"),
+                    (WaitWhat::Ready, false) => format!("Wait until {t} is ready"),
                     (WaitWhat::Goes, true) => format!("等 {t} 消失"),
                     (WaitWhat::WindowOpens, true) => format!("等窗口 {t} 打开"),
                     (WaitWhat::WindowCloses, true) => format!("等窗口 {t} 关闭"),
@@ -2231,6 +2257,15 @@ pub struct ActionNode {
     /// 执行完多少秒内不再执行，0 为不限
     #[serde(skip_serializing_if = "is_zero")]
     pub rest_s: u32,
+    /// 第一个动作的断点和收起，含义同 `ActionStep`
+    #[serde(skip_serializing_if = "is_false")]
+    pub pause: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub folded: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -2252,6 +2287,8 @@ impl Default for ActionNode {
             expanded: false,
             extra: Vec::new(),
             rest_s: 0,
+            pause: false,
+            folded: false,
         }
     }
 }
@@ -2383,7 +2420,21 @@ pub struct AppConfig {
     pub user_modifiers_auto_name: bool,
     pub options: AppOptions,
     pub extended_clipboard: Vec<String>,
+    /// 集中管理的参数，动作里按变量来用
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Param>,
 }
+
+/// 一个参数：没给同名变量赋过值时，变量就是它。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Param {
+    pub name: String,
+    pub value: String,
+}
+
+pub const MAX_PARAMS: usize = 200;
+pub const MAX_PARAM_CHARS: usize = 10_000;
 
 impl Default for AppConfig {
     /// 空的默认配置：一个空 Profile、无示例动作、无例外规则。
@@ -2405,6 +2456,97 @@ impl Default for AppConfig {
             user_modifiers_auto_name: true,
             options: AppOptions::default(),
             extended_clipboard: vec![String::new(); EXTENDED_CLIPBOARD_SLOTS],
+            params: Vec::new(),
+        }
+    }
+}
+
+impl ActionNode {
+    /// 依次执行的每一个动作。
+    pub fn kinds_mut(&mut self) -> impl Iterator<Item = &mut ActionKind> {
+        std::iter::once(&mut self.kind).chain(self.extra.iter_mut().map(|s| &mut s.kind))
+    }
+
+    /// 自己和所有子项，按显示的顺序。
+    pub fn each(&self, f: &mut dyn FnMut(&ActionNode)) {
+        f(self);
+        self.children.iter().for_each(|n| n.each(f));
+    }
+
+    pub fn each_mut(&mut self, f: &mut dyn FnMut(&mut ActionNode)) {
+        f(self);
+        self.children.iter_mut().for_each(|n| n.each_mut(f));
+    }
+
+    /// 把用到变量 `old` 的地方改成 `new`，返回改了几处。
+    pub fn rename_var(&mut self, old: &str, new: &str) -> usize {
+        let mut n: usize = self.kinds_mut().map(|k| k.rename_var(old, new)).sum();
+        if let Some(t) = &mut self.condition.variable {
+            n += swap_name(&mut t.name, old, new);
+        }
+        n
+    }
+}
+
+fn swap_name(at: &mut String, old: &str, new: &str) -> usize {
+    let hit = at.trim() == old;
+    if hit {
+        *at = new.to_owned();
+    }
+    usize::from(hit)
+}
+
+impl ActionKind {
+    /// 用户自己填的各段文字，次序固定；变量名不算。
+    pub fn texts_mut(&mut self) -> Vec<&mut String> {
+        fn of(t: &mut UiTarget) -> Vec<&mut String> {
+            vec![&mut t.app, &mut t.title, &mut t.name, &mut t.near]
+        }
+        match self {
+            ActionKind::TypeText { text } | ActionKind::PasteText { text, .. } => vec![text],
+            ActionKind::LaunchProgram { path, params, .. } => vec![path, params],
+            ActionKind::OpenWebPage { url, .. } => vec![url],
+            ActionKind::CreateEmail { to, cc, bcc, subject, body } => vec![to, cc, bcc, subject, body],
+            ActionKind::MakeScreenshot { folder, prefix, suffix, .. } => vec![folder, prefix, suffix],
+            ActionKind::RunScript { code, .. } => vec![code],
+            ActionKind::SetVariable { value, .. } => vec![value],
+            ActionKind::If { test } | ActionKind::Check { test, .. } => {
+                let mut v = vec![&mut test.value];
+                v.extend(test.target.as_mut().map(of).into_iter().flatten());
+                v
+            }
+            ActionKind::FillElement { target, text, .. } => {
+                let mut v = vec![text];
+                v.extend(of(target));
+                v
+            }
+            ActionKind::ClickElement { target, .. }
+            | ActionKind::ReadElement { target, .. }
+            | ActionKind::WaitFor { target, .. }
+            | ActionKind::ActivateWindow { target, .. } => of(target),
+            ActionKind::Ask { message, options, preset, .. } => vec![message, options, preset],
+            _ => Vec::new(),
+        }
+    }
+
+    fn rename_var(&mut self, old: &str, new: &str) -> usize {
+        let (from, to) = (format!("%km_var{{{old}}}"), format!("%km_var{{{new}}}"));
+        let mut n = 0;
+        for t in self.texts_mut() {
+            let k = t.matches(&from).count();
+            if k > 0 {
+                *t = t.replace(&from, &to);
+                n += k;
+            }
+        }
+        n + match self {
+            ActionKind::SetVariable { name, .. } => swap_name(name, old, new),
+            ActionKind::ReadElement { var, .. } | ActionKind::RunScript { var, .. } => swap_name(var, old, new),
+            ActionKind::Ask { how, var, .. } if *how != AskHow::Secret => swap_name(var, old, new),
+            ActionKind::If { test } | ActionKind::Check { test, .. } if test.subject == Subject::Variable => {
+                swap_name(&mut test.name, old, new)
+            }
+            _ => 0,
         }
     }
 }
@@ -2781,6 +2923,17 @@ impl AppConfig {
             *a = a.clamped();
         }
 
+        // 参数：名称要合规、不重复
+        let mut known = std::collections::HashSet::new();
+        self.params.retain_mut(|p| {
+            p.name = p.name.trim().to_owned();
+            if let Some((cut, _)) = p.value.char_indices().nth(MAX_PARAM_CHARS) {
+                p.value.truncate(cut);
+            }
+            crate::flow::valid_name(&p.name) && known.insert(p.name.clone())
+        });
+        self.params.truncate(MAX_PARAMS);
+
         // 固定槽位数量
         self.user_modifiers
             .resize_with(USER_MODIFIER_SLOTS, UserModifier::default);
@@ -2905,6 +3058,8 @@ impl AppConfig {
                         expanded: false,
                         extra: Vec::new(),
                         rest_s: 0,
+                        pause: false,
+                        folded: false,
                     },
                     ActionNode {
                         id: 3,
@@ -2921,6 +3076,8 @@ impl AppConfig {
                         expanded: false,
                         extra: Vec::new(),
                         rest_s: 0,
+                        pause: false,
+                        folded: false,
                     },
                     ActionNode {
                         id: 4,
@@ -2934,6 +3091,8 @@ impl AppConfig {
                         expanded: false,
                         extra: Vec::new(),
                         rest_s: 0,
+                        pause: false,
+                        folded: false,
                     },
                     ActionNode {
                         id: 5,
@@ -2965,10 +3124,14 @@ impl AppConfig {
                         expanded: false,
                         extra: Vec::new(),
                         rest_s: 0,
+                        pause: false,
+                        folded: false,
                     },
                 ],
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             },
             ActionNode {
                 id: 6,
@@ -2997,6 +3160,8 @@ impl AppConfig {
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             },
             ActionNode {
                 id: 7,
@@ -3020,6 +3185,8 @@ impl AppConfig {
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             },
             ActionNode {
                 id: 8,
@@ -3044,6 +3211,8 @@ impl AppConfig {
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             },
             ActionNode {
                 id: 9,
@@ -3067,6 +3236,8 @@ impl AppConfig {
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             },
             ActionNode {
                 id: 10,
@@ -3086,6 +3257,8 @@ impl AppConfig {
                 expanded: false,
                 extra: Vec::new(),
                 rest_s: 0,
+                pause: false,
+                folded: false,
             },
         ];
 
@@ -3112,6 +3285,7 @@ impl AppConfig {
             user_modifiers_auto_name: true,
             options: AppOptions::default(),
             extended_clipboard: vec![String::new(); EXTENDED_CLIPBOARD_SLOTS],
+            params: Vec::new(),
         }
     }
 }
@@ -3126,6 +3300,21 @@ mod tests {
             kind,
             ..ActionNode::default()
         }
+    }
+
+    #[test]
+    fn store_apps_get_readable_names() {
+        let name = |id: &str| {
+            let kind = ActionKind::LaunchProgram {
+                path: format!("{APPS_FOLDER}{id}"),
+                params: String::new(),
+                show_mode: WindowShowMode::Normal,
+            };
+            kind.auto_name(&[], true)
+        };
+        assert_eq!(name("OpenAI.Codex_2p2nqsd0c76g0!App"), "打开 Codex");
+        assert_eq!(name("Claude_pzs8sxrjxfjjc!Claude"), "打开 Claude");
+        assert_eq!(name("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "打开 WindowsCalculator");
     }
 
     #[test]

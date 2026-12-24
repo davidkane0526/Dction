@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::{app_mark, App, Confirm, Dialog, Pick, Tone, Wake};
+use super::app::{app_mark, App, AppSlot, Confirm, Dialog, Pick, Tone, Wake};
 use super::access::Role;
 use super::actions::Act;
 use super::apps::{self, AppInfo, Pic};
@@ -21,7 +21,7 @@ use super::tree::{
 use super::ui::{Look, Ui, CTRL_H};
 use super::validate::{entry_eq, validate_exception};
 use super::widgets::Note;
-use crate::model::{ExceptionEntry, ExceptionMode, ExceptionRule, ExceptionScope, Profile};
+use crate::model::{ActionKind, ExceptionEntry, ExceptionMode, ExceptionRule, ExceptionScope, Profile};
 use crate::updater;
 use crate::win_engine::{enumerate_running_windows, RunningWindowInfo};
 
@@ -50,26 +50,53 @@ impl ProfileState {
 
 // ---------------------------------------------------------------- 例外规则
 
-/// “添加程序”：列出在运行和已安装的软件，点一下加进规则，再点一下拿掉。
-struct AppPicker {
+/// 选软件：列出在运行和已安装的，可以搜索。
+pub struct AppPicker {
     search: String,
-    list: Vec<AppInfo>,
+    pub list: Vec<AppInfo>,
     /// 名单还在后台整理。
     rx: Option<Receiver<Vec<AppInfo>>>,
     fresh: bool,
 }
 
+/// 在选软件的对话框里做了什么。
+#[derive(Default)]
+struct Chosen {
+    app: Option<AppInfo>,
+    browse: bool,
+    close: bool,
+}
+
 impl AppPicker {
-    fn open(wake: Option<Wake>) -> Self {
+    pub fn open(wake: Option<Wake>) -> Self {
+        Self::with(apps::list(wake, true))
+    }
+
+    /// 只要在运行的，直接列在动作里。
+    pub fn running(wake: Option<Wake>) -> Self {
+        Self::with(apps::list(wake, false))
+    }
+
+    fn with(rx: Receiver<Vec<AppInfo>>) -> Self {
         Self {
             search: String::new(),
             list: Vec::new(),
-            rx: Some(apps::list(wake)),
+            rx: Some(rx),
             fresh: true,
         }
     }
 
-    fn poll(&mut self) {
+    #[cfg(test)]
+    pub fn fixed(list: Vec<AppInfo>) -> Self {
+        Self {
+            search: String::new(),
+            list,
+            rx: None,
+            fresh: true,
+        }
+    }
+
+    pub fn poll(&mut self) {
         loop {
             match self.rx.as_ref().map(Receiver::try_recv) {
                 Some(Ok(v)) => self.list = v,
@@ -77,6 +104,110 @@ impl AppPicker {
                 _ => return,
             }
         }
+    }
+
+    /// `usable`：哪些能选；`picked`：哪些已经选上，只选一个时不给。
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        zh: bool,
+        title: &str,
+        usable: impl Fn(&AppInfo) -> bool,
+        picked: Option<&dyn Fn(&AppInfo) -> bool>,
+    ) -> Chosen {
+        const H: f32 = 48.0;
+        const HEAD: f32 = 30.0;
+        self.poll();
+        let mut out = Chosen::default();
+        let room = (ui.size.y - 260.0).clamp(H * 3.0, 620.0);
+        let width = (ui.size.x * 0.46).clamp(560.0, 760.0);
+        let mut done = false;
+        let close = ui.dialog("apps", width, (title, ""), tr(zh, "关闭", "Close"), |ui, at, w| {
+            if std::mem::take(&mut self.fresh) {
+                ui.focus_text("find");
+            }
+            let opt = TextOpt {
+                hint: tr(zh, "搜索软件", "Search apps"),
+                icon: Some(Icon::Search),
+                ..Default::default()
+            };
+            let r = Rect::from_min_size(at, vec2(w, CTRL_H));
+            let typed = ui.text_box("find", r, &mut self.search, opt);
+            if typed.changed {
+                ui.scroll_home("apps");
+                ui.redo();
+            }
+            let hits: Vec<&AppInfo> = self.list.iter().filter(|a| usable(a) && a.matches(&self.search)).collect();
+            if typed.submitted {
+                out.app = hits.first().map(|a| (*a).clone());
+            }
+            let view = Rect::from_min_size(at + vec2(-4.0, CTRL_H + 8.0), vec2(w + 8.0, room));
+            if hits.is_empty() {
+                let t = if self.rx.is_some() {
+                    tr(zh, "正在查找…", "Looking for apps…")
+                } else {
+                    tr(zh, "没有找到，可以点“浏览文件”自己选", "Nothing found. Use “Browse files” instead")
+                };
+                ui.text_center(view.center(), t, font(13.0), ui.pal.text_hint);
+            }
+            ui.scroll_box("apps", view, |ui, top| {
+                let mut y = top.y;
+                let mut last = None;
+                for a in &hits {
+                    if last != Some(a.running) {
+                        last = Some(a.running);
+                        let t = if a.running {
+                            tr(zh, "正在运行", "Running")
+                        } else {
+                            tr(zh, "已安装", "Installed")
+                        };
+                        let at = pos2(top.x + 8.0, y + HEAD / 2.0);
+                        ui.text(at, t, font(12.0), ui.pal.text_muted, w);
+                        y += HEAD;
+                    }
+                    let r = Rect::from_min_size(pos2(top.x, y), vec2(view.width() - 14.0, H));
+                    y += H;
+                    if !view.intersects(r) && !ui.acc.on {
+                        continue;
+                    }
+                    let on = picked.is_some_and(|f| f(a));
+                    let row = if picked.is_some() { r.with_max_x(r.max.x - 36.0) } else { r };
+                    let pic = Pic::App(&a.path, Icon::Window);
+                    let sub = if a.entry.is_none() {
+                        tr(zh, "商店应用", "Store app")
+                    } else {
+                        &a.path
+                    };
+                    if ui.list_item(("app", &a.path), row, Some(pic), &a.name, sub, on).clicked {
+                        out.app = Some((*a).clone());
+                    }
+                    if picked.is_none() {
+                        continue;
+                    }
+                    let (icon, c) = if on {
+                        (Icon::Check, ui.pal.accent)
+                    } else {
+                        (Icon::Plus, ui.pal.text_hint)
+                    };
+                    ui.icon(icon, pos2(r.max.x - 18.0, r.center().y), 16.0, c);
+                }
+                y - top.y
+            });
+            let y = view.max.y + 16.0;
+            let mut left = pos2(at.x, y + CTRL_H / 2.0);
+            let t = tr(zh, "浏览文件", "Browse files");
+            if ui.button_left(&mut left, t, Look::Secondary, Some(Icon::Browse)) {
+                out.browse = true;
+            }
+            let mut right = pos2(at.x + w, y + CTRL_H / 2.0);
+            done = match picked {
+                Some(_) => ui.button(&mut right, tr(zh, "完成", "Done"), Look::Primary, None),
+                None => ui.button(&mut right, tr(zh, "取消", "Cancel"), Look::Secondary, None),
+            };
+            y + CTRL_H - at.y
+        });
+        out.close = close || done;
+        out
     }
 }
 
@@ -123,12 +254,7 @@ impl RuleState {
 
     #[cfg(test)]
     pub fn with_list(mut self, list: Vec<AppInfo>) -> Self {
-        self.apps = Some(AppPicker {
-            search: String::new(),
-            list,
-            rx: None,
-            fresh: true,
-        });
+        self.apps = Some(AppPicker::fixed(list));
         self
     }
 
@@ -292,7 +418,7 @@ impl RuleState {
         let h = if n == 0 {
             56.0
         } else {
-            (n as f32 * H).min(200.0)
+            (n as f32 * H).min((ui.size.y * 0.36).max(200.0))
         } + 8.0;
         let card = Rect::from_min_size(at, vec2(w, h));
         super::editor::well(ui, card);
@@ -355,89 +481,17 @@ impl RuleState {
         h
     }
 
-    /// 选程序的对话框，叠在规则上面。
+    /// 选程序的对话框，叠在规则上面。点一下加进规则，再点一下拿掉。
     pub fn picker(&mut self, ui: &mut Ui, zh: bool, pick: &mut Option<Pick>) {
-        const H: f32 = 48.0;
-        const HEAD: f32 = 30.0;
         let Some(mut p) = self.apps.take() else { return };
-        p.poll();
-        let room = (ui.size.y - 260.0).clamp(H * 3.0, 420.0);
-        let (mut done, mut toggle) = (false, None);
         let title = tr(zh, "添加程序", "Add applications");
-        let close = ui.dialog("apps", 560.0, (title, ""), tr(zh, "关闭", "Close"), |ui, at, w| {
-            if std::mem::take(&mut p.fresh) {
-                ui.focus_text("find");
-            }
-            let opt = TextOpt {
-                hint: tr(zh, "搜索软件", "Search apps"),
-                icon: Some(Icon::Search),
-                ..Default::default()
-            };
-            let r = Rect::from_min_size(at, vec2(w, CTRL_H));
-            let out = ui.text_box("find", r, &mut p.search, opt);
-            if out.changed {
-                ui.scroll_home("apps");
-                ui.redo();
-            }
-            let hits: Vec<&AppInfo> = p.list.iter().filter(|a| a.matches(&p.search)).collect();
-            if out.submitted {
-                toggle = hits.first().map(|a| a.entry.clone());
-            }
-            let view = Rect::from_min_size(at + vec2(-4.0, CTRL_H + 8.0), vec2(w + 8.0, room));
-            if hits.is_empty() {
-                let t = if p.rx.is_some() {
-                    tr(zh, "正在查找…", "Looking for apps…")
-                } else {
-                    tr(zh, "没有找到，可以点“浏览文件”自己选", "Nothing found. Use “Browse files” instead")
-                };
-                ui.text_center(view.center(), t, font(13.0), ui.pal.text_hint);
-            }
-            ui.scroll_box("apps", view, |ui, top| {
-                let mut y = top.y;
-                let mut last = None;
-                for a in &hits {
-                    if last != Some(a.running) {
-                        last = Some(a.running);
-                        let t = if a.running {
-                            tr(zh, "正在运行", "Running")
-                        } else {
-                            tr(zh, "已安装", "Installed")
-                        };
-                        let at = pos2(top.x + 8.0, y + HEAD / 2.0);
-                        ui.text(at, t, font(12.0), ui.pal.text_muted, w);
-                        y += HEAD;
-                    }
-                    let r = Rect::from_min_size(pos2(top.x, y), vec2(view.width() - 14.0, H));
-                    y += H;
-                    if !view.intersects(r) && !ui.acc.on {
-                        continue;
-                    }
-                    let on = self.rule.entries.iter().any(|e| entry_eq(e, &a.entry));
-                    let row = r.with_max_x(r.max.x - 36.0);
-                    let pic = Pic::App(&a.path, Icon::Window);
-                    if ui.list_item(("app", &a.path), row, Some(pic), &a.name, &a.path, on).clicked {
-                        toggle = Some(a.entry.clone());
-                    }
-                    let (icon, c) = if on {
-                        (Icon::Check, ui.pal.accent)
-                    } else {
-                        (Icon::Plus, ui.pal.text_hint)
-                    };
-                    ui.icon(icon, pos2(r.max.x - 18.0, r.center().y), 16.0, c);
-                }
-                y - top.y
-            });
-            let y = view.max.y + 16.0;
-            let mut left = pos2(at.x, y + CTRL_H / 2.0);
-            let t = tr(zh, "浏览文件", "Browse files");
-            if ui.button_left(&mut left, t, Look::Secondary, Some(Icon::Browse)) {
-                *pick = Some(Pick::RuleExe);
-            }
-            let mut right = pos2(at.x + w, y + CTRL_H / 2.0);
-            done = ui.button(&mut right, tr(zh, "完成", "Done"), Look::Primary, None);
-            y + CTRL_H - at.y
-        });
-        if let Some(e) = toggle {
+        let entries = &self.rule.entries;
+        let on = |a: &AppInfo| {
+            let e = a.entry.as_ref();
+            e.is_some_and(|e| entries.iter().any(|x| entry_eq(x, e)))
+        };
+        let out = p.show(ui, zh, title, |a| a.entry.is_some(), Some(&on));
+        if let Some(e) = out.app.and_then(|a| a.entry) {
             let had = self.rule.entries.len();
             self.rule.entries.retain(|x| !entry_eq(x, &e));
             if self.rule.entries.len() == had {
@@ -447,7 +501,10 @@ impl RuleState {
             self.name_from_entries();
             ui.redo();
         }
-        if close || done || pick.is_some() {
+        if out.browse {
+            *pick = Some(Pick::RuleExe);
+        }
+        if out.close || out.browse {
             ui.redo();
         } else {
             self.apps = Some(p);
@@ -649,6 +706,9 @@ impl App {
                 }
                 close
             }
+            Dialog::Apps(p, slot) => self.apps_dialog(ui, p, *slot),
+            Dialog::Replace(st) => self.replace_dialog(ui, st),
+            Dialog::Versions(st) => self.versions_dialog(ui, st),
             Dialog::About => self.about_dialog(ui),
         };
         if close {
@@ -656,6 +716,39 @@ impl App {
         } else {
             self.dialog = Some(d);
         }
+    }
+
+    /// 给动作选一个软件，点了就填上。
+    fn apps_dialog(&mut self, ui: &mut Ui, p: &mut AppPicker, slot: AppSlot) -> bool {
+        let zh = self.zh();
+        let launch = slot == AppSlot::Launch;
+        let usable = |a: &AppInfo| launch || a.file().is_some();
+        let out = p.show(ui, zh, tr(zh, "选择软件", "Choose an app"), usable, None);
+        if out.browse {
+            self.pick(if launch { Pick::LaunchFile } else { Pick::AppFile(slot) });
+        }
+        if let Some(a) = &out.app {
+            let value = if launch { Some(a.launch.as_str()) } else { a.file() };
+            self.fill_app(slot, value.unwrap_or_default());
+        }
+        out.close || out.browse || out.app.is_some()
+    }
+
+    /// 把选好的软件填进正在编辑的动作。
+    pub(super) fn fill_app(&mut self, slot: AppSlot, value: &str) {
+        let Some(kind) = self.front_editor().map(|e| &mut e.node.kind) else {
+            return;
+        };
+        let to = match (slot, kind) {
+            (AppSlot::Launch, ActionKind::LaunchProgram { path, .. }) => path,
+            (AppSlot::Value, ActionKind::If { test } | ActionKind::Check { test, .. }) => &mut test.value,
+            (AppSlot::Target, kind) => match kind.target_mut() {
+                Some(t) => &mut t.app,
+                None => return,
+            },
+            _ => return,
+        };
+        *to = value.to_owned();
     }
 
     fn profile_dialog(&mut self, ui: &mut Ui, st: &mut ProfileState) -> bool {
@@ -1073,6 +1166,15 @@ impl App {
                 };
                 (tr(zh, "删除例外规则", "Delete exception"), t, delete)
             }
+            Confirm::DeleteParam(name) => {
+                let n = self.param_uses(name);
+                let t = if zh {
+                    format!("参数“{name}”用在 {n} 处，删除后那些地方会变成空的。删除后可通过 Ctrl+Z 撤销。")
+                } else {
+                    format!("\"{name}\" is used in {n} place(s), which will become empty. Ctrl+Z undoes this.")
+                };
+                (tr(zh, "删除参数", "Delete parameter"), t, delete)
+            }
             Confirm::DeleteSecret(name) => {
                 let t = if zh {
                     format!("确定删除“{name}”吗？用到它的动作会停在那一步之前。删除后不能撤销，要用就得重新填写。")
@@ -1140,6 +1242,7 @@ impl App {
                 });
             }
             Confirm::DeleteProfile => {}
+            Confirm::DeleteParam(name) => self.delete_param(&name),
             Confirm::DeleteSecret(name) => match crate::vault::remove(&name) {
                 Ok(()) => self.toast(Tone::Info, match zh {
                     true => format!("已删除“{name}”"),

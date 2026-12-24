@@ -1,4 +1,4 @@
-//! 在屏幕上选取控件：高亮光标下的控件，按 Ctrl 选中，Esc 取消。
+//! 在屏幕上选取控件：高亮光标下的控件，按 Ctrl 或回车选中，Esc 取消。
 //!
 //! 鼠标照常能用，所以菜单可以先点开再选里面的项。
 
@@ -16,7 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -57,6 +57,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         let dc = BeginPaint(h, &mut ps);
         TIP.with(|t| {
             let (text, dpi) = &*t.borrow();
+            // 还没有文字时系统也可能要求重画；空文字的指针不能交给 DrawTextW
+            if text.is_empty() {
+                return;
+            }
             let f = font(*dpi);
             let old = SelectObject(dc, f);
             SetBkMode(dc, TRANSPARENT as i32);
@@ -146,6 +150,20 @@ impl Overlay {
         }
     }
 
+    /// 四条边围住这一块，边宽 `b`。
+    fn frame(&self, r: &RECT, b: i32) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        for (e, (x, y, w, h)) in self.edges.iter().zip([
+            (r.left - b, r.top - b, w + 2 * b, b),
+            (r.left - b, r.bottom, w + 2 * b, b),
+            (r.left - b, r.top, b, h),
+            (r.right, r.top, b, h),
+        ]) {
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            unsafe { SetWindowPos(*e, HWND_TOPMOST, x, y, w, h, flags) };
+        }
+    }
+
     fn show(&self, r: Option<RECT>, at: (i32, i32), text: &str) {
         unsafe {
             let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -157,14 +175,7 @@ impl Overlay {
                 SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, flags);
             };
             match r {
-                Some(r) => {
-                    let b = (2 * dpi / 96).max(2);
-                    let (w, h) = (r.right - r.left, r.bottom - r.top);
-                    place(self.edges[0], (r.left - b, r.top - b, w + 2 * b, b));
-                    place(self.edges[1], (r.left - b, r.bottom, w + 2 * b, b));
-                    place(self.edges[2], (r.left - b, r.top, b, h));
-                    place(self.edges[3], (r.right, r.top, b, h));
-                }
+                Some(r) => self.frame(&r, (2 * dpi / 96).max(2)),
                 None => {
                     for e in self.edges {
                         ShowWindow(e, SW_HIDE);
@@ -225,64 +236,186 @@ impl Drop for Overlay {
     }
 }
 
+/// 选取是怎么结束的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picked {
+    Got(Box<UiTarget>),
+    Cancelled,
+    /// 太久没有选
+    Late,
+}
+
+/// 提示条上的几行字：是什么、在哪个窗口、怎么操作。
+fn describe(hit: Option<&UiTarget>, refused: bool, zh: bool) -> String {
+    let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let keys = crate::ui::tr(
+        zh,
+        "按 Ctrl 或回车选中，Esc 取消",
+        "Ctrl or Enter to pick, Esc to cancel",
+    );
+    let Some(t) = hit else {
+        let why = match refused {
+            true => crate::ui::tr(
+                zh,
+                "没选上：这里没有能选的东西，移开一点再按",
+                "Not picked: nothing here. Move a little and try again",
+            ),
+            false => crate::ui::tr(zh, "这里不能选", "Nothing to pick here"),
+        };
+        return format!("{why}\n{keys}");
+    };
+    let mut s = clean(&t.label(zh));
+    if t.nth > 0 {
+        s += &match zh {
+            true => format!("（同名的第 {} 个）", t.nth + 1),
+            false => format!(" (match {})", t.nth + 1),
+        };
+    }
+    let place = [clean(&t.app), clean(&t.title)];
+    let place: Vec<&str> = place
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !place.is_empty() {
+        s += &format!(
+            "\n{}{}",
+            crate::ui::tr(zh, "所在窗口：", "In: "),
+            place.join(" · ")
+        );
+    }
+    format!("{s}\n{keys}")
+}
+
 /// 一直等到用户选好或取消。`clicking` 为真时认能按的那一层。
-pub fn run(clicking: bool, zh: bool) -> Option<UiTarget> {
-    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) < 0 };
+pub fn run(clicking: bool, zh: bool) -> Picked {
+    // 低位表示上次查过之后按下过：别的程序模拟的按键常常一闪而过
+    let look = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) };
     let shown = Overlay::new();
-    let esc = unsafe { RegisterHotKey(null_mut(), 1, 0, VK_ESCAPE as u32) != 0 };
+    let hot = |id: i32, vk: u16| unsafe { RegisterHotKey(null_mut(), id, 0, vk as u32) != 0 };
+    let (esc, enter) = (hot(1, VK_ESCAPE), hot(2, VK_RETURN));
     let end = Instant::now() + LIMIT;
     // 一开始就按着的 Ctrl 不算
-    let mut ready = !held(VK_CONTROL);
+    let mut ready = look(VK_CONTROL) >= 0;
+    look(VK_ESCAPE);
     let mut last: Option<((i32, i32), Instant)> = None;
     let mut found: Option<UiTarget> = None;
-    let out = 'pick: loop {
+    let mut refused = false;
+    let out = loop {
         if Instant::now() > end {
-            break None;
+            break Picked::Late;
         }
+        let mut keys = [false; 2];
         unsafe {
             let mut m: MSG = std::mem::zeroed();
             while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if m.message == WM_HOTKEY {
-                    break 'pick None;
+                    keys[usize::from(m.wParam == 2)] = true;
                 }
                 DispatchMessageW(&m);
             }
         }
-        if !esc && held(VK_ESCAPE) {
-            break None;
+        if keys[0] || !esc && look(VK_ESCAPE) != 0 {
+            break Picked::Cancelled;
         }
         let mut p = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut p) };
         let at = (p.x, p.y);
-        let down = held(VK_CONTROL);
-        if last.is_none_or(|(old, t)| old != at || t.elapsed() > AGAIN) {
+        let ctrl = look(VK_CONTROL);
+        let moved = last.is_none_or(|(old, _)| old != at);
+        if moved || last.is_some_and(|(_, t)| t.elapsed() > AGAIN) {
+            refused &= !moved;
             let hit = under(at, clicking);
-            let keys = crate::ui::tr(zh, "按 Ctrl 选中，Esc 取消", "Ctrl to pick, Esc to cancel");
-            let what = match &hit {
-                Some((t, _)) => t.label(zh),
-                None => crate::ui::tr(zh, "这里不能选", "Nothing to pick here").to_owned(),
-            };
-            shown.show(hit.as_ref().map(|h| h.1), at, &format!("{what}\n{keys}"));
+            let text = describe(hit.as_ref().map(|h| &h.0), refused, zh);
+            shown.show(hit.as_ref().map(|h| h.1), at, &text);
             found = hit.map(|h| h.0);
             last = Some((at, Instant::now()));
         }
-        if down && ready && found.is_some() {
-            // 先收起提示，免得挡着要看的画面
-            drop(shown);
-            break found.map(|t| refine(t, at, clicking));
+        if keys[1] || ready && ctrl != 0 {
+            match found.take() {
+                Some(t) => {
+                    // 先收起提示，免得挡着要看的画面
+                    drop(shown);
+                    break Picked::Got(Box::new(refine(t, at, clicking)));
+                }
+                // 说清楚为什么没选上，接着选
+                None => {
+                    refused = true;
+                    ready = false;
+                    shown.show(None, at, &describe(None, true, zh));
+                }
+            }
         }
-        ready |= !down;
+        ready |= ctrl >= 0;
         std::thread::sleep(Duration::from_millis(20));
     };
-    if esc {
-        unsafe { UnregisterHotKey(null_mut(), 1) };
+    for (id, on) in [(1, esc), (2, enter)] {
+        if on {
+            unsafe { UnregisterHotKey(null_mut(), id) };
+        }
     }
     out
+}
+
+/// 把这些位置框出来给人看一会儿，提示条放在第 `main` 个旁边。
+pub fn flash(all: &[RECT], main: usize, text: &str) {
+    let Some(r) = all.get(main) else { return };
+    let shown = Overlay::new();
+    shown.show(Some(*r), (r.left, r.bottom), text);
+    let others: Vec<Overlay> = all
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != main)
+        .take(12)
+        .map(|(_, r)| {
+            let o = Overlay::new();
+            o.frame(r, 1);
+            o
+        })
+        .collect();
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        unsafe {
+            let mut m: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&m);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(others);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 窗口一建好就可能要重画，那时还没有文字。以前会让整个程序崩溃。
+    #[test]
+    fn painting_before_there_is_text_is_harmless() {
+        let o = Overlay::new();
+        TIP.with(|t| t.borrow_mut().0 = Vec::new());
+        unsafe { SendMessageW(o.tip, WM_PAINT, 0, 0) };
+    }
+
+    #[test]
+    fn the_tip_says_what_and_where() {
+        let t = UiTarget {
+            app: "a.exe".into(),
+            title: "窗口\n甲".into(),
+            name: "下载".into(),
+            nth: 1,
+            by: crate::model::FindBy::Control,
+            ..Default::default()
+        };
+        let s = describe(Some(&t), false, true);
+        assert!(
+            s.contains("下载") && s.contains("第 2 个") && s.contains("a.exe · 窗口 甲"),
+            "{s}"
+        );
+        assert_eq!(s.lines().count(), 3);
+        assert!(describe(None, true, true).starts_with("没选上"));
+    }
 
     /// 把提示条画出来存成图片，供人看。
     #[test]

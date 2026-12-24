@@ -239,6 +239,10 @@ impl Ui {
     // ------------------------------------------------------------ 勾选与单选
 
     /// 左端中点在 `left` 的勾选框；返回 (是否改变, 占用宽度)。
+    pub fn checkbox_width(&mut self, label: &str) -> f32 {
+        self.g.text_width(label, font(14.0)) + 28.0
+    }
+
     pub fn checkbox(&mut self, left: Pos2, on: &mut bool, label: &str) -> (bool, f32) {
         let tw = self.g.text_width(label, font(14.0)) + 10.0;
         let r = Rect::from_min_size(pos2(left.x, left.y - CTRL_H / 2.0), vec2(18.0 + tw, CTRL_H));

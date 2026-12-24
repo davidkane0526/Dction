@@ -1,5 +1,7 @@
 //! 动作页：配置切换、动作列表（选择、拖放、右键菜单、键盘操作）与配套命令。
 
+use std::collections::BTreeSet;
+
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::access::Role;
@@ -9,14 +11,19 @@ use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
 use super::state::Page;
-use super::steps::{delete_step, insert_step, move_step};
+use super::steps::{
+    can_pause, copy_steps, delete_step, delete_steps, fold_mut, hidden, insert_step, move_step,
+    neighbor, paste_steps, pause_mut, paused, step_kinds, unit, whole,
+};
 use super::tr;
 use super::tree::*;
 use super::ui::{id, vk, Cursor, MenuItem, Ui, CTRL_RADIUS};
 use crate::gesture::Dir;
 use crate::keys::InputKey;
-use crate::model::{ActionKind, ActionNode, AppConfig, ExceptionScope, MenuPosition};
+use crate::model::{ActionKind, ActionNode, ActionStep, AppConfig, ExceptionScope, MenuPosition};
+use crate::win_engine::Part;
 
+const F9: u16 = 0x78;
 const ROW_H: f32 = 40.0;
 const TALL_H: f32 = 52.0;
 const SEP_H: f32 = 20.0;
@@ -39,6 +46,14 @@ pub struct ActionsState {
     drag: Drag,
     /// 正在拖动的步骤，编号是第几步。
     pub step_drag: Drag,
+    /// 一起选中的几步属于哪个触发器、是哪些；只选一步时不用它。
+    pub step_marks: (u64, BTreeSet<usize>),
+    /// 按着 Shift 连选时从第几步选起。
+    pub step_from: usize,
+    /// 刚点的是步骤，复制、删除这些快捷键归步骤。
+    pub steps_active: bool,
+    /// 复制或剪切下来的步骤，可以粘贴到别的触发器。
+    pub step_clip: Vec<ActionStep>,
     /// 选中项刚由键盘移动，列表要跟过去。
     reveal: bool,
     /// 打开着的右键菜单里每一项对应的命令。
@@ -115,6 +130,27 @@ pub enum Act {
     /// 第几步（整块一起），移到第几条缝。
     MoveStep(usize, usize),
     DeleteStep(usize),
+    /// 对选中的几步做这件事。
+    Steps(Vec<usize>, Many),
+    /// 收起或展开第几步的“如果”“重复”。
+    Fold(usize, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Many {
+    Run,
+    /// 从这里一直执行到最后
+    RunOn,
+    /// 从这一步起每一步都先停下来
+    Walk,
+    /// 设断点
+    Pause(bool),
+    Copy,
+    Cut,
+    /// 粘贴在它们后面
+    Paste,
+    On(bool),
+    Delete,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,6 +368,10 @@ impl App {
         if ui.shortcut(b'F' as u16, true, false, false) {
             ui.focus_text("search");
         }
+        if ui.shortcut(b'H' as u16, true, false, false) {
+            self.open_replace();
+            ui.redo();
+        }
         for (shift, alt, what) in [
             (false, false, New::Action),
             (true, false, New::Menu),
@@ -352,6 +392,9 @@ impl App {
         }
         if ui.shortcut(b'O' as u16, true, false, false) {
             self.go(Page::Options);
+        }
+        if self.actions.steps_active {
+            self.step_keys(ui, acts);
         }
         if ui.shortcut(b'C' as u16, true, true, false) {
             acts.push(Act::CopyProfile);
@@ -407,6 +450,39 @@ impl App {
         }
     }
 
+    /// 刚点过步骤时，这些快捷键归步骤，不会误删整个触发器。
+    fn step_keys(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let part = self.picked_steps();
+        let Some((n, now)) = self.inspect.as_ref().map(|i| (i.result(), i.step)) else {
+            return;
+        };
+        if ui.shortcut(b'A' as u16, true, false, false) {
+            self.actions.step_marks = (n.id, (0..=n.extra.len()).collect());
+            ui.redo();
+        }
+        for (vk, ctrl, what) in [
+            (b'C' as u16, true, Many::Copy),
+            (b'X' as u16, true, Many::Cut),
+            (vk::DELETE, false, Many::Delete),
+        ] {
+            if ui.shortcut(vk, ctrl, false, false) && !(what != Many::Copy && n.extra.is_empty()) {
+                acts.push(Act::Steps(part.clone(), what));
+            }
+        }
+        if !self.actions.step_clip.is_empty() && ui.shortcut(b'V' as u16, true, false, false) {
+            acts.push(Act::Steps(part.clone(), Many::Paste));
+        }
+        if ui.shortcut(F9, false, false, false) {
+            let on = !part.iter().any(|k| paused(&n, *k));
+            acts.push(Act::Steps(self.picked_steps(), Many::Pause(on)));
+        }
+        for (vk, up) in [(vk::UP, true), (vk::DOWN, false)] {
+            if ui.shortcut(vk, true, false, false) {
+                acts.extend(neighbor(&n, now, up).map(|g| Act::MoveStep(now, g)));
+            }
+        }
+    }
+
     // ------------------------------------------------------------ 命令
 
     pub(super) fn act(&mut self, a: Act) {
@@ -433,6 +509,7 @@ impl App {
             }
             Act::AddStep(kind) => {
                 let at = self.step_after();
+                self.actions.step_marks.1.clear();
                 self.change_steps(at, |n| insert_step(n, at, kind));
             }
             Act::PickKind(step) => self.pick_kind(step),
@@ -441,17 +518,31 @@ impl App {
                     let mut n = i.result();
                     Some((move_step(&mut n, k, gap)?, n))
                 });
+                self.actions.step_marks.1.clear();
                 if let Some((at, n)) = to {
                     self.change_steps(at, |old| *old = n);
                 }
             }
             Act::DeleteStep(k) => {
                 let mut gone = 0;
+                self.actions.step_marks.1.clear();
                 self.change_steps(k.saturating_sub(1), |n| gone = delete_step(n, k));
                 self.note_removed(gone);
             }
+            Act::Steps(part, what) => self.steps_do(part, what),
+            Act::Fold(k, on) => {
+                let Some(ins) = &self.inspect else { return };
+                let (mut n, now) = (ins.result(), ins.step);
+                *fold_mut(&mut n, k) = on;
+                // 正打开的一步收进去了，就停在外面那一步上
+                let at = if hidden(&n, k).contains(&now) { k } else { now };
+                self.actions.step_marks.1.clear();
+                self.change_steps(at, |old| *old = n);
+            }
             Act::ClearSearch => self.actions.search.clear(),
             Act::Select(i) => {
+                self.actions.steps_active = false;
+                self.actions.step_marks.1.clear();
                 if self.actions.selected.replace(i) != Some(i) {
                     self.mark_state_dirty();
                 }
@@ -476,13 +567,9 @@ impl App {
             }
             Act::Run(i) => {
                 if let Some(n) = find_node(&self.config.active_profile().items, i).cloned() {
-                    let t = if zh {
-                        format!("已执行“{}”", n.name)
-                    } else {
-                        format!("Ran \"{}\"", n.name)
-                    };
-                    self.engine.run_by_hand(n);
-                    self.toast(Tone::Info, t);
+                    let name = n.name.clone();
+                    let ok = self.engine.run_by_hand(n);
+                    self.say_ran(&name, ok);
                 }
             }
             Act::Move(i, d) => {
@@ -576,6 +663,161 @@ impl App {
         }
     }
 
+    fn say_ran(&mut self, name: &str, ok: bool) {
+        let t = match (ok, self.zh()) {
+            (true, true) => format!("开始执行“{name}”"),
+            (true, false) => format!("Running \"{name}\""),
+            (false, true) => format!("“{name}”还在执行，这次没有重复开始"),
+            (false, false) => format!("\"{name}\" is still running; not started again"),
+        };
+        self.toast(if ok { Tone::Info } else { Tone::Warning }, t);
+    }
+
+    /// 选中的几步。
+    pub(super) fn picked_steps(&self) -> Vec<usize> {
+        let Some(ins) = &self.inspect else {
+            return Vec::new();
+        };
+        let n = ins.result();
+        let (owner, marks) = &self.actions.step_marks;
+        if *owner == n.id && marks.len() > 1 {
+            whole(&n, marks)
+        } else {
+            // 只选一步时：“否则”“结束”就是它自己
+            unit(&n, ins.step).collect()
+        }
+    }
+
+    /// 点了第 `k` 步。Ctrl 逐个加减，Shift 连着选。返回接下来在右侧打开哪一步。
+    pub(super) fn click_step(&mut self, k: usize, ctrl: bool, shift: bool) -> Option<usize> {
+        let (owner, now) = self.inspect.as_ref().map(|i| (i.base.id, i.step))?;
+        let a = &mut self.actions;
+        a.steps_active = true;
+        if a.step_marks.0 != owner || a.step_marks.1.is_empty() {
+            a.step_marks = (owner, BTreeSet::from([now]));
+            a.step_from = now;
+        }
+        let marks = &mut a.step_marks.1;
+        if shift {
+            *marks = (a.step_from.min(k)..=a.step_from.max(k)).collect();
+            return Some(k);
+        }
+        a.step_from = k;
+        if !ctrl {
+            *marks = BTreeSet::from([k]);
+            return Some(k);
+        }
+        if marks.len() > 1 && marks.remove(&k) {
+            // 打开着的那步总在选中的里面，免得复制、删除时弄错
+            return marks
+                .first()
+                .copied()
+                .filter(|_| k == now || marks.len() == 1);
+        }
+        marks.insert(k);
+        Some(k)
+    }
+
+    fn steps_do(&mut self, part: Vec<usize>, what: Many) {
+        let zh = self.zh();
+        let Some(n) = self.inspect.as_ref().map(|i| i.result()) else {
+            return;
+        };
+        let (Some(first), Some(last)) = (part.first().copied(), part.last().copied()) else {
+            return;
+        };
+        let many = |n: usize| match zh {
+            true => format!("{n} 步"),
+            false => format!("{n} step(s)"),
+        };
+        match what {
+            Many::Run | Many::RunOn | Many::Walk => {
+                let steps = match what {
+                    Many::Run => part,
+                    _ => (first..=n.extra.len()).collect(),
+                };
+                let name = n.name.clone();
+                let walk = what == Many::Walk;
+                let ok = self.engine.run_part(n, Part { steps, walk });
+                self.say_ran(&name, ok);
+                return;
+            }
+            Many::Copy | Many::Cut => {
+                let got = copy_steps(&n, &part);
+                if got.is_empty() {
+                    return;
+                }
+                let t = many(got.len());
+                self.actions.step_clip = got;
+                if what == Many::Copy {
+                    let t = format!("{} {t}", tr(zh, "已复制", "Copied"));
+                    self.toast(Tone::Info, t);
+                    return;
+                }
+                let at = first.saturating_sub(1);
+                self.change_steps(at, |n| {
+                    delete_steps(n, &part);
+                });
+                let t = format!(
+                    "{} {t}{}",
+                    tr(zh, "已剪切", "Cut"),
+                    tr(
+                        zh,
+                        "，可以粘贴到别的触发器",
+                        "; paste them into any trigger"
+                    )
+                );
+                self.toast(Tone::Info, t);
+            }
+            Many::Paste => {
+                let mut to = n;
+                let clip = std::mem::take(&mut self.actions.step_clip);
+                match paste_steps(&mut to, last, &clip) {
+                    Some(at) => {
+                        let owner = to.id;
+                        self.change_steps(at.start, |n| *n = to);
+                        self.actions.step_clip = clip;
+                        // 刚粘贴的留着选中，方便接着操作
+                        self.actions.step_from = at.start;
+                        self.actions.step_marks = (owner, at.collect());
+                        return;
+                    }
+                    None => {
+                        let t = tr(zh, "放不下，步骤已经太多了", "Too many steps to paste");
+                        self.toast(Tone::Warning, t.into());
+                    }
+                }
+                self.actions.step_clip = clip;
+            }
+            Many::Pause(on) => {
+                let now = self.inspect.as_ref().map_or(0, |i| i.step);
+                self.change_steps(now, |n| {
+                    for k in part {
+                        if !on || can_pause(step_kinds(n)[k]) {
+                            *pause_mut(n, k) = on;
+                        }
+                    }
+                });
+                return;
+            }
+            Many::On(on) => {
+                let now = self.inspect.as_ref().map_or(0, |i| i.step);
+                self.change_steps(now, |n| {
+                    for k in part.into_iter().filter(|k| *k > 0) {
+                        n.extra[k - 1].disabled = !on;
+                    }
+                });
+            }
+            Many::Delete => {
+                let mut gone = 0;
+                let at = first.saturating_sub(1);
+                self.change_steps(at, |n| gone = delete_steps(n, &part));
+                self.note_removed(gone);
+            }
+        }
+        self.actions.step_marks.1.clear();
+    }
+
     pub(super) fn node_name(&self, i: u64) -> String {
         find_node(&self.config.active_profile().items, i)
             .map(|n| n.name.clone())
@@ -653,6 +895,8 @@ impl App {
             expanded: false,
             extra: Vec::new(),
             rest_s: 0,
+            pause: false,
+            folded: false,
         };
         self.place(
             parent,
@@ -713,6 +957,8 @@ impl App {
             expanded: true,
             extra: Vec::new(),
             rest_s: 0,
+            pause: false,
+            folded: false,
         });
         let t = tr(
             self.zh(),

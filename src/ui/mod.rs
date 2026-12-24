@@ -28,9 +28,12 @@ mod ime;
 mod kind_picker;
 mod kinds;
 mod options;
+mod params;
 mod pages;
 mod popup;
+mod replace;
 mod secrets;
+mod versions;
 mod snap_page;
 mod steps;
 mod target;
@@ -50,6 +53,8 @@ use std::path::PathBuf;
 pub struct LaunchOptions {
     pub load_notice: Option<String>,
     pub load_notice_level: NoticeLevel,
+    /// 上次运行时崩溃过
+    pub crashed: bool,
     pub screenshot_path: Option<PathBuf>,
     pub updated: bool,
     /// 只看界面：不装钩子、不建托盘、不写自启动、不检查更新。

@@ -189,7 +189,7 @@ impl Menu {
             pal.elevated
         };
         ui.fill(full, RADIUS, fill);
-        ui.stroke(full, RADIUS, 1.0, pal.border);
+        ui.stroke(full, RADIUS, 1.0, pal.edge());
         let top = PAD + self.header();
         if self.header() > 0.0 {
             let t = clean_menu_name(&self.menu.title);
@@ -395,7 +395,7 @@ fn create(menu: PendingPopupMenu, style: Style, on_pick: fn(ActionNode)) -> Opti
     let gfx = match Gfx::new() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("Dction: popup menu unavailable: {e}");
+            crate::logs::error("界面", format!("弹出菜单打不开：{e}"));
             return None;
         }
     };
@@ -558,7 +558,7 @@ impl Win {
             match r {
                 Ok(n) => next = n,
                 Err(e) => {
-                    eprintln!("Dction: popup menu draw failed: {e}");
+                    crate::logs::error("界面", format!("弹出菜单绘制失败：{e}"));
                     return Some(Done::Close);
                 }
             }
@@ -779,6 +779,8 @@ mod tests {
             expanded: false,
             extra: Vec::new(),
             rest_s: 0,
+            pause: false,
+            folded: false,
         }
     }
 

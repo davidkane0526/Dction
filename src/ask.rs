@@ -45,11 +45,16 @@ pub struct Question {
     pub message: String,
     pub options: Vec<String>,
     pub preset: String,
+    /// 断点停下来时的补充说明；有它就多一个“只走一步”
+    pub detail: Option<String>,
     pub until: Instant,
     /// 问之前在最前面的窗口，答完切回去
     pub front: isize,
     slot: Arc<Slot>,
 }
+
+/// 断点处选了“只走一步”时的回答。
+pub const ONE_STEP: &str = "step";
 
 impl Question {
     pub fn new(title: String, how: AskHow, message: String, limit: Duration, front: isize) -> Self {
@@ -59,6 +64,7 @@ impl Question {
             message,
             options: Vec::new(),
             preset: String::new(),
+            detail: None,
             until: Instant::now() + limit,
             front,
             slot: Arc::default(),

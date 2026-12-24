@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::model::{ActionKind, CmpOp, Subject, Test, UiLanguage, UiTarget, VarOp};
+use crate::model::{ActionKind, CmpOp, Param, Subject, Test, UiLanguage, UiTarget, VarOp};
 
 const MAX_VARS: usize = 1_000;
 const MAX_VALUE_CHARS: usize = 64 * 1024;
@@ -38,9 +38,22 @@ pub fn valid_name(name: &str) -> bool {
         && !name.contains(|c: char| c.is_control() || matches!(c, '{' | '}' | '='))
 }
 
-/// 没设过的变量是空的。
+/// 参数页里填好的值，跟着配置走。
+static PARAMS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+pub fn set_params(all: &[Param]) {
+    let new = all.iter().map(|p| (p.name.clone(), p.value.clone())).collect();
+    *PARAMS.lock().unwrap_or_else(|p| p.into_inner()) = new;
+}
+
+/// 没设过的变量用同名参数的值，再没有就是空的。
 pub fn var(name: &str) -> String {
-    vars().get(name.trim()).cloned().unwrap_or_default()
+    let name = name.trim();
+    if let Some(v) = vars().get(name) {
+        return v.clone();
+    }
+    let params = PARAMS.lock().unwrap_or_else(|p| p.into_inner());
+    params.get(name).cloned().unwrap_or_default()
 }
 
 /// 名字不合规或变量太多时不写，返回假。
@@ -64,7 +77,15 @@ pub fn set_var(name: &str, value: &str) -> bool {
     true
 }
 
+/// 变量和参数，同名的以变量为准。
 pub fn all_vars() -> Vec<(String, String)> {
+    let mut all = PARAMS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    all.extend(set_vars());
+    all.into_iter().collect()
+}
+
+/// 运行中赋过值的变量。
+pub fn set_vars() -> Vec<(String, String)> {
     vars().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 

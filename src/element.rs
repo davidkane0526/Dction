@@ -499,6 +499,12 @@ pub fn wait(
             WaitWhat::WindowOpens => main_window(t).is_some(),
             WaitWhat::WindowCloses => main_window(t).is_none(),
             WaitWhat::Appears => there(t)?,
+            // 画面上的文字、固定位置没有“灰掉”一说
+            WaitWhat::Ready if t.by != FindBy::Control => there(t)?,
+            WaitWhat::Ready => locate(t)?.is_some_and(|(_, e)| unsafe {
+                e.CurrentIsEnabled().is_ok_and(|b| b.as_bool())
+                    && !e.CurrentIsOffscreen().is_ok_and(|b| b.as_bool())
+            }),
             WaitWhat::Goes => !there(t)?,
         };
         Ok(ok.then_some(Done::Ok))
@@ -571,14 +577,20 @@ fn click_point(h: HWND, (x, y): (i32, i32), how: Press, click: ClickAt) -> Resul
         return Err(Miss::Failed(say("系统没有允许切换到目标窗口", "Windows did not allow switching to the target window")));
     }
     let hit = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    if hit.is_null() {
+        return Err(Miss::Failed(say("目标在屏幕外面", "the target is off the screen")));
+    }
     if hit != h {
-        return Err(Miss::Failed("目标被别的窗口挡住了，或在屏幕外面".into()));
+        let by = crate::ui::program_of(hit).unwrap_or_default();
+        let by = by.rsplit('\\').next().unwrap_or("").to_owned();
+        return Err(Miss::Failed(format!("{} {by}", say("目标被别的窗口挡住了：", "another window covers the target:")).trim().to_owned()));
     }
     match click(x, y, how) {
         true => Ok(()),
-        false => Err(Miss::Failed(
-            "点击没有发出去，目标程序可能以管理员身份运行".into(),
-        )),
+        false => Err(Miss::Failed(say(
+            "点击没有发出去，目标程序可能以管理员身份运行",
+            "the click was blocked; the target app may be running as administrator",
+        ))),
     }
 }
 
@@ -611,32 +623,39 @@ unsafe fn reveal(u: &IUIAutomation, e: &Element) {
         let Some(p) = pattern::<IUIAutomationScrollPattern>(&at, UIA_ScrollPatternId) else {
             continue;
         };
-        if !p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()) {
+        let tall = p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool());
+        let wide = p.CurrentHorizontallyScrollable().is_ok_and(|b| b.as_bool());
+        if !tall && !wide {
             continue;
         }
         for _ in 0..40 {
             let (Some(view), Some(r)) = (rect_of(&at), rect_of(e)) else {
                 return;
             };
-            let y = middle(&r).1;
-            let step = if y >= view.bottom {
-                ScrollAmount_LargeIncrement
-            } else if y < view.top {
-                ScrollAmount_LargeDecrement
-            } else {
-                return;
+            let way = |can: bool, at: i32, low: i32, high: i32| match can {
+                true if at >= high => ScrollAmount_LargeIncrement,
+                true if at < low => ScrollAmount_LargeDecrement,
+                _ => ScrollAmount_NoAmount,
             };
-            let before = r.top;
-            if p.Scroll(ScrollAmount_NoAmount, step).is_err() {
-                return;
+            let (x, y) = middle(&r);
+            let x = way(wide, x, view.left, view.right);
+            let y = way(tall, y, view.top, view.bottom);
+            if x == ScrollAmount_NoAmount && y == ScrollAmount_NoAmount {
+                break;
+            }
+            if p.Scroll(x, y).is_err() {
+                break;
             }
             std::thread::sleep(Duration::from_millis(40));
             // 滚到头了
-            if rect_of(e).is_none_or(|r| r.top == before) {
-                return;
+            if rect_of(e).is_none_or(|n| (n.left, n.top) == (r.left, r.top)) {
+                break;
             }
         }
-        return;
+        // 外面可能还套着一层能滚的
+        if !hidden() {
+            return;
+        }
     }
 }
 
@@ -789,6 +808,31 @@ unsafe fn choose_option(h: HWND, e: &Element, text: &str) -> bool {
     done
 }
 
+/// 焦点是不是在它里面的某个控件上。
+unsafe fn holds_focus(u: &IUIAutomation, e: &Element) -> bool {
+    let (Ok(mut at), Ok(walker)) = (u.GetFocusedElement(), u.ControlViewWalker()) else {
+        return false;
+    };
+    for _ in 0..4 {
+        if u.CompareElements(&at, e).is_ok_and(|b| b.as_bool()) {
+            return true;
+        }
+        match walker.GetParentElement(&at) {
+            Ok(p) => at = p,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// 打字之后看一眼：读得到，而且一直是空的，多半没写进去。
+pub fn still_empty(t: &UiTarget) -> bool {
+    (0..6).all(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        text(t).is_some_and(|s| s.trim().is_empty())
+    })
+}
+
 unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done, Miss> {
     let role = e.CurrentControlType().map_or(0, |c| c.0);
     let mut typed = false;
@@ -845,10 +889,13 @@ unsafe fn fill(h: HWND, e: &Element, text: &str, click: ClickAt) -> Result<Done,
     if !raise(h) {
         return Err(Miss::Failed(say("系统没有允许切换到目标窗口", "Windows did not allow switching to the target window")));
     }
-    let focused = || {
-        std::thread::sleep(Duration::from_millis(80));
-        e.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool())
-    };
+    let u = client()?;
+    // 有的控件过一会儿才得到焦点；焦点也可能落在它里面的输入框上
+    let focused = || (0..8).any(|_| {
+        std::thread::sleep(Duration::from_millis(60));
+        e.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()) || holds_focus(&u, e)
+    });
+    reveal(&u, e);
     let _ = e.SetFocus();
     if !focused() {
         click_element(h, e, Press::Click, click)?;
@@ -931,6 +978,49 @@ pub fn act(
             }
             Op::Fill(text) => fill(h, &e, text, click),
             Op::Read => read(&e).map(Done::Text),
+        }
+    }
+}
+
+/// 现在能找到的所有目标在屏幕上的位置，以及执行时会用第几个。
+pub fn preview(t: &UiTarget, window: bool) -> Result<(Vec<RECT>, usize), Miss> {
+    let frame = |h: HWND| {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(h, &mut r) };
+        r
+    };
+    if window {
+        let h = main_window(t).ok_or(Miss::NotFound)?;
+        return Ok((vec![frame(h)], 0));
+    }
+    let dot = |(x, y): (i32, i32)| RECT { left: x - 8, top: y - 8, right: x + 8, bottom: y + 8 };
+    match t.by {
+        FindBy::Point => {
+            let h = main_window(t).ok_or(Miss::NotFound)?;
+            Ok((vec![dot(point_in(h, t).ok_or(Miss::NotFound)?)], 0))
+        }
+        FindBy::Text => look(t)?.map(|s| (vec![dot(s.at)], 0)).ok_or(Miss::NotFound),
+        FindBy::Control => {
+            // 网页要被问过才开始提供控件
+            if !exists(t) {
+                return Err(Miss::NotFound);
+            }
+            let (h, e) = locate(t)?.ok_or(Miss::NotFound)?;
+            let u = client()?;
+            unsafe {
+                let one = rect_of(&e).ok_or(Miss::NotFound)?;
+                let mut all = matches(&u, h, t).unwrap_or_default();
+                let id = |e: &Element| e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default();
+                if !t.id.is_empty() && all.iter().any(|e| id(e).trim() == t.id) {
+                    all.retain(|e| id(e).trim() == t.id);
+                }
+                let key = |r: &RECT| (r.left, r.top, r.right, r.bottom);
+                let rects: Vec<RECT> = all.iter().filter_map(|e| rect_of(e)).collect();
+                match rects.iter().position(|r| key(r) == key(&one)) {
+                    Some(i) => Ok((rects, i)),
+                    None => Ok((vec![one], 0)),
+                }
+            }
         }
     }
 }
@@ -1400,6 +1490,15 @@ mod tests {
         let short = Duration::from_millis(200);
         assert_eq!(click(&t("灰的", 0), short), Err(Miss::NotFound));
         assert_eq!(click(&t("没有", 0), short), Err(Miss::NotFound));
+        let ready = |n: &str| wait(WaitWhat::Ready, &t(n, 0), short, &stop);
+        assert_eq!(ready("灰的"), Err(Miss::NotFound));
+        // 两个同名的都列出来，并说清会用哪个
+        let second = UiTarget { nth: 1, ..t("继续", 0) };
+        let (all, at) = preview(&second, false).unwrap();
+        assert_eq!((all.len(), at), (2, 1));
+        assert!(all[1].top > all[0].top);
+        assert!(preview(&t("没有", 0), false).is_err());
+        assert_eq!(preview(&t("", 0), true).unwrap().0.len(), 1);
         // 名称写一部分也行
         assert!(exists(&t("灰", 0)) && !exists(&t("灰", UIA_EditControlTypeId.0)));
 

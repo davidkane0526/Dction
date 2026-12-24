@@ -3,14 +3,15 @@
 use emath::{pos2, vec2, Rect};
 
 use super::access::Role;
-use super::app::{App, Cmd};
-use super::editor::{Ask, Ctx, Editor};
+use super::app::{App, AppSlot, Cmd, Tone};
+use super::editor::{app_box, Ask, Ctx, Editor};
 use super::gfx::font;
 use super::icons::Icon;
 use super::text::TextOpt;
 use super::tr;
-use super::ui::{Rows, Ui, CTRL_H, CTRL_RADIUS};
+use super::ui::{Look, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use crate::model::{ActionKind, FindBy, UiTarget, MAX_WAIT_S};
+use crate::picker::Picked;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Want {
@@ -82,11 +83,19 @@ impl Ctx<'_> {
             ed.asks.push(Ask::PickTarget(want == Want::Click));
         }
         rows.y += 40.0 + 8.0;
+        if set && t.has_window() {
+            let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+            let b = tr(zh, "看看找不找得到", "Test the match");
+            if ui.button_left(&mut left, b, Look::Secondary, Some(Icon::Search)) {
+                ed.asks.push(Ask::FindTarget(t.clone(), window));
+            }
+            rows.y += CTRL_H + 8.0;
+        }
         if !set {
             let d = tr(
                 zh,
-                "Dction 会先让开。把光标移到目标上，按 Ctrl 选中，按 Esc 取消。也可以在下面直接填写。",
-                "Dction steps aside. Point at the target and press Ctrl to pick it, or Esc to cancel. You can also fill in the fields below.",
+                "Dction 会先让开。把光标移到目标上，按 Ctrl 或回车选中，按 Esc 取消。也可以在下面直接填写。",
+                "Dction steps aside. Point at the target and press Ctrl or Enter to pick it, or Esc to cancel. You can also fill in the fields below.",
             );
             rows.y += ui.hint(rows.at(), rows.w, d) + 8.0;
         }
@@ -175,7 +184,17 @@ impl Ctx<'_> {
             ),
         ] {
             let mut col = Rows::new(pos2(rows.x + (half + 8.0) * i as f32, y), half);
-            line(ui, &mut col, name, value, hint);
+            if i == 0 {
+                col.y += ui.label(col.at(), name);
+                let r = Rect::from_min_size(col.at(), vec2(col.w, CTRL_H));
+                ui.name_next(name);
+                if app_box(ui, r, name, value, hint, zh) {
+                    ed.asks.push(Ask::PickApp(AppSlot::Target));
+                }
+                col.y += CTRL_H + 12.0;
+            } else {
+                line(ui, &mut col, name, value, hint);
+            }
             bottom = bottom.max(col.y);
         }
         rows.y = bottom;
@@ -262,13 +281,93 @@ impl App {
         let got = match rx.try_recv() {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => None,
-            Ok(t) => t,
+            Ok(t) => Some(t),
         };
         self.picking = None;
         self.cmds.push(Cmd::Raise);
-        if let Some(t) = got {
-            self.picked_target(t);
+        let zh = self.zh();
+        match got {
+            Some(Picked::Got(t)) => {
+                let what = t.label(zh);
+                self.picked_target(*t);
+                self.toast(
+                    Tone::Success,
+                    format!("{}{what}", tr(zh, "已选取：", "Picked: ")),
+                );
+            }
+            Some(Picked::Cancelled) => {
+                self.toast(Tone::Info, tr(zh, "已取消选取", "Picking cancelled").into())
+            }
+            Some(Picked::Late) => self.toast(
+                Tone::Warning,
+                tr(
+                    zh,
+                    "两分钟没有选中东西，选取已结束，可以重新选取",
+                    "Nothing was picked for two minutes. Try again",
+                )
+                .into(),
+            ),
+            None => self.toast(
+                Tone::Error,
+                tr(
+                    zh,
+                    "选取中途出错，详情见日志",
+                    "Picking failed. See the log",
+                )
+                .into(),
+            ),
         }
+    }
+
+    /// 找一遍，把找到的框在屏幕上，不点也不改。
+    pub(super) fn find_target(&mut self, t: UiTarget, window: bool) {
+        if self.inert || self.finding.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (wake, zh) = (self.wake.clone(), self.zh());
+        self.finding = Some(rx);
+        std::thread::spawn(move || {
+            use crate::element::Miss;
+            let (tone, text, all) = match crate::element::preview(&t, window) {
+                Ok((all, at)) => {
+                    let s = match (all.len(), zh) {
+                        (1, true) => "找到了，已经框出来".to_owned(),
+                        (1, false) => "Found and outlined".to_owned(),
+                        (n, true) => format!("找到 {n} 个同样的，会用粗框的第 {} 个", at + 1),
+                        (n, false) => {
+                            format!("{n} matches; number {} (thick outline) is used", at + 1)
+                        }
+                    };
+                    (Tone::Success, s, Some((all, at)))
+                }
+                Err(Miss::Failed(e)) => (Tone::Error, e, None),
+                Err(_) => {
+                    let s = tr(
+                        zh,
+                        "现在找不到。确认目标窗口开着；页面改过的话，重新选取一次",
+                        "Not found. Check that the window is open, or pick it again if the page changed",
+                    );
+                    (Tone::Warning, s.to_owned(), None)
+                }
+            };
+            let _ = tx.send((tone, text.clone()));
+            wake();
+            if let Some((all, at)) = all {
+                crate::picker::flash(&all, at, &text);
+            }
+        });
+    }
+
+    pub(super) fn poll_found(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.finding else { return };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {}
+            Ok((tone, text)) => self.toast(tone, text),
+        }
+        self.finding = None;
     }
 
     pub(super) fn picked_target(&mut self, new: UiTarget) {

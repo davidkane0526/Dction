@@ -1,5 +1,6 @@
 //! 一个触发器里的动作按顺序增删和移动；“如果”“重复”连同里面的动作算一整块。
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::flow::{Block, Blocks};
@@ -36,6 +37,8 @@ pub fn unit(n: &ActionNode, k: usize) -> Range<usize> {
 fn unpack(n: &ActionNode) -> Vec<ActionStep> {
     let main = ActionStep {
         kind: n.kind.clone(),
+        pause: n.pause,
+        folded: n.folded,
         ..Default::default()
     };
     std::iter::once(main).chain(n.extra.iter().cloned()).collect()
@@ -51,6 +54,7 @@ fn pack(n: &mut ActionNode, mut v: Vec<ActionStep>) {
         v.remove(0)
     };
     n.kind = first.kind;
+    (n.pause, n.folded) = (first.pause, first.folded);
     n.extra = v;
 }
 
@@ -116,6 +120,112 @@ pub fn delete_step(n: &mut ActionNode, k: usize) -> usize {
     v.drain(part.clone());
     pack(n, v);
     part.len()
+}
+
+/// 选中的这些步；选到“如果”“否则”“结束”这类边上的，就把整块包进来。从小到大。
+pub fn whole(n: &ActionNode, picked: &BTreeSet<usize>) -> Vec<usize> {
+    let mut all: BTreeSet<usize> = picked.range(..=n.extra.len()).copied().collect();
+    let blocks = blocks(n).blocks;
+    loop {
+        let old = all.len();
+        for b in &blocks {
+            let edge = [Some(b.start), b.other, Some(b.end)];
+            if edge.into_iter().flatten().any(|e| all.contains(&e)) {
+                all.extend(b.start..=b.end.min(n.extra.len()));
+            }
+        }
+        if all.len() == old {
+            return all.into_iter().collect();
+        }
+    }
+}
+
+/// 弹出菜单、屏蔽按键只能当第一步，不能带走也不能去掉。
+fn stays(n: &ActionNode, k: usize) -> bool {
+    k == 0 && first_is_fixed(n)
+}
+
+pub fn copy_steps(n: &ActionNode, picked: &[usize]) -> Vec<ActionStep> {
+    let all = unpack(n);
+    let can = picked.iter().filter(|k| !stays(n, **k));
+    can.filter_map(|k| all.get(*k).cloned()).collect()
+}
+
+/// 去掉这几步，返回去掉了多少；一步不剩时留一个空的。
+pub fn delete_steps(n: &mut ActionNode, picked: &[usize]) -> usize {
+    let all = unpack(n);
+    let len = all.len();
+    let gone = |k: usize| picked.contains(&k) && !stays(n, k);
+    let left: Vec<_> = all.into_iter().enumerate().filter(|(k, _)| !gone(*k)).map(|s| s.1).collect();
+    let count = len - left.len();
+    pack(n, left);
+    count
+}
+
+/// 接在第 `k` 步（或整块）后面；唯一的一步还空着时直接换掉它。
+/// 返回新步骤的位置，放不下时什么也不做。
+pub fn paste_steps(n: &mut ActionNode, k: usize, new: &[ActionStep]) -> Option<Range<usize>> {
+    let blank = n.extra.is_empty() && n.kind.is_incomplete() && !first_is_fixed(n);
+    let at = if blank { 0 } else { unit(n, k).end };
+    let mut v = if blank { Vec::new() } else { unpack(n) };
+    if new.is_empty() || v.len() + new.len() > MAX_EXTRA_STEPS + 1 {
+        return None;
+    }
+    v.splice(at..at, new.iter().cloned());
+    pack(n, v);
+    Some(at..at + new.len())
+}
+
+/// 第 `k` 步的断点。
+pub fn pause_mut(n: &mut ActionNode, k: usize) -> &mut bool {
+    match k.checked_sub(1) {
+        Some(i) => &mut n.extra[i].pause,
+        None => &mut n.pause,
+    }
+}
+
+pub fn fold_mut(n: &mut ActionNode, k: usize) -> &mut bool {
+    match k.checked_sub(1) {
+        Some(i) => &mut n.extra[i].folded,
+        None => &mut n.folded,
+    }
+}
+
+/// 断点能不能设在这一步：“重复”“否则”“结束”只管走向，不会停在上面。
+pub fn can_pause(k: &ActionKind) -> bool {
+    !matches!(k, ActionKind::Repeat { .. } | ActionKind::Else | ActionKind::End) && !k.is_folder()
+}
+
+pub fn paused(n: &ActionNode, k: usize) -> bool {
+    k.checked_sub(1).map_or(n.pause, |i| n.extra[i].pause) && can_pause(step_kinds(n)[k])
+}
+
+/// 第 `k` 步收起了哪些；没有收起时为空。
+pub fn hidden(n: &ActionNode, k: usize) -> Range<usize> {
+    let on = k.checked_sub(1).map_or(n.folded, |i| n.extra[i].folded);
+    match blocks(n).starting(k).filter(|_| on) {
+        Some(b) => k + 1..(b.end + 1).min(n.extra.len() + 1),
+        None => k + 1..k + 1,
+    }
+}
+
+/// 列表里看得见的步骤。
+pub fn shown(n: &ActionNode) -> Vec<usize> {
+    let (mut out, mut k) = (Vec::new(), 0);
+    while k <= n.extra.len() {
+        out.push(k);
+        k = hidden(n, k).end;
+    }
+    out
+}
+
+/// 展开收着第 `k` 步的那些块。
+pub fn unfold_to(n: &mut ActionNode, k: usize) {
+    for b in blocks(n).blocks {
+        if b.start < k && k <= b.end {
+            *fold_mut(n, b.start) = false;
+        }
+    }
 }
 
 fn end() -> ActionStep {
@@ -240,6 +350,55 @@ mod tests {
         let down = neighbor(&n, 0, false).unwrap();
         assert_eq!(move_step(&mut n, 0, down), Some(1));
         assert_eq!(list(&n), [9, 15, 5, 18]);
+    }
+
+    #[test]
+    fn several_steps_are_taken_together() {
+        let n = node(&[4, 15, 5, 16, 7, 18, 9]);
+        let pick = |v: &[usize]| whole(&n, &v.iter().copied().collect());
+        // 碰到块的边就要整块，只在里面则不用；不相邻的也行
+        assert_eq!(pick(&[6]), [6]);
+        assert_eq!(pick(&[0, 2, 6, 40]), [0, 2, 6]);
+        assert_eq!(pick(&[0, 1]), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(pick(&[5, 6]), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(copy_steps(&n, &[0, 6]).len(), 2);
+        let two = copy_steps(&n, &pick(&[0, 1]));
+        let mut m = n.clone();
+        assert_eq!((delete_steps(&mut m, &pick(&[1])), list(&m)), (5, vec![4, 9]));
+        assert_eq!(paste_steps(&mut m, 0, &two), Some(1..7));
+        assert_eq!(list(&m), [4, 4, 15, 5, 16, 7, 18, 9]);
+        // 整块后面，不是插进块里
+        assert_eq!(paste_steps(&mut m, 2, &two[..1]), Some(7..8));
+        // 空的触发器直接换掉那一步
+        let mut empty = node(&[4]);
+        assert_eq!(paste_steps(&mut empty, 0, &two), Some(0..6));
+        assert_eq!(list(&empty), [4, 15, 5, 16, 7, 18]);
+        // 弹出菜单只能当第一步
+        let mut menu = node(&[2, 4]);
+        assert_eq!(copy_steps(&menu, &[0, 1]).len(), 1);
+        assert_eq!((delete_steps(&mut menu, &[0, 1]), list(&menu)), (1, vec![2]));
+        let many = vec![two[0].clone(); MAX_EXTRA_STEPS + 2];
+        assert_eq!(paste_steps(&mut menu, 0, &many), None);
+    }
+
+    #[test]
+    fn folded_blocks_hide_their_steps() {
+        // 如果[重复[5] 7] 9
+        let mut n = node(&[15, 17, 5, 18, 7, 18, 9]);
+        assert_eq!(shown(&n), [0, 1, 2, 3, 4, 5, 6]);
+        *fold_mut(&mut n, 1) = true;
+        assert_eq!((shown(&n), hidden(&n, 1)), (vec![0, 1, 4, 5, 6], 2..4));
+        *fold_mut(&mut n, 0) = true;
+        assert_eq!(shown(&n), [0, 6]);
+        // 收着的块移动后还是收着的，断点也跟着走
+        *pause_mut(&mut n, 2) = true;
+        assert_eq!(move_step(&mut n, 0, 7), Some(1));
+        assert_eq!((shown(&n), paused(&n, 3)), (vec![0, 1], true));
+        // 要看里面的第 3 步，两层都打开
+        unfold_to(&mut n, 3);
+        assert_eq!(shown(&n).len(), 7);
+        *pause_mut(&mut n, 2) = true;
+        assert!(!paused(&n, 2), "“重复”上不会停");
     }
 
     #[test]

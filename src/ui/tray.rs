@@ -186,7 +186,7 @@ impl TrayHandle {
             match Self::new_windows(wake, zh, paused, on_toggle_pause) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    eprintln!("Dction: tray icon unavailable: {e}");
+                    crate::logs::error("界面", format!("托盘图标不可用：{e}"));
                     None
                 }
             }

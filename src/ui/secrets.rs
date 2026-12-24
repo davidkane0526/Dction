@@ -14,8 +14,6 @@ use super::widgets::Note;
 use crate::flow::valid_name;
 use crate::vault::{self, wipe, MAX_CHARS};
 
-const FORM_W: f32 = 640.0;
-
 /// 正在填的一项。
 #[derive(Default)]
 pub struct Draft {
@@ -46,7 +44,7 @@ impl App {
             pos2(area.min.x - 4.0, top),
             pos2(area.max.x + 4.0, area.max.y),
         );
-        let w = area.width().min(FORM_W);
+        let w = area.width();
         ui.scroll("secrets", view, |ui, top| {
             let mut at = top + vec2(4.0, 0.0);
             at.y += ui.panel("draft", at, w, vec2(16.0, 14.0), |ui, at, w| {

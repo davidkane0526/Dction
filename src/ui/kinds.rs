@@ -1,8 +1,12 @@
 //! 动作编辑器里各种类型的参数。
 
+use std::ops::Range;
+
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::Pick;
+use super::app::{AppSlot, Pick};
+use super::apps::Pic;
+use super::dialogs::AppPicker;
 use super::editor::{well, Ask, Ctx, Editor, Target};
 use super::gfx::font;
 use super::icons::Icon;
@@ -82,8 +86,9 @@ fn choose<T: PartialEq + Copy>(
     value: &mut T,
     options: &[(T, &str)],
 ) -> bool {
-    let right = ui.row(rows, title, "", 256.0);
-    let changed = ui.dropdown(title, right, 248.0, value, options);
+    let w = (rows.w - 140.0).clamp(180.0, 248.0);
+    let right = ui.row(rows, title, "", w + 8.0);
+    let changed = ui.dropdown(title, right, w, value, options);
     if changed {
         ui.redo();
     }
@@ -206,23 +211,7 @@ impl Ctx<'_> {
                 params,
                 show_mode: mode,
             } => {
-                let hint = tr(
-                    zh,
-                    r"例如 C:\Windows\notepad.exe",
-                    r"e.g. C:\Windows\notepad.exe",
-                );
-                let t = tr(zh, "程序、文件或文件夹", "Program, file or folder");
-                field(ui, rows, t, path, hint);
-                let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
-                for (t, p) in [
-                    (tr(zh, "选择文件", "Choose file"), Pick::LaunchFile),
-                    (tr(zh, "选择文件夹", "Choose folder"), Pick::LaunchFolder),
-                ] {
-                    if ui.button_left(&mut left, t, Look::Secondary, None) {
-                        ed.asks.push(Ask::Pick(p));
-                    }
-                }
-                rows.y += CTRL_H + 12.0;
+                self.program(ui, rows, ed, path);
                 field(
                     ui,
                     rows,
@@ -433,7 +422,7 @@ impl Ctx<'_> {
                 rows.y += ui.hint(rows.at(), rows.w, t);
             }
             ActionKind::If { test } => {
-                self.test(ui, rows, test, false);
+                self.test(ui, rows, test, &mut ed.asks, false);
                 self.test_target(ui, rows, ed, test);
                 let t = tr(
                     zh,
@@ -488,6 +477,7 @@ impl Ctx<'_> {
                 let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
                 let all = [
                     (WaitWhat::Appears, tr(zh, "控件出现", "A control appears")),
+                    (WaitWhat::Ready, tr(zh, "控件可以操作（看得见、没有灰掉）", "A control is ready (visible and enabled)")),
                     (WaitWhat::Goes, tr(zh, "控件消失", "A control goes away")),
                     (WaitWhat::WindowOpens, tr(zh, "窗口打开", "A window opens")),
                     (WaitWhat::WindowCloses, tr(zh, "窗口关闭", "A window closes")),
@@ -557,7 +547,7 @@ impl Ctx<'_> {
                 rows.y = sub.y;
             }
             ActionKind::Check { test, limit_s } => {
-                self.test(ui, rows, test, false);
+                self.test(ui, rows, test, &mut ed.asks, false);
                 self.test_target(ui, rows, ed, test);
                 let mut t = tr(
                     zh,
@@ -683,6 +673,65 @@ impl Ctx<'_> {
         pos2(rows.x + rows.w, cy)
     }
 
+    /// 要启动什么：从名单里选软件，或自己找文件；还没填时直接列出在运行的。
+    fn program(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, path: &mut String) {
+        let zh = self.zh;
+        let t = tr(zh, "程序、文件或文件夹", "Program, file or folder");
+        rows.y += ui.label(rows.at(), t);
+        let empty = path.trim().is_empty();
+        let mut r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+        if !empty {
+            let c = ui.pal.text_muted;
+            ui.pic(Pic::App(path, Icon::Launch), pos2(r.min.x + 14.0, r.center().y), 28.0, c);
+            r.min.x += 38.0;
+        }
+        let opt = TextOpt {
+            hint: tr(zh, "从下面选，或直接填写路径", "Pick below, or enter a path"),
+            ..Default::default()
+        };
+        ui.name_next(t);
+        ui.text_box(t, r, path, opt);
+        rows.y += CTRL_H + 10.0;
+        let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+        for (t, icon, ask) in [
+            (tr(zh, "选择软件", "Choose app"), Icon::Apps, Ask::PickApp(AppSlot::Launch)),
+            (tr(zh, "文件", "File"), Icon::Browse, Ask::Pick(Pick::LaunchFile)),
+            (tr(zh, "文件夹", "Folder"), Icon::Folder, Ask::Pick(Pick::LaunchFolder)),
+        ] {
+            if ui.button_left(&mut left, t, Look::Secondary, Some(icon)) {
+                ed.asks.push(ask);
+            }
+        }
+        rows.y += CTRL_H + 14.0;
+        if !empty {
+            ed.running = None;
+            return;
+        }
+        let wake = ui.icons.wake.clone();
+        let p = ed.running.get_or_insert_with(|| AppPicker::running(wake));
+        p.poll();
+        if p.list.is_empty() {
+            return;
+        }
+        rows.y += ui.label(rows.at(), tr(zh, "正在运行", "Running now"));
+        // 宽的时候排成几列
+        const H: f32 = 48.0;
+        let cols = ((rows.w / 260.0) as usize).clamp(1, 3);
+        let w = (rows.w - 8.0 * (cols - 1) as f32) / cols as f32;
+        let shown = p.list.len().min(8);
+        for (i, a) in p.list.iter().take(shown).enumerate() {
+            let at = vec2((i % cols) as f32 * (w + 8.0), (i / cols) as f32 * H);
+            let r = Rect::from_min_size(rows.at() + at, vec2(w, H - 2.0));
+            let pic = Pic::App(&a.path, Icon::Window);
+            let file = a.path.rsplit('\\').next().unwrap_or("");
+            if ui.list_item(("run", &a.path), r, Some(pic), &a.name, file, false).clicked {
+                *path = a.launch.clone();
+                ui.redo();
+            }
+        }
+        rows.y += shown.div_ceil(cols) as f32 * H + 10.0;
+    }
+
     /// 判断控件时，接着选是哪个控件。
     fn test_target(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, test: &mut Test) {
         if test.subject.needs_target() {
@@ -739,6 +788,9 @@ impl Ctx<'_> {
             for n in vars {
                 let t = format!("%km_var{{{n}}}");
                 all.push((n, t, Some(Icon::Ask)));
+            }
+            for p in &self.cfg.params {
+                all.push((p.name.clone(), format!("%km_var{{{}}}", p.name), Some(Icon::Variable)));
             }
             let fixed = preset_templates(zh).into_iter();
             all.extend(
@@ -1282,6 +1334,24 @@ impl Ctx<'_> {
         toggle(ui, &mut sub, t, "", return_cursor);
         rows.y = sub.y + 4.0;
 
+        let s = &mut ed.seq;
+        if recording {
+            s.from.get_or_insert(steps.len());
+            s.nothing = false;
+        } else if let Some(from) = s.from.take() {
+            s.nothing = steps.len() <= from;
+        }
+        if s.nothing {
+            let t = tr(
+                zh,
+                "没有录到按键。目标程序以管理员身份运行时，Dction 收不到它的按键，也要用管理员身份打开 Dction；点在 Dction 自己窗口里的操作不会录。",
+                "Nothing was recorded. If the target app runs as administrator, run Dction as administrator too. Clicks inside Dction are not recorded.",
+            );
+            let c = ui.pal.warning;
+            rows.y += ui.paragraph(rows.at(), t, font(12.0), c, rows.w) + 8.0;
+        }
+        let s = &mut ed.seq;
+
         if clicked || sync {
             if let Ok(mut st) = self.engine.state.lock() {
                 if clicked && !recording {
@@ -1313,14 +1383,17 @@ impl Ctx<'_> {
             format!("Steps {n}")
         };
         let right = self.titled(ui, rows, &title);
-        let sel = ed.seq.selected.filter(|i| *i < n);
+        let rows_of = taps(steps);
+        let sel = ed.seq.selected.and_then(|i| rows_of.iter().position(|t| t.at.contains(&i)));
+        let waits = steps.iter().any(|s| matches!(s, SequenceStep::Delay { .. }));
         let mut hit = None;
         for (k, (icon, on, cn, en)) in [
             (Icon::Eraser, n > 0, "清空全部步骤", "Clear all steps"),
+            (Icon::Clock, waits, "去掉所有等待", "Remove all waits"),
             (Icon::Trash, sel.is_some(), "删除步骤", "Delete step"),
             (
                 Icon::ArrowDown,
-                sel.is_some_and(|i| i + 1 < n),
+                sel.is_some_and(|i| i + 1 < rows_of.len()),
                 "下移",
                 "Move down",
             ),
@@ -1341,17 +1414,21 @@ impl Ctx<'_> {
                     steps.clear();
                     None
                 }
-                (1, Some(i)) => {
-                    steps.remove(i);
-                    (!steps.is_empty()).then(|| i.min(steps.len() - 1))
+                (1, _) => {
+                    steps.retain(|s| !matches!(s, SequenceStep::Delay { .. }));
+                    None
                 }
                 (2, Some(i)) => {
-                    steps.swap(i, i + 1);
-                    Some(i + 1)
+                    let at = rows_of[i].at.clone();
+                    steps.drain(at.clone());
+                    (!steps.is_empty()).then(|| at.start.min(steps.len() - 1))
                 }
-                (3, Some(i)) => {
-                    steps.swap(i, i - 1);
-                    Some(i - 1)
+                (3 | 4, Some(i)) => {
+                    // 相邻两行整行对换
+                    let up = if k == 3 { i } else { i - 1 };
+                    let (a, b) = (rows_of[up].at.clone(), rows_of[up + 1].at.clone());
+                    steps[a.start..b.end].rotate_left(a.len());
+                    Some(if k == 3 { a.start + b.len() } else { a.start })
                 }
                 (_, s) => s,
             };
@@ -1359,11 +1436,12 @@ impl Ctx<'_> {
         }
 
         const H: f32 = 36.0;
-        let n = steps.len();
+        let rows_of = taps(steps);
+        let n = rows_of.len();
         let h = if n == 0 {
             56.0
         } else {
-            (n as f32 * H).min(196.0)
+            (n as f32 * H).min(304.0)
         } + 8.0;
         let card = Rect::from_min_size(rows.at(), vec2(rows.w, h));
         well(ui, card);
@@ -1379,25 +1457,25 @@ impl Ctx<'_> {
         }
         let view = card.shrink(4.0);
         ui.scroll_box("steps", view, |ui, top| {
-            for (i, step) in steps.iter().enumerate() {
+            for (i, t) in rows_of.iter().enumerate() {
                 let at = top + vec2(0.0, i as f32 * H);
                 let r = Rect::from_min_size(at, vec2(view.width() - 8.0, H));
                 if !view.intersects(r) {
                     continue;
                 }
-                let on = ed.seq.selected == Some(i);
+                let on = ed.seq.selected.is_some_and(|s| t.at.contains(&s));
                 if ui.list_item(("step", i), r, None, "", "", on).clicked {
-                    ed.seq.selected = Some(i);
+                    ed.seq.selected = Some(t.at.start);
                     ui.redo();
                 }
-                self.step(ui, r, i, step);
+                self.step(ui, r, i, &steps[t.at.start], t.held);
             }
             n as f32 * H
         });
     }
 
     /// 序号、图标、动作，再加键帽或数值。
-    fn step(&self, ui: &mut Ui, r: Rect, i: usize, step: &SequenceStep) {
+    fn step(&self, ui: &mut Ui, r: Rect, i: usize, step: &SequenceStep, held: Option<u32>) {
         let zh = self.zh;
         let pal = ui.pal;
         let cy = r.center().y;
@@ -1410,6 +1488,9 @@ impl Ctx<'_> {
             28.0,
         );
         let (icon, text) = match step {
+            SequenceStep::KeyEvent { .. } if held.is_some() => {
+                (Icon::Keyboard, tr(zh, "敲一下", "Press").to_owned())
+            }
             SequenceStep::KeyEvent { pressed: true, .. } => {
                 (Icon::ArrowDown, tr(zh, "按下", "Down").to_owned())
             }
@@ -1436,6 +1517,13 @@ impl Ctx<'_> {
         };
         ui.icon(icon, pos2(r.min.x + 48.0, cy), 14.0, pal.text_muted);
         let w = ui.text(pos2(r.min.x + 64.0, cy), &text, font(14.0), pal.text, 320.0);
+        if let Some(ms) = held.filter(|ms| *ms > 0) {
+            let t = match zh {
+                true => format!("按住 {ms} ms"),
+                false => format!("held {ms} ms"),
+            };
+            ui.text_right(pos2(r.max.x - 12.0, cy), &t, font(11.0), pal.text_hint);
+        }
         if let SequenceStep::KeyEvent { key, extended, .. } = step {
             let name = key.display_name();
             let x = r.min.x + 64.0 + w + 12.0;
@@ -1463,6 +1551,12 @@ impl Ctx<'_> {
     ) {
         let zh = self.zh;
         let s = &mut ed.seq;
+        let t = tr(
+            zh,
+            "要输入一段文字，用“模拟输入文本”动作更省事，里面可以夹 Tab、回车和变量。",
+            "To enter text, the Type text action is easier. It can include Tab, Enter and variables.",
+        );
+        rows.y += ui.hint(rows.at(), rows.w, t) + 10.0;
         rows.y += ui.label(rows.at(), tr(zh, "手动添加", "Add manually"));
         let kinds = [
             (0, tr(zh, "按键", "Key")),
@@ -1562,6 +1656,54 @@ impl Ctx<'_> {
             _ => steps.push(SequenceStep::Delay { ms: s.wait }),
         }
         ui.redo();
+    }
+}
+
+/// 列表里的一行：单独一步，或同一个键的按下和松开。
+struct Tap {
+    at: Range<usize>,
+    /// 按下和松开合成一行时，中间按住了多久
+    held: Option<u32>,
+}
+
+fn taps(steps: &[SequenceStep]) -> Vec<Tap> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < steps.len() {
+        let up = |j: usize| {
+            matches!((&steps[i], steps.get(j)),
+                (SequenceStep::KeyEvent { key: a, pressed: true, .. },
+                 Some(SequenceStep::KeyEvent { key: b, pressed: false, .. })) if a == b)
+        };
+        let (len, held) = match steps.get(i + 1) {
+            _ if up(i + 1) => (2, Some(0)),
+            Some(SequenceStep::Delay { ms }) if up(i + 2) => (3, Some(*ms)),
+            _ => (1, None),
+        };
+        out.push(Tap { at: i..i + len, held });
+        i += len;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_and_release_share_a_row() {
+        let key = |k, pressed| SequenceStep::KeyEvent {
+            key: crate::keys::InputKey::VirtualKey(k),
+            pressed,
+            extended: false,
+        };
+        let wait = |ms| SequenceStep::Delay { ms };
+        // Ctrl 按下、敲 C（按住 30）、等 50、Ctrl 松开
+        let steps = [key(0xA2, true), key(0x43, true), wait(30), key(0x43, false), wait(50), key(0xA2, false)];
+        let got: Vec<_> = taps(&steps).into_iter().map(|t| (t.at, t.held)).collect();
+        assert_eq!(got, [(0..1, None), (1..4, Some(30)), (4..5, None), (5..6, None)]);
+        assert_eq!(taps(&[key(1, true), key(1, false)])[0].held, Some(0));
+        assert_eq!(taps(&[key(1, true), key(2, false)]).len(), 2);
     }
 }
 

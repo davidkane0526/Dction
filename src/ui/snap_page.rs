@@ -5,7 +5,6 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 use super::app::App;
 use super::gfx::font;
 use super::icons::Icon;
-use super::options::FORM_W;
 use super::state::Page;
 use super::tr;
 use super::ui::{id, Look, Ui, CTRL_H, SMALL_RADIUS};
@@ -77,7 +76,7 @@ impl App {
             pos2(area.min.x - 4.0, top),
             pos2(area.max.x + 4.0, area.max.y),
         );
-        let w = area.width().min(FORM_W);
+        let w = area.width();
         let mut snap = self.config.options.snap.clone();
         ui.scroll("snap", view, |ui, top| {
             let mut at = top + vec2(4.0, 0.0);
@@ -123,8 +122,10 @@ impl App {
                     self.snap.selected = 0;
                     ui.redo();
                 }
-                let cw = rows.w.min(560.0);
-                let screen = Rect::from_min_size(rows.at(), vec2(cw, (cw * 0.5).round()));
+                // 跟着窗口变大，但一屏里要放得下
+                let cw = rows.w.min(((view.height() - 400.0) * 2.0).max(560.0));
+                let left = ((rows.w - cw) / 2.0).round();
+                let screen = Rect::from_min_size(rows.at() + vec2(left, 0.0), vec2(cw, (cw * 0.5).round()));
                 self.canvas(ui, screen, &mut snap);
                 rows.y = screen.max.y + 12.0;
                 self.area_controls(ui, rows.at(), &mut snap, zh);

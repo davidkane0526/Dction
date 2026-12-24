@@ -7,9 +7,10 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 use super::app::{App, Confirm, Tone};
 use super::apps::Pic;
 use super::dialogs::RuleState;
+use crate::logs::{self, Level};
 use super::gfx::font;
 use super::icons::Icon;
-use super::options::{FORM_W, SAVE_BAR_H};
+use super::options::SAVE_BAR_H;
 use super::state::Page;
 use super::text::TextOpt;
 use super::tr;
@@ -19,7 +20,6 @@ use super::widgets::Note;
 use crate::model::{AppConfig, UserModifier, USER_MODIFIER_SLOTS};
 use crate::win_engine::CapturedInput;
 
-const LIST_W: f32 = 224.0;
 /// 停顿这么久才把剪贴板槽位写盘，不必每个字都写。
 const CLIP_DELAY: Duration = Duration::from_millis(800);
 
@@ -111,9 +111,10 @@ impl App {
             return;
         };
 
+        let list_w = (area.width() * 0.26).clamp(224.0, 360.0);
         let list = Rect::from_min_max(
             pos2(area.min.x, top),
-            pos2(area.min.x + LIST_W, area.max.y - 16.0),
+            pos2(area.min.x + list_w, area.max.y - 16.0),
         );
         let line = Rect::from_min_size(pos2(list.max.x + 12.0, top), vec2(1.0, list.height()));
         ui.fill(line, 0.0, ui.pal.divider);
@@ -126,7 +127,7 @@ impl App {
         let mut open = None;
         ui.scroll_box("rules", list, |ui, top| {
             let row = |i: usize| {
-                Rect::from_min_size(top + vec2(0.0, i as f32 * 54.0), vec2(LIST_W - 8.0, 52.0))
+                Rect::from_min_size(top + vec2(0.0, i as f32 * 54.0), vec2(list_w - 8.0, 52.0))
             };
             let n = self.config.exceptions.len();
             for (i, r) in self.config.exceptions.iter().enumerate() {
@@ -168,7 +169,7 @@ impl App {
             pos2(x - 4.0, top),
             pos2(area.max.x + 4.0, area.max.y - self.bar),
         );
-        let w = (view.width() - 8.0).min(FORM_W);
+        let w = view.width() - 8.0;
         let mut pick = None;
         ui.scroll("rule", view, |ui, top| {
             let at = top + vec2(4.0, 0.0);
@@ -245,14 +246,14 @@ impl App {
             pos2(area.min.x - 4.0, top),
             pos2(area.max.x + 4.0, area.max.y - self.bar),
         );
-        let w = area.width().min(FORM_W);
+        let w = area.width();
         ui.scroll("modifiers", view, |ui, top| {
             let mut at = top + vec2(4.0, 0.0);
             if let Some(e) = &st.error {
                 at.y += ui.banner(at, w, Note::Error, e) + 12.0;
             }
             at.y += ui.panel("slots", at, w, vec2(16.0, 8.0), |ui, at, w| {
-                let cols = if w >= 560.0 { 2 } else { 1 };
+                let cols = ((w / 300.0) as usize).clamp(1, 4);
                 let per = USER_MODIFIER_SLOTS.div_ceil(cols);
                 let cw = (w - 32.0 * (cols - 1) as f32) / cols as f32;
                 for i in 0..USER_MODIFIER_SLOTS {
@@ -386,7 +387,7 @@ impl App {
             pos2(area.min.x - 4.0, top),
             pos2(area.max.x + 4.0, area.max.y),
         );
-        let w = area.width().min(FORM_W);
+        let w = area.width();
         ui.scroll("clipboard", view, |ui, top| {
             let mut at = top + vec2(4.0, 0.0);
             at.y += ui.panel("slots", at, w, vec2(16.0, 6.0), |ui, at, w| {
@@ -536,35 +537,52 @@ impl App {
         let zh = self.zh();
         let d = tr(
             zh,
-            "最近的触发与执行记录，最新的在最上面",
-            "Recent triggers and runs, newest first",
+            "触发、执行和出错的记录，最新的在最上面；打的字和保密内容不会记下来",
+            "Typed text and secrets are never recorded",
         );
-        let top = ui.header(area, Page::Logs.title(zh), d, 220.0);
-        if self.logs.is_empty() {
+        let lines = logs::recent(self.problems_only);
+        let top = ui.header(area, Page::Logs.title(zh), d, 460.0);
+        let mut right = pos2(area.max.x, area.min.y + 28.0);
+        let t = tr(zh, "打开日志文件夹", "Open log folder");
+        if ui.button(&mut right, t, Look::Secondary, Some(Icon::Folder)) && !self.inert {
+            let dir = logs::dir();
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = std::process::Command::new("explorer").arg(dir).spawn() {
+                self.toast(Tone::Error, format!("{t}: {e}"));
+            }
+        }
+        let t = tr(zh, "只看问题", "Problems only");
+        let w = ui.checkbox_width(t);
+        right.x -= w;
+        if ui.checkbox(right, &mut self.problems_only, t).0 {
+            ui.redo();
+        }
+        right.x -= 12.0;
+        if lines.is_empty() {
             let c = pos2(area.center().x, top + (area.max.y - top) * 0.4);
-            let t = tr(zh, "还没有记录", "Nothing logged yet");
-            let d = tr(
-                zh,
-                "触发动作后，执行结果会显示在这里",
-                "Results appear here once an action runs",
-            );
+            let (t, d) = if self.problems_only {
+                (tr(zh, "没有警告或错误", "No warnings or errors"), "")
+            } else {
+                (
+                    tr(zh, "还没有记录", "Nothing logged yet"),
+                    tr(zh, "触发动作后，执行结果会显示在这里", "Results appear here once an action runs"),
+                )
+            };
             ui.empty(c, Icon::Logs, t, d, None);
             return;
         }
-        let mut right = pos2(area.max.x, area.min.y + 28.0);
         if ui.button(
             &mut right,
             tr(zh, "复制全部", "Copy all"),
             Look::Secondary,
             Some(Icon::Copy),
         ) {
-            let all: Vec<&str> = self.logs.iter().map(String::as_str).collect();
+            let all: Vec<String> = lines.iter().map(logs::Line::full).collect();
             let ok = (ui.clipboard.1)(&all.join("\n"));
             self.copied(ok, tr(zh, "日志已复制", "Logs copied").into());
         }
         if ui.button(&mut right, tr(zh, "清空", "Clear"), Look::Ghost, None) {
-            self.logs.clear();
-            self.logs.shrink_to_fit();
+            logs::clear();
             ui.redo();
         }
         let card = Rect::from_min_max(pos2(area.min.x, top), area.max - vec2(0.0, 16.0));
@@ -574,12 +592,19 @@ impl App {
         ui.scroll_box("logs", card.shrink2(vec2(4.0, 8.0)), |ui, top| {
             let w = card.width() - 32.0;
             let mut y = top.y;
-            for (i, line) in self.logs.iter().enumerate() {
+            for (i, line) in lines.iter().enumerate() {
+                let c = match line.level {
+                    Level::Info => ui.pal.text_muted,
+                    Level::Warn => ui.pal.warning,
+                    Level::Error => ui.pal.danger,
+                };
+                let time = line.at.format("%m-%d %H:%M:%S").to_string();
+                ui.text(pos2(top.x + 12.0, y + 8.0), &time, font(12.0), ui.pal.text_hint, 104.0);
                 let at = pos2(top.x + 12.0, y);
-                let h = ui.paragraph(at, line, font(12.0), ui.pal.text_muted, w);
+                let h = ui.paragraph(at + vec2(108.0, 0.0), &line.text, font(12.0), c, w - 108.0);
                 let r = Rect::from_min_size(at, vec2(w, h)).expand2(vec2(6.0, 3.0));
                 if ui.interact(id(("log", i)), r, false).right {
-                    self.log_menu = Some(line.clone());
+                    self.log_menu = Some(line.full());
                     let m = ui.input.mouse.unwrap_or(at);
                     let item =
                         MenuItem::new(tr(zh, "复制这一条", "Copy this entry")).icon(Icon::Copy);

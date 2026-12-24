@@ -281,7 +281,7 @@ fn draw(
         pal.elevated
     };
     c.round_rect([0.0, 0.0, w, h], RADIUS * scale, fill, false);
-    c.round_rect([0.0, 0.0, w, h], RADIUS * scale, pal.border, true);
+    c.round_rect([0.0, 0.0, w, h], RADIUS * scale, pal.edge(), true);
     for (i, item) in items.iter().enumerate() {
         let (top, bottom) = row_span(i);
         let (top, bottom) = (top * scale, bottom * scale);
