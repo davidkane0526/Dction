@@ -465,6 +465,7 @@ pub fn all_selectable_keys() -> Vec<InputKey> {
 ///   这里返回 None，界面内捕获应忽略它们（物理键由全局钩子捕获路径处理）。
 /// - egui 不区分小键盘与主键盘数字/Enter（Num0..Num9 是主键盘数字行），
 ///   也不区分左右修饰键；小键盘键与左右修饰键只能经全局钩子捕获或下拉选择。
+#[cfg(feature = "egui-ui")]
 pub fn egui_key_to_vk(key: egui::Key) -> Option<u16> {
     use egui::Key;
     Some(match key {
@@ -614,6 +615,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "egui-ui")]
     #[test]
     fn egui_copy_cut_paste_are_not_physical_keys() {
         assert_eq!(egui_key_to_vk(egui::Key::Copy), None);

@@ -2,7 +2,9 @@
 //! 再用 egui Painter 以统一线宽 + 圆头线帽描边。不引入 SVG 渲染依赖。
 
 use crate::model::ActionKind;
-use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+#[cfg(feature = "egui-ui")]
+use egui::{Color32, Painter, Rect, Shape, Stroke};
+use emath::{pos2, vec2, Pos2, Vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -307,12 +309,12 @@ fn path_data(icon: Icon) -> &'static str {
 }
 
 #[derive(Debug, Clone)]
-struct SubPath {
-    points: Vec<Pos2>,
-    closed: bool,
+pub(super) struct SubPath {
+    pub(super) points: Vec<Pos2>,
+    pub(super) closed: bool,
 }
 
-fn outline(icon: Icon) -> Arc<Vec<SubPath>> {
+pub(super) fn outline(icon: Icon) -> Arc<Vec<SubPath>> {
     static CACHE: OnceLock<Mutex<HashMap<Icon, Arc<Vec<SubPath>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,6 +521,7 @@ fn arc(from: Pos2, r: Vec2, large: bool, sweep: bool, to: Pos2, out: &mut Vec<Po
     out.push(to);
 }
 
+#[cfg(feature = "egui-ui")]
 /// 在给定矩形内绘制图标（24 网格坐标映射，线宽统一约 1.5px）。
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let size = rect.width().min(rect.height());
@@ -573,6 +576,7 @@ pub fn coverage(icon: Icon, size: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emath::Rect;
 
     fn bounds(icon: Icon) -> Rect {
         let mut r = Rect::NOTHING;

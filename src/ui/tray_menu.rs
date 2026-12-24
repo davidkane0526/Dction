@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use eframe::egui::Color32;
+use ecolor::Color32;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
@@ -330,7 +330,7 @@ pub fn open(zh: bool, paused: bool, on_pick: fn(Item)) {
     close();
     let mut cursor = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut cursor) };
-    let (scale, work) = super::dialogs::target_monitor((cursor.x, cursor.y))
+    let (scale, work) = super::platform::target_monitor((cursor.x, cursor.y))
         .unwrap_or((1.0, (0, 0, i32::MAX, i32::MAX)));
     let (theme, prefs) = LOOK.with(|l| *l.borrow());
     let dark = theme.resolve_dark();

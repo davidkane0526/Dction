@@ -13,10 +13,14 @@ pub mod material;
 mod pages;
 pub mod platform;
 mod shell;
+pub mod state;
 pub mod theme;
 pub mod tray;
 #[cfg(windows)]
 mod tray_menu;
+pub mod transfer;
+pub mod tree;
+pub mod validate;
 
 use crate::model::{
     ActionKind, ActionNode, AppConfig, ExceptionScope, MenuPosition, Profile, UiLanguage,
@@ -28,22 +32,24 @@ use crate::ui::dialogs::{
     show_about_dialog, show_confirm, show_exception_dialog, show_import_export_dialog,
     show_options_dialog, show_popup_menu, show_profile_dialog, show_user_modifiers_dialog,
     stop_modifier_capture, AboutUpdateView, ExceptionDialogState, ImportExportDialogState,
-    OptionsDialogState, PopupMenuState, ProfileDialogState, StatusKind, UiPrefs,
+    OptionsDialogState, PopupMenuState, ProfileDialogState, UiPrefs,
     UserModifiersDialogState,
 };
-use crate::ui::material::{MaterialKind, MaterialPrefs, MaterialSession};
+use crate::ui::material::{MaterialKind, MaterialSession};
 use crate::ui::platform::{
     find_main_hwnd_raw, hide_main_window, main_window_ready, round_window_corners,
 };
+pub use crate::ui::state::{load_ui_state, ui_state_path, Page, UiStateFile};
 use crate::ui::theme::{
     apply_style, install_system_fonts, set_motion_enabled, system_animations_enabled, Palette,
     ThemeMode,
 };
+use crate::ui::transfer::StatusKind;
 use crate::ui::tray::{TrayCommand, TrayHandle};
+use crate::ui::tree::*;
 use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::win_engine::{apply_startup_registry, EngineUiEvent, KeyManagerEngine};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -55,189 +61,6 @@ const MAX_UNDO_STEPS: usize = 10;
 enum UpdateEvent {
     Progress(UpdateProgress),
     Done(Result<(), String>),
-}
-
-/// 侧边栏页面。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Actions,
-    Exceptions,
-    Modifiers,
-    Clipboard,
-    Logs,
-    Options,
-}
-
-impl Page {
-    fn from_key(key: &str) -> Self {
-        match key {
-            "exceptions" => Page::Exceptions,
-            "modifiers" => Page::Modifiers,
-            "clipboard" => Page::Clipboard,
-            "logs" => Page::Logs,
-            "options" => Page::Options,
-            _ => Page::Actions,
-        }
-    }
-    fn as_key(self) -> &'static str {
-        match self {
-            Page::Actions => "actions",
-            Page::Exceptions => "exceptions",
-            Page::Modifiers => "modifiers",
-            Page::Clipboard => "clipboard",
-            Page::Logs => "logs",
-            Page::Options => "options",
-        }
-    }
-    fn title(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (Page::Actions, true) => "动作",
-            (Page::Actions, false) => "Actions",
-            (Page::Exceptions, true) => "例外规则",
-            (Page::Exceptions, false) => "Exceptions",
-            (Page::Modifiers, true) => "自定义修饰键",
-            (Page::Modifiers, false) => "Modifiers",
-            (Page::Clipboard, true) => "扩展剪贴板",
-            (Page::Clipboard, false) => "Clipboard",
-            (Page::Logs, true) => "日志",
-            (Page::Logs, false) => "Logs",
-            (Page::Options, true) => "选项",
-            (Page::Options, false) => "Options",
-        }
-    }
-}
-
-/// UI 状态文件（config_dir/ui_state.json）：主题/材质/更新偏好/关窗行为/窗口几何/
-/// 当前页面/选中节点。与 storage 配置契约独立，互不冲突。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiStateFile {
-    #[serde(default)]
-    pub theme_mode: String,
-    /// 旧版布尔材质开关（仅在 `material_kind` 为空时用于迁移）。
-    #[serde(default = "default_true")]
-    pub material: bool,
-    #[serde(default)]
-    pub material_kind: String,
-    #[serde(default = "default_true")]
-    pub material_style_new: bool,
-    #[serde(default = "default_material_thickness")]
-    pub material_thickness: f32,
-    #[serde(default = "default_material_blur")]
-    pub material_blur: f32,
-    #[serde(default = "default_material_opacity")]
-    pub material_opacity: u8,
-    #[serde(default = "default_material_edge")]
-    pub material_edge: f32,
-    #[serde(default = "default_material_tone")]
-    pub material_tone: f32,
-    #[serde(default = "default_true")]
-    pub auto_check_updates: bool,
-    #[serde(default = "default_true")]
-    pub close_to_tray: bool,
-    #[serde(default = "default_true")]
-    pub show_tray_icon: bool,
-    #[serde(default)]
-    pub page: String,
-    #[serde(default)]
-    pub selected_node_id: Option<u64>,
-    #[serde(default)]
-    pub window_pos: Option<[f32; 2]>,
-    #[serde(default)]
-    pub window_size: Option<[f32; 2]>,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_material_thickness() -> f32 {
-    0.45
-}
-fn default_material_blur() -> f32 {
-    26.0
-}
-fn default_material_opacity() -> u8 {
-    65
-}
-fn default_material_edge() -> f32 {
-    100.0
-}
-fn default_material_tone() -> f32 {
-    0.35
-}
-
-impl Default for UiStateFile {
-    fn default() -> Self {
-        let def_mat = MaterialPrefs::default();
-        Self {
-            theme_mode: "system".into(),
-            material: true,
-            material_kind: def_mat.kind.as_key().to_string(),
-            material_style_new: def_mat.style_new,
-            material_thickness: def_mat.thickness,
-            material_blur: def_mat.blur,
-            material_opacity: def_mat.opacity,
-            material_edge: def_mat.edge,
-            material_tone: def_mat.tone,
-            auto_check_updates: true,
-            close_to_tray: true,
-            show_tray_icon: true,
-            page: "actions".into(),
-            selected_node_id: None,
-            window_pos: None,
-            window_size: None,
-        }
-    }
-}
-
-impl UiStateFile {
-    pub fn prefs(&self) -> UiPrefs {
-        let kind = if self.material_kind.trim().is_empty() {
-            if self.material {
-                MaterialKind::DesktopAcrylic
-            } else {
-                MaterialKind::Solid
-            }
-        } else {
-            MaterialKind::from_key(&self.material_kind)
-        };
-        UiPrefs {
-            theme_mode: ThemeMode::from_key(&self.theme_mode),
-            material: MaterialPrefs {
-                kind,
-                style_new: self.material_style_new,
-                thickness: self.material_thickness,
-                blur: self.material_blur,
-                opacity: self.material_opacity,
-                edge: self.material_edge,
-                tone: self.material_tone,
-            }
-            .clamped(),
-            close_to_tray: self.close_to_tray,
-            show_tray_icon: self.show_tray_icon,
-            auto_check_updates: self.auto_check_updates,
-        }
-    }
-}
-
-pub fn ui_state_path() -> PathBuf {
-    storage::config_dir().join("ui_state.json")
-}
-
-pub fn load_ui_state() -> UiStateFile {
-    let path = ui_state_path();
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(state) = serde_json::from_slice::<UiStateFile>(&bytes) {
-            return state;
-        }
-    }
-    UiStateFile::default()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DropPos {
-    Before,
-    After,
-    Into,
 }
 
 struct DragState {
@@ -268,13 +91,6 @@ enum ConfirmAction {
     DeleteAll,
     DeleteProfile,
     DeleteException(u64),
-}
-
-struct SearchCache {
-    query: String,
-    config_version: u64,
-    visible: HashSet<u64>,
-    matched: HashSet<u64>,
 }
 
 /// 界面整体比例：所有尺寸和字号同乘。
@@ -367,6 +183,11 @@ pub struct KeyManagerApp {
     screenshot_frames: u32,
     screenshot_requested: bool,
     screenshot_started: Instant,
+}
+
+fn waker(ctx: &egui::Context) -> Arc<dyn Fn() + Send + Sync> {
+    let ctx = ctx.clone();
+    Arc::new(move || ctx.request_repaint())
 }
 
 impl KeyManagerApp {
@@ -475,7 +296,7 @@ impl KeyManagerApp {
             None
         } else {
             TrayHandle::new(
-                cc.egui_ctx.clone(),
+                waker(&cc.egui_ctx),
                 zh,
                 config.paused,
                 engine.pause_toggler(),
@@ -1033,7 +854,7 @@ impl KeyManagerApp {
             self.tray_failed = false;
         } else if self.tray.is_none() && !self.tray_failed {
             self.tray = TrayHandle::new(
-                ctx.clone(),
+                waker(ctx),
                 self.zh(),
                 self.config.paused,
                 self.engine.pause_toggler(),
@@ -1485,46 +1306,7 @@ impl KeyManagerApp {
             self.search_cache = None;
             return;
         }
-        let user_mod_names = self.config.user_mod_names();
-        let mut matched = HashSet::new();
-        let mut visible = HashSet::new();
-        // 迭代 DFS 记录路径，深层匹配自动展开祖先路径
-        let mut stack: Vec<(&ActionNode, Vec<u64>)> = self
-            .config
-            .active_profile()
-            .items
-            .iter()
-            .map(|n| (n, Vec::new()))
-            .collect();
-        while let Some((node, path)) = stack.pop() {
-            let trig = node.trigger.display_summary(&user_mod_names).to_lowercase();
-            let hit = node.name.to_lowercase().contains(&query)
-                || trig.contains(&query)
-                || ActionKind::type_name_by_index(node.kind.type_index(), true)
-                    .to_lowercase()
-                    .contains(&query)
-                || ActionKind::type_name_by_index(node.kind.type_index(), false)
-                    .to_lowercase()
-                    .contains(&query);
-            if hit {
-                matched.insert(node.id);
-                visible.insert(node.id);
-                for ancestor in &path {
-                    visible.insert(*ancestor);
-                }
-            }
-            let mut child_path = path;
-            child_path.push(node.id);
-            for child in &node.children {
-                stack.push((child, child_path.clone()));
-            }
-        }
-        self.search_cache = Some(SearchCache {
-            query,
-            config_version: self.config_version,
-            visible,
-            matched,
-        });
+        self.search_cache = Some(SearchCache::build(&self.config, query, self.config_version));
     }
 
     // ------------------------------------------------------------ 模态
@@ -2113,282 +1895,6 @@ impl eframe::App for KeyManagerApp {
                 c.b() as f32 / 255.0,
                 1.0,
             ]
-        }
-    }
-}
-
-/// 迭代展平可见行；搜索时仅显示匹配+祖先路径并自动展开。
-fn flatten_visible<'a>(
-    items: &'a [ActionNode],
-    search: Option<&SearchCache>,
-) -> Vec<(&'a ActionNode, usize)> {
-    const MAX_DEPTH: usize = 64;
-    let mut rows = Vec::new();
-    let mut stack: Vec<(&ActionNode, usize)> = items.iter().rev().map(|n| (n, 0)).collect();
-    while let Some((node, depth)) = stack.pop() {
-        if let Some(cache) = search {
-            if !cache.visible.contains(&node.id) {
-                continue;
-            }
-        }
-        rows.push((node, depth));
-        let expanded = if search.is_some() {
-            true
-        } else {
-            node.expanded
-        };
-        if node.kind.is_folder() && expanded && depth < MAX_DEPTH {
-            for child in node.children.iter().rev() {
-                stack.push((child, depth + 1));
-            }
-        }
-    }
-    rows
-}
-
-// ================================================================ 树工具（深度受限递归）
-
-const MAX_TREE_DEPTH: usize = 256;
-
-fn find_node(nodes: &[ActionNode], id: u64) -> Option<&ActionNode> {
-    let mut stack: Vec<&ActionNode> = nodes.iter().collect();
-    while let Some(n) = stack.pop() {
-        if n.id == id {
-            return Some(n);
-        }
-        stack.extend(n.children.iter());
-    }
-    None
-}
-
-fn node_has_parent(nodes: &[ActionNode], id: u64) -> bool {
-    let mut stack: Vec<(&ActionNode, bool)> = nodes.iter().map(|n| (n, false)).collect();
-    while let Some((n, has_parent)) = stack.pop() {
-        if n.id == id {
-            return has_parent;
-        }
-        stack.extend(n.children.iter().map(|c| (c, true)));
-    }
-    false
-}
-
-fn count_descendants(node: &ActionNode) -> usize {
-    let mut count = 0;
-    let mut stack: Vec<&ActionNode> = node.children.iter().collect();
-    while let Some(n) = stack.pop() {
-        count += 1;
-        stack.extend(n.children.iter());
-    }
-    count
-}
-
-fn is_descendant(nodes: &[ActionNode], ancestor_id: u64, id: u64) -> bool {
-    let Some(ancestor) = find_node(nodes, ancestor_id) else {
-        return false;
-    };
-    find_node(&ancestor.children, id).is_some()
-}
-
-fn count_exception_refs(cfg: &AppConfig, exception_id: u64) -> usize {
-    let mut count = 0;
-    for profile in &cfg.profiles {
-        let mut stack: Vec<&ActionNode> = profile.items.iter().collect();
-        while let Some(n) = stack.pop() {
-            if n.condition.scope == ExceptionScope::Exception(exception_id) {
-                count += 1;
-            }
-            stack.extend(n.children.iter());
-        }
-    }
-    count
-}
-
-fn reset_exception_refs(cfg: &mut AppConfig, exception_id: u64) {
-    fn walk(nodes: &mut [ActionNode], exception_id: u64, depth: usize) {
-        if depth > MAX_TREE_DEPTH {
-            return;
-        }
-        for n in nodes.iter_mut() {
-            if n.condition.scope == ExceptionScope::Exception(exception_id) {
-                n.condition.scope = ExceptionScope::Everywhere;
-            }
-            walk(&mut n.children, exception_id, depth + 1);
-        }
-    }
-    for profile in cfg.profiles.iter_mut() {
-        walk(&mut profile.items, exception_id, 0);
-    }
-}
-
-fn find_node_mut(nodes: &mut [ActionNode], id: u64) -> Option<&mut ActionNode> {
-    fn walk<'a>(nodes: &'a mut [ActionNode], id: u64, depth: usize) -> Option<&'a mut ActionNode> {
-        if depth > MAX_TREE_DEPTH {
-            return None;
-        }
-        for n in nodes.iter_mut() {
-            if n.id == id {
-                return Some(n);
-            }
-            if let Some(found) = walk(&mut n.children, id, depth + 1) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    walk(nodes, id, 0)
-}
-
-/// 替换节点；文件夹改普通动作时子项移到上一级（紧跟该节点之后），不删除。
-fn replace_node(nodes: &mut Vec<ActionNode>, updated: ActionNode) -> bool {
-    fn walk(nodes: &mut Vec<ActionNode>, updated: &ActionNode, depth: usize) -> bool {
-        if depth > MAX_TREE_DEPTH {
-            return false;
-        }
-        for i in 0..nodes.len() {
-            if nodes[i].id == updated.id {
-                let old_children = std::mem::take(&mut nodes[i].children);
-                let was_folder = nodes[i].kind.is_folder();
-                nodes[i] = updated.clone();
-                if nodes[i].kind.is_folder() {
-                    if nodes[i].children.is_empty() {
-                        nodes[i].children = old_children;
-                    }
-                } else if was_folder && !old_children.is_empty() {
-                    // 子项移到上一级
-                    let mut tail: Vec<ActionNode> = nodes.drain(i + 1..).collect();
-                    nodes.extend(old_children);
-                    nodes.append(&mut tail);
-                }
-                return true;
-            }
-            if walk(&mut nodes[i].children, updated, depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-    walk(nodes, &updated, 0)
-}
-
-fn insert_child_node(nodes: &mut [ActionNode], parent_id: u64, child: ActionNode) -> bool {
-    if let Some(parent) = find_node_mut(nodes, parent_id) {
-        if parent.kind.is_folder() {
-            parent.expanded = true;
-            parent.children.push(child);
-            return true;
-        }
-    }
-    false
-}
-
-fn remove_node(nodes: &mut Vec<ActionNode>, id: u64) -> Option<ActionNode> {
-    fn walk(nodes: &mut Vec<ActionNode>, id: u64, depth: usize) -> Option<ActionNode> {
-        if depth > MAX_TREE_DEPTH {
-            return None;
-        }
-        if let Some(pos) = nodes.iter().position(|n| n.id == id) {
-            return Some(nodes.remove(pos));
-        }
-        for n in nodes.iter_mut() {
-            if let Some(removed) = walk(&mut n.children, id, depth + 1) {
-                return Some(removed);
-            }
-        }
-        None
-    }
-    walk(nodes, id, 0)
-}
-
-fn move_node(nodes: &mut Vec<ActionNode>, id: u64, delta: i32) -> bool {
-    fn walk(nodes: &mut Vec<ActionNode>, id: u64, delta: i32, depth: usize) -> bool {
-        if depth > MAX_TREE_DEPTH {
-            return false;
-        }
-        if let Some(pos) = nodes.iter().position(|n| n.id == id) {
-            let new_pos =
-                (pos as i32 + delta).clamp(0, nodes.len().saturating_sub(1) as i32) as usize;
-            if new_pos != pos {
-                nodes.swap(pos, new_pos);
-                return true;
-            }
-            return false;
-        }
-        for n in nodes.iter_mut() {
-            if walk(&mut n.children, id, delta, depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-    walk(nodes, id, delta, 0)
-}
-
-/// 拖拽移动：把 src 移到 target 前/后/内部（文件夹）。
-fn move_node_to(nodes: &mut Vec<ActionNode>, src_id: u64, target_id: u64, pos: DropPos) -> bool {
-    let Some(node) = remove_node(nodes, src_id) else {
-        return false;
-    };
-    fn insert_relative(
-        nodes: &mut Vec<ActionNode>,
-        target_id: u64,
-        pos: DropPos,
-        node: &mut Option<ActionNode>,
-        depth: usize,
-    ) -> bool {
-        if depth > MAX_TREE_DEPTH {
-            return false;
-        }
-        for i in 0..nodes.len() {
-            if nodes[i].id == target_id {
-                match pos {
-                    DropPos::Before => {
-                        nodes.insert(i, node.take().unwrap());
-                    }
-                    DropPos::After => {
-                        nodes.insert(i + 1, node.take().unwrap());
-                    }
-                    DropPos::Into => {
-                        if nodes[i].kind.is_folder() {
-                            nodes[i].expanded = true;
-                            nodes[i].children.push(node.take().unwrap());
-                        } else {
-                            nodes.insert(i + 1, node.take().unwrap());
-                        }
-                    }
-                }
-                return true;
-            }
-            if insert_relative(&mut nodes[i].children, target_id, pos, node, depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-    let mut slot = Some(node);
-    if insert_relative(nodes, target_id, pos, &mut slot, 0) {
-        true
-    } else {
-        // 目标消失时放回根级末尾，绝不丢失节点
-        if let Some(node) = slot.take() {
-            nodes.push(node);
-        }
-        false
-    }
-}
-
-fn reassign_ids(nodes: &mut [ActionNode], cfg: &mut AppConfig) {
-    for n in nodes.iter_mut() {
-        reassign_single_and_children(n, cfg);
-    }
-}
-
-fn reassign_single_and_children(node: &mut ActionNode, cfg: &mut AppConfig) {
-    // 迭代重分配 id，防深层树递归溢出
-    let mut stack: Vec<&mut ActionNode> = vec![node];
-    while let Some(n) = stack.pop() {
-        n.id = cfg.alloc_id();
-        for c in n.children.iter_mut() {
-            stack.push(c);
         }
     }
 }

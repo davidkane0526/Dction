@@ -1,0 +1,1405 @@
+//! 应用状态与外壳绘制：引擎、托盘、更新事件，以及标题栏、侧栏和通知。
+//! 不直接碰窗口；需要窗口做的事放进 `cmds`，由 `window` 在绘制结束后执行。
+
+use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use emath::{pos2, vec2, Pos2, Rect, Vec2};
+
+use super::actions::ActionsState;
+use super::dialogs::{ProfileState, RuleState, TransferState};
+use super::editor::Editor;
+use super::gfx::font;
+use super::icons::Icon;
+use super::options::OptionsState;
+use super::pages::Mods;
+use super::state::{ui_state_path, Page, UiPrefs, UiStateFile};
+use super::theme::{mix, Palette};
+use super::tray::{TrayCommand, TrayHandle};
+use super::tree::{find_node, node_has_parent};
+use super::ui::{MenuItem, Ui};
+use super::{tr, tray_menu, LaunchOptions};
+use crate::keys::{InputKey, ModifierFlags};
+use crate::model::{ActionKind, AppConfig, ExceptionEntry, UiLanguage};
+use crate::storage::{self, NoticeLevel};
+use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
+use crate::win_engine::{CapturedInput, EngineUiEvent, KeyManagerEngine, PendingPopupMenu};
+use ecolor::Color32;
+
+pub const TITLEBAR_H: f32 = 40.0;
+pub const CAPTION_W: f32 = 46.0;
+pub const CAPTION_H: f32 = 32.0;
+const SIDEBAR_W: f32 = 216.0;
+const SAVE_DELAY: Duration = Duration::from_millis(800);
+const TOAST_TIME: Duration = Duration::from_secs(5);
+const MAX_LOGS: usize = 150;
+const MAX_UNDO: usize = 10;
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Quit,
+    /// 打开系统的文件对话框，结果交给 `App::picked`。
+    Pick(Pick),
+}
+
+/// 选来的文件或文件夹用在哪里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    LaunchFile,
+    LaunchFolder,
+    ShotFolder,
+    RuleExe,
+    RuleFolder,
+    TransferFile,
+    TransferFolder,
+}
+
+/// 等待确认的操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    DeleteNode(u64),
+    DeleteAll,
+    DeleteProfile,
+    DeleteRule(u64),
+}
+
+/// 编辑器之外的对话框，同时只开一个；例外规则可以叠在编辑器上。
+pub enum Dialog {
+    Profile(ProfileState),
+    Rule(RuleState),
+    Transfer(TransferState),
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+struct Toast {
+    id: u64,
+    tone: Tone,
+    text: String,
+    /// `None` 表示一直留到手动关闭。
+    until: Option<Instant>,
+    undo: bool,
+}
+
+enum UpdateEvent {
+    Progress(UpdateProgress),
+    Done(Result<(), String>),
+}
+
+#[derive(Default)]
+pub struct Updates {
+    pub checking: bool,
+    pub downloading: bool,
+    pub available: Option<UpdateInfo>,
+    pub status: String,
+    pub progress: Option<UpdateProgress>,
+    silent: bool,
+    auto_at: Option<Instant>,
+    check_rx: Option<Receiver<Result<CheckOutcome, String>>>,
+    download_rx: Option<Receiver<UpdateEvent>>,
+}
+
+pub struct App {
+    pub config: AppConfig,
+    pub engine: KeyManagerEngine,
+    pub prefs: UiPrefs,
+    pub updates: Updates,
+    pub options: OptionsState,
+    pub page: Page,
+    pub material_status: String,
+    pub maximized: bool,
+    pub cmds: Vec<Cmd>,
+    /// 预览或截图：不接触系统。
+    pub inert: bool,
+    pub quitting: bool,
+    pub tray: Option<TrayHandle>,
+    tray_failed: bool,
+    tray_shown: Option<(bool, bool)>,
+    toasts: Vec<Toast>,
+    next_toast: u64,
+    pub(super) wake: Wake,
+    /// 上次落盘的界面状态；窗口位置直接改在这里。
+    pub state: UiStateFile,
+    dirty_since: Option<Instant>,
+
+    pub(super) actions: ActionsState,
+    /// 配置每次改动加一，搜索结果据此失效。
+    pub(super) version: u64,
+    undo: Vec<(String, AppConfig)>,
+    pub(super) logs: VecDeque<String>,
+    pub(super) log_menu: Option<String>,
+    pub(super) rule: Option<RuleState>,
+    pub(super) mods: Option<Mods>,
+    /// 正在改的剪贴板槽位，以及该写盘的时刻。
+    pub(super) clip_at: Option<(usize, Instant)>,
+    pub(super) editor: Option<Editor>,
+    pub(super) dialog: Option<Dialog>,
+    pub(super) confirm: Option<Confirm>,
+    /// 这一帧保存条占用的高度，通知要让开它。
+    pub(super) bar: f32,
+    /// 等窗口去打开的弹出菜单。
+    pub popup: Option<PendingPopupMenu>,
+    /// 有对话框时通知先收着，免得盖住按钮；关掉后再显示并重新计时。
+    held: bool,
+}
+
+impl App {
+    pub fn new(
+        mut config: AppConfig,
+        state: UiStateFile,
+        launch: &LaunchOptions,
+        wake: Wake,
+    ) -> Self {
+        config.validate_and_clamp();
+        let mut prefs = state.prefs();
+        if let Some(t) = launch.theme {
+            prefs.theme_mode = t;
+        }
+        let zh = config.language == UiLanguage::Chinese;
+        let inert = launch.preview || launch.screenshot_path.is_some();
+        let engine = KeyManagerEngine::new(config.clone(), !inert);
+        if !inert {
+            engine.set_ui_wake(wake.clone());
+        }
+        let mut app = Self {
+            options: OptionsState::new(&config),
+            updates: Updates {
+                status: if zh {
+                    format!("当前版本 v{}", updater::CURRENT_VERSION)
+                } else {
+                    format!("Current version v{}", updater::CURRENT_VERSION)
+                },
+                auto_at: (prefs.auto_check_updates && !inert)
+                    .then(|| Instant::now() + Duration::from_secs(3)),
+                ..Default::default()
+            },
+            page: Page::from_key(launch.page.as_deref().unwrap_or(&state.page)),
+            config,
+            engine,
+            prefs,
+            material_status: String::new(),
+            maximized: false,
+            cmds: Vec::new(),
+            inert,
+            quitting: false,
+            tray: None,
+            tray_failed: false,
+            tray_shown: None,
+            toasts: Vec::new(),
+            next_toast: 1,
+            wake,
+            state,
+            dirty_since: None,
+            actions: ActionsState::default(),
+            version: 0,
+            undo: Vec::new(),
+            logs: VecDeque::new(),
+            log_menu: None,
+            rule: None,
+            mods: None,
+            clip_at: None,
+            editor: None,
+            dialog: None,
+            confirm: None,
+            bar: 0.0,
+            popup: None,
+            held: false,
+        };
+        let items = &app.config.active_profile().items;
+        let last = app
+            .state
+            .selected_node_id
+            .filter(|i| find_node(items, *i).is_some());
+        app.actions.selected = last.or(items.first().map(|n| n.id));
+        app.log(tr(zh, "Dction 已就绪。", "Dction ready.").into());
+        if launch.updated {
+            let msg = if zh {
+                format!("已成功更新至 Dction v{}。", updater::CURRENT_VERSION)
+            } else {
+                format!("Updated to Dction v{}.", updater::CURRENT_VERSION)
+            };
+            app.log(msg.clone());
+            app.toast(Tone::Success, msg);
+        }
+        if let Some(n) = &launch.load_notice {
+            let tone = match launch.load_notice_level {
+                NoticeLevel::Info => Tone::Info,
+                NoticeLevel::Warning => Tone::Warning,
+                NoticeLevel::Error => Tone::Error,
+            };
+            app.log(n.clone());
+            app.toast(tone, n.clone());
+        }
+        if let Some(d) = &launch.open_dialog {
+            app.open_named(d);
+        }
+        app
+    }
+
+    /// `--open-dialog`：启动后直接打开某个对话框。
+    fn open_named(&mut self, name: &str) {
+        match name {
+            "editor" => {
+                let items = &self.config.active_profile().items;
+                let ext = |n: &&crate::model::ActionNode| {
+                    matches!(n.kind, ActionKind::ExtendedClipboard { .. })
+                };
+                if let Some(n) = items.iter().find(ext).or(items.first()) {
+                    self.editor = Some(Editor::edit(n.clone(), node_has_parent(items, n.id)));
+                }
+            }
+            "options" => self.page = Page::Options,
+            "modifiers" => self.page = Page::Modifiers,
+            "exception" => {
+                let i = self.config.alloc_id();
+                self.dialog = Some(Dialog::Rule(RuleState::new(i)));
+            }
+            "import" => self.open_transfer(false),
+            "export" => self.open_transfer(true),
+            "about" => self.dialog = Some(Dialog::About),
+            _ => {}
+        }
+    }
+
+    pub fn zh(&self) -> bool {
+        self.config.language == UiLanguage::Chinese
+    }
+
+    pub fn toast(&mut self, tone: Tone, text: String) {
+        self.push_toast(tone, text, false);
+    }
+
+    /// 带“撤销”按钮的通知。
+    pub(super) fn toast_undo(&mut self, text: String) {
+        self.push_toast(Tone::Info, text, true);
+    }
+
+    pub(super) fn push_toast(&mut self, tone: Tone, text: String, undo: bool) {
+        let id = self.next_toast;
+        self.next_toast += 1;
+        self.toasts.push(Toast {
+            id,
+            tone,
+            text,
+            until: (tone != Tone::Error).then(|| Instant::now() + TOAST_TIME),
+            undo,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn log(&mut self, line: String) {
+        self.logs.push_front(line);
+        self.logs.truncate(MAX_LOGS);
+    }
+
+    /// 改动之前记下整份配置。
+    pub(super) fn push_undo(&mut self, label: String) {
+        self.undo.push((label, self.config.clone()));
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+    }
+
+    pub(super) fn undo(&mut self) {
+        let Some((label, cfg)) = self.undo.pop() else {
+            return;
+        };
+        self.config = cfg;
+        let items = &self.config.active_profile().items;
+        self.actions.selected = self
+            .actions
+            .selected
+            .filter(|i| find_node(items, *i).is_some());
+        self.cancel_capture();
+        self.clip_at = None;
+        self.reset_pages();
+        self.persist_and_sync();
+        let t = if self.zh() {
+            format!("已撤销：{label}")
+        } else {
+            format!("Undid: {label}")
+        };
+        self.toast(Tone::Info, t);
+    }
+
+    pub(super) fn go(&mut self, page: Page) {
+        if self.page != page {
+            self.flush_clipboard();
+            self.cancel_capture();
+            self.page = page;
+            self.mark_state_dirty();
+        }
+    }
+
+    // ------------------------------------------------------------ 文件选择
+
+    pub(super) fn pick(&mut self, p: Pick) {
+        self.cmds.push(Cmd::Pick(p));
+    }
+
+    /// 文件对话框的结果。
+    pub fn picked(&mut self, p: Pick, path: String) {
+        let zh = self.zh();
+        match p {
+            Pick::LaunchFile | Pick::LaunchFolder => {
+                if let Some(ActionKind::LaunchProgram { path: to, .. }) =
+                    self.editor.as_mut().map(|e| &mut e.node.kind)
+                {
+                    *to = path;
+                }
+            }
+            Pick::ShotFolder => {
+                if let Some(ActionKind::MakeScreenshot { folder, .. }) =
+                    self.editor.as_mut().map(|e| &mut e.node.kind)
+                {
+                    *folder = path;
+                }
+            }
+            Pick::RuleExe | Pick::RuleFolder => {
+                let entry = if p == Pick::RuleExe {
+                    ExceptionEntry::ExePath(path)
+                } else {
+                    ExceptionEntry::AppFolder(path)
+                };
+                // 对话框在页面之上，开着就归它
+                let st = match &mut self.dialog {
+                    Some(Dialog::Rule(st)) => Some(st),
+                    _ => self.rule.as_mut(),
+                };
+                if let Some(st) = st {
+                    st.add(entry, zh);
+                }
+            }
+            Pick::TransferFile => self.picked_transfer(path, true),
+            Pick::TransferFolder => self.picked_transfer(path, false),
+        }
+    }
+
+    // ------------------------------------------------------------ 按键录入
+
+    /// 正由引擎录入按键：编辑器或修饰键页。
+    fn engine_capture(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.capture.is_some())
+            || self.mods.as_ref().is_some_and(|m| m.capture.is_some())
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.options.capturing() || self.engine_capture()
+    }
+
+    pub fn cancel_capture(&mut self) {
+        self.options.cancel_capture();
+        if self.engine_capture() {
+            self.engine.cancel_capture();
+        }
+        if let Some(e) = &mut self.editor {
+            e.capture = None;
+        }
+        if let Some(m) = &mut self.mods {
+            m.capture = None;
+        }
+    }
+
+    fn captured(&mut self, cap: CapturedInput) {
+        if cap.key == InputKey::VirtualKey(0x1B) && cap.modifiers.is_empty() {
+            return self.cancel_capture();
+        }
+        self.engine.cancel_capture();
+        match &mut self.editor {
+            Some(e) if e.capture.is_some() => e.captured(cap),
+            _ => {
+                if let Some(m) = &mut self.mods {
+                    m.captured(cap);
+                }
+            }
+        }
+    }
+
+    /// 取走钩子录到的按键；引擎超时后也收掉界面上的监听状态。
+    fn drain_capture(&mut self) {
+        if !self.engine_capture() {
+            return;
+        }
+        let (cap, live) = match self.engine.state.lock() {
+            Ok(mut st) => (st.captured_input.take(), st.capture_mode),
+            Err(_) => return,
+        };
+        match cap {
+            Some(c) => self.captured(c),
+            None if !live => self.cancel_capture(),
+            None => {}
+        }
+    }
+
+    /// 界面自己收到的按键；`up` 为松开。钩子在工作时录入由它负责，这里只做后备。
+    pub fn capture_key(&mut self, vk: u16, ext: bool, up: bool) {
+        let key = InputKey::VirtualKey(vk);
+        let modifier = key.is_standard_modifier();
+        if self.options.capturing() {
+            if vk == 0x1B && !up {
+                self.cancel_capture();
+            } else if !up && !modifier {
+                self.options.capture_key(vk);
+            }
+            return;
+        }
+        let hooked = self.engine.state.lock().is_ok_and(|s| s.hook_active);
+        // 修饰键可能是组合的前半部分，单独松开才算数
+        if !hooked && up == modifier {
+            let modifiers = if modifier {
+                ModifierFlags::default()
+            } else {
+                held_modifiers()
+            };
+            self.captured(CapturedInput {
+                key,
+                modifiers,
+                extended: ext,
+            });
+        }
+    }
+
+    pub fn persist_and_sync(&mut self) -> bool {
+        self.version += 1;
+        self.engine.sync_config(&self.config);
+        // 测试不碰用户的配置文件
+        if cfg!(test) {
+            return true;
+        }
+        match storage::save_config(&self.config) {
+            Ok(()) => true,
+            Err(e) => {
+                let zh = self.zh();
+                self.toast(
+                    Tone::Error,
+                    if zh {
+                        format!("保存配置失败：{e}")
+                    } else {
+                        format!("Failed to save config: {e}")
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    pub fn mark_state_dirty(&mut self) {
+        self.dirty_since.get_or_insert(Instant::now());
+    }
+
+    pub fn save_state(&mut self) {
+        self.dirty_since = None;
+        if cfg!(test) {
+            return;
+        }
+        let p = &self.prefs;
+        let m = &p.material;
+        let state = UiStateFile {
+            theme_mode: p.theme_mode.as_key().to_string(),
+            material: m.kind.is_translucent(),
+            material_kind: m.kind.as_key().to_string(),
+            material_style_new: m.style_new,
+            material_thickness: m.thickness,
+            material_blur: m.blur,
+            material_opacity: m.opacity,
+            material_edge: m.edge,
+            material_tone: m.tone,
+            auto_check_updates: p.auto_check_updates,
+            close_to_tray: p.close_to_tray,
+            show_tray_icon: p.show_tray_icon,
+            page: self.page.as_key().to_string(),
+            selected_node_id: self.actions.selected,
+            ..self.state.clone()
+        };
+        if std::fs::create_dir_all(storage::config_dir()).is_ok() {
+            if let Ok(json) = serde_json::to_string_pretty(&state) {
+                let _ = std::fs::write(ui_state_path(), json);
+            }
+        }
+        self.state = state;
+    }
+
+    // ------------------------------------------------------------ 后台事件
+
+    /// 处理引擎、托盘与更新事件；窗口隐藏时也会调用。
+    pub fn pump(&mut self) {
+        self.sync_tray();
+        self.drain_tray();
+        self.drain_engine();
+        self.drain_capture();
+        self.poll_transfer();
+        self.poll_updates();
+        let now = Instant::now();
+        if self.clip_at.is_some_and(|c| c.1 <= now) {
+            self.flush_clipboard();
+        }
+        if !self.held {
+            self.toasts.retain(|t| t.until.is_none_or(|u| u > now));
+        }
+        if self.dirty_since.is_some_and(|t| now - t >= SAVE_DELAY) {
+            self.save_state();
+        }
+    }
+
+    /// 距离下一件定时要做的事还有多久。
+    pub fn next_deadline(&self) -> Option<Duration> {
+        let now = Instant::now();
+        // 录入与录制的内容由钩子线程写入，隔一会儿看一次
+        let recording = self.editor.is_some()
+            && self
+                .engine
+                .state
+                .lock()
+                .is_ok_and(|s| s.record_settings.active);
+        let watch = if self.engine_capture() {
+            Some(now + Duration::from_millis(100))
+        } else {
+            recording.then(|| now + Duration::from_millis(200))
+        };
+        self.toasts
+            .iter()
+            .filter_map(|t| t.until.filter(|_| !self.held))
+            .chain(self.updates.auto_at)
+            .chain(self.dirty_since.map(|t| t + SAVE_DELAY))
+            .chain(self.clip_at.map(|c| c.1))
+            .chain(watch)
+            .min()
+            .map(|t| t.saturating_duration_since(now) + Duration::from_millis(5))
+    }
+
+    fn drain_engine(&mut self) {
+        let events: Vec<_> = match self.engine.state.lock() {
+            Ok(mut st) => st.ui_events.drain(..).collect(),
+            Err(_) => return,
+        };
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                EngineUiEvent::SetPaused(p) => {
+                    self.config.paused = p;
+                    changed = true;
+                }
+                EngineUiEvent::SelectProfileIdx(i) if i < self.config.profiles.len() => {
+                    self.config.active_profile_idx = i;
+                    self.select_first();
+                    changed = true;
+                }
+                EngineUiEvent::UpdateClipboardSlot { slot, content }
+                    if slot < self.config.extended_clipboard.len() =>
+                {
+                    self.config.extended_clipboard[slot] = content;
+                    changed = true;
+                }
+                EngineUiEvent::OpenPopupMenu(m) => self.popup = Some(m),
+                EngineUiEvent::Log(line) => self.log(line),
+                _ => {}
+            }
+        }
+        if changed {
+            self.persist_and_sync();
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        if self.inert || self.quitting {
+            return;
+        }
+        if !self.prefs.show_tray_icon {
+            self.tray = None;
+            self.tray_failed = false;
+        } else if self.tray.is_none() && !self.tray_failed {
+            self.tray = TrayHandle::new(
+                self.wake.clone(),
+                self.zh(),
+                self.config.paused,
+                self.engine.pause_toggler(),
+            );
+            self.tray_failed = self.tray.is_none();
+            self.tray_shown = None;
+        }
+        tray_menu::set_look(self.prefs.theme_mode, self.prefs.material);
+        let now = (self.zh(), self.config.paused);
+        if self.tray_shown != Some(now) {
+            self.tray_shown = Some(now);
+            if let Some(tray) = &self.tray {
+                tray.set_paused_label(now.0, now.1);
+                tray.set_tooltip(match now {
+                    (true, true) => "Dction（已暂停）",
+                    (false, true) => "Dction (paused)",
+                    _ => "Dction",
+                });
+            }
+        }
+    }
+
+    fn drain_tray(&mut self) {
+        let Some(tray) = &self.tray else { return };
+        for cmd in tray.commands.try_iter().collect::<Vec<_>>() {
+            match cmd {
+                TrayCommand::ShowWindow => self.config.paused = self.engine.is_paused(),
+                TrayCommand::TogglePause => {
+                    self.config.paused = !self.config.paused;
+                    self.persist_and_sync();
+                }
+                TrayCommand::Quit => self.cmds.push(Cmd::Quit),
+            }
+        }
+    }
+
+    pub fn start_update_check(&mut self, silent: bool) {
+        let zh = self.zh();
+        let u = &mut self.updates;
+        if u.checking || u.downloading {
+            return;
+        }
+        u.checking = true;
+        u.silent = silent;
+        u.auto_at = None;
+        if !silent {
+            u.status = tr(zh, "正在检查更新…", "Checking for updates…").into();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        u.check_rx = Some(rx);
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check_for_updates());
+            wake();
+        });
+    }
+
+    pub fn start_update_download(&mut self) {
+        let zh = self.zh();
+        let u = &mut self.updates;
+        let Some(info) = u.available.clone().filter(|_| !u.downloading) else {
+            return;
+        };
+        u.downloading = true;
+        u.status = if zh {
+            format!("正在下载 v{}…", info.version)
+        } else {
+            format!("Downloading v{}…", info.version)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        u.download_rx = Some(rx);
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let (tx2, wake2) = (tx.clone(), wake.clone());
+            let res = updater::download_and_install(&info, move |p| {
+                let _ = tx2.send(UpdateEvent::Progress(p));
+                wake2();
+            });
+            let _ = tx.send(UpdateEvent::Done(res));
+            wake();
+        });
+    }
+
+    fn poll_updates(&mut self) {
+        let zh = self.zh();
+        if self.updates.auto_at.is_some_and(|t| t <= Instant::now()) {
+            self.start_update_check(true);
+        }
+        let checked = self
+            .updates
+            .check_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = checked {
+            self.updates.check_rx = None;
+            self.updates.checking = false;
+            let silent = self.updates.silent;
+            let cur = updater::CURRENT_VERSION;
+            let (tone, msg) = match res {
+                Ok(CheckOutcome::Available(info)) => {
+                    let v = info.version.clone();
+                    self.updates.available = Some(info);
+                    let msg = if zh {
+                        format!("发现新版本 v{v}（当前 v{cur}）")
+                    } else {
+                        format!("Update available: v{v} (current v{cur})")
+                    };
+                    (Some(Tone::Info), msg)
+                }
+                Ok(CheckOutcome::UpToDate) => {
+                    self.updates.available = None;
+                    let msg = if zh {
+                        format!("已是最新版本（v{cur}）")
+                    } else {
+                        format!("Up to date (v{cur})")
+                    };
+                    ((!silent).then_some(Tone::Info), msg)
+                }
+                Err(e) => {
+                    let msg = if zh {
+                        format!("检查更新失败：{e}")
+                    } else {
+                        format!("Update check failed: {e}")
+                    };
+                    ((!silent).then_some(Tone::Error), msg)
+                }
+            };
+            self.updates.status = msg.clone();
+            if let Some(tone) = tone {
+                self.toast(tone, msg);
+            }
+        }
+
+        let events: Vec<_> = self
+            .updates
+            .download_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for ev in events {
+            let u = &mut self.updates;
+            match ev {
+                UpdateEvent::Progress(p) => {
+                    let pct = p
+                        .total
+                        .filter(|&t| t > 0)
+                        .map(|t| format!(" {:.0}%", p.downloaded as f64 / t as f64 * 100.0))
+                        .unwrap_or_default();
+                    u.status = if zh {
+                        format!("{}{pct}", p.phase)
+                    } else {
+                        format!("Updating…{pct}")
+                    };
+                    u.progress = Some(p);
+                }
+                UpdateEvent::Done(res) => {
+                    u.download_rx = None;
+                    u.downloading = false;
+                    u.progress = None;
+                    match res {
+                        Ok(()) => {
+                            u.status = tr(
+                                zh,
+                                "校验通过，正在重启并应用更新…",
+                                "Verified; restarting to apply update…",
+                            )
+                            .into();
+                            self.cmds.push(Cmd::Quit);
+                        }
+                        Err(e) => {
+                            let msg = if zh {
+                                format!("更新失败：{e}")
+                            } else {
+                                format!("Update failed: {e}")
+                            };
+                            u.status = msg.clone();
+                            self.toast(Tone::Error, msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 外壳
+
+    pub fn render(&mut self, ui: &mut Ui) {
+        ui.zh = self.zh();
+        self.bar = 0.0;
+        let full = Rect::from_min_size(Pos2::ZERO, ui.size);
+        ui.fill(full, 0.0, ui.pal.canvas);
+        app_mark(ui, pos2(26.0, TITLEBAR_H / 2.0), 20.0);
+        let t = tr(self.zh(), "Dction 新界面测试版", "Dction new UI preview");
+        ui.text(
+            pos2(44.0, TITLEBAR_H / 2.0),
+            t,
+            font(14.0),
+            ui.pal.text,
+            200.0,
+        );
+        self.sidebar(
+            ui,
+            Rect::from_min_max(
+                pos2(12.0, TITLEBAR_H + 4.0),
+                pos2(SIDEBAR_W - 12.0, full.max.y - 12.0),
+            ),
+        );
+        let area = Rect::from_min_max(
+            pos2(SIDEBAR_W + 16.0, TITLEBAR_H + 8.0),
+            pos2(full.max.x - 24.0, full.max.y),
+        );
+        let page = self.page;
+        ui.scoped(page.as_key(), |ui| match page {
+            Page::Actions => self.actions_page(ui, area),
+            Page::Exceptions => self.exceptions_page(ui, area),
+            Page::Modifiers => self.modifiers_page(ui, area),
+            Page::Clipboard => self.clipboard_page(ui, area),
+            Page::Logs => self.logs_page(ui, area),
+            Page::Options => self.options_page(ui, area),
+        });
+        if !self.modal() && !ui.modal_open() && ui.shortcut(b'Z' as u16, true, false, false) {
+            self.undo();
+            ui.redo();
+        }
+        self.editor_dialog(ui);
+        self.show_dialog(ui);
+        self.show_confirm(ui);
+        ui.above_dialogs(|ui| self.window_buttons(ui, full));
+        self.show_toasts(ui);
+        if self.page != page {
+            ui.redo();
+        }
+    }
+
+    fn window_buttons(&mut self, ui: &mut Ui, full: Rect) {
+        let zh = self.zh();
+        let (icon, tip) = if self.maximized {
+            (Icon::Restore, tr(zh, "还原", "Restore"))
+        } else {
+            (Icon::Maximize, tr(zh, "最大化", "Maximize"))
+        };
+        for (i, (icon, tip, cmd)) in [
+            (Icon::Close, tr(zh, "关闭", "Close"), Cmd::Close),
+            (icon, tip, Cmd::ToggleMaximize),
+            (Icon::Minimize, tr(zh, "最小化", "Minimize"), Cmd::Minimize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(
+                pos2(full.max.x - CAPTION_W * (i + 1) as f32, 0.0),
+                vec2(CAPTION_W, CAPTION_H),
+            );
+            if ui.caption(r, icon, tip, cmd == Cmd::Close) {
+                self.cmds.push(cmd);
+            }
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, area: Rect) {
+        let zh = self.zh();
+        let (folders, actions) = self.config.active_profile().count_stats();
+        let slots = &self.config.extended_clipboard;
+        let clips = slots.iter().filter(|s| !s.is_empty()).count();
+        let mut y = area.min.y;
+        for (page, icon, count) in [
+            (Page::Actions, Icon::Actions, folders + actions),
+            (Page::Exceptions, Icon::Shield, self.config.exceptions.len()),
+            (Page::Modifiers, Icon::ModifierKey, 0),
+            (Page::Clipboard, Icon::Clipboard, clips),
+            (Page::Logs, Icon::Logs, 0),
+            (Page::Options, Icon::Sliders, 0),
+        ] {
+            let count = (count > 0).then(|| count.to_string());
+            let r = Rect::from_min_size(pos2(area.min.x, y), vec2(area.width(), 42.0));
+            y += 50.0;
+            if ui.nav_item(r, icon, page.title(zh), self.page == page, count.as_deref()) {
+                self.go(page);
+            }
+        }
+
+        let (hook_on, hook_err) = self
+            .engine
+            .state
+            .lock()
+            .map(|s| (s.hook_active, s.hook_error.clone()))
+            .unwrap_or((false, None));
+        let cy = area.max.y - 20.0;
+        let pal = ui.pal;
+        if let Some(e) = &hook_err {
+            let w = area.width() - 16.0;
+            if let Some(t) = ui.g.layout(e, font(12.0), w, true) {
+                let at = pos2(area.min.x + 8.0, area.max.y - 48.0 - t.h);
+                ui.paragraph(at, e, font(12.0), pal.danger, w);
+            }
+        }
+        self.app_menu(
+            ui,
+            Rect::from_center_size(pos2(area.min.x + 16.0, cy), Vec2::splat(32.0)),
+        );
+        let (dot, text) = if self.config.paused {
+            (pal.warning, tr(zh, "已暂停", "Paused"))
+        } else if hook_err.is_some() {
+            (pal.danger, tr(zh, "监听出错", "Hook error"))
+        } else if hook_on {
+            (pal.success, tr(zh, "监听中", "Listening"))
+        } else {
+            (pal.text_hint, tr(zh, "未监听", "Not listening"))
+        };
+        ui.circle(pos2(area.min.x + 42.0, cy), 3.5, dot);
+        ui.text(
+            pos2(area.min.x + 52.0, cy),
+            text,
+            font(12.0),
+            pal.text,
+            88.0,
+        );
+        let mut running = !self.config.paused;
+        let tip = tr(zh, "暂停或恢复全部映射", "Pause or resume all remapping");
+        if ui.switch("running", pos2(area.max.x, cy), &mut running, tip) {
+            self.config.paused = !running;
+            self.persist_and_sync();
+        }
+    }
+
+    fn app_menu(&mut self, ui: &mut Ui, r: Rect) {
+        let zh = self.zh();
+        let resp = ui.icon_button("menu", r, Icon::More, false, tr(zh, "菜单", "Menu"));
+        let items = || {
+            let item = |icon, text: &str| MenuItem::new(text).icon(icon);
+            vec![
+                item(Icon::Import, tr(zh, "导入配置", "Import settings")),
+                item(Icon::Export, tr(zh, "导出配置", "Export settings")),
+                item(Icon::Save, tr(zh, "立即保存", "Save now")),
+                MenuItem::separator(),
+                item(Icon::Language, tr(zh, "English", "简体中文")),
+                item(Icon::Info, tr(zh, "关于 Dction", "About Dction")),
+                MenuItem::separator(),
+                item(Icon::Quit, tr(zh, "退出", "Quit")),
+            ]
+        };
+        match ui.menu(&resp, r, items, None, 216.0) {
+            Some(0) => self.open_transfer(false),
+            Some(1) => self.open_transfer(true),
+            Some(2) if self.persist_and_sync() => {
+                self.toast(Tone::Success, tr(zh, "配置已保存", "Settings saved").into());
+            }
+            Some(4) => {
+                self.config.language = if zh {
+                    UiLanguage::English
+                } else {
+                    UiLanguage::Chinese
+                };
+                self.persist_and_sync();
+            }
+            Some(5) => self.dialog = Some(Dialog::About),
+            Some(7) => self.cmds.push(Cmd::Quit),
+            _ => {}
+        }
+    }
+
+    fn modal(&self) -> bool {
+        self.editor.is_some() || self.dialog.is_some() || self.confirm.is_some()
+    }
+
+    fn show_toasts(&mut self, ui: &mut Ui) {
+        const W: f32 = 360.0;
+        let modal = self.modal();
+        if std::mem::replace(&mut self.held, modal) && !modal {
+            for t in &mut self.toasts {
+                t.until = t.until.map(|_| Instant::now() + TOAST_TIME);
+            }
+        }
+        if modal {
+            return;
+        }
+        let zh = self.zh();
+        let pal = ui.pal;
+        // 让开保存条，否则刚保存完再改一项时，提示会挡住保存按钮
+        let gap = if self.bar > 0.0 { self.bar + 8.0 } else { 24.0 };
+        let mut bottom = ui.size.y - gap;
+        let mut close = None;
+        let mut undo = false;
+        let label = tr(zh, "撤销", "Undo");
+        let undo_w = ui.button_width(label, false);
+        for t in self.toasts.iter().rev() {
+            let w = W - 88.0 - if t.undo { undo_w } else { 0.0 };
+            let Some(text) = ui.g.layout(&t.text, font(14.0), w, true) else {
+                continue;
+            };
+            let h = (text.h + 24.0).max(48.0);
+            let r = Rect::from_min_size(pos2(ui.size.x - 24.0 - W, bottom - h), vec2(W, h));
+            bottom -= h + 8.0;
+            let (icon, tint) = match t.tone {
+                Tone::Error => (Icon::Error, pal.danger),
+                Tone::Warning => (Icon::Warning, pal.warning),
+                Tone::Success => (Icon::Success, pal.success),
+                Tone::Info => (Icon::Info, pal.text_muted),
+            };
+            let action = t.undo.then_some(label);
+            let (gone, acted) = ui.toast(
+                t.id,
+                r,
+                (icon, tint),
+                &text,
+                tr(zh, "关闭", "Dismiss"),
+                action,
+            );
+            undo |= acted;
+            if gone || acted {
+                close = Some(t.id);
+            }
+        }
+        if let Some(id) = close {
+            self.toasts.retain(|t| t.id != id);
+            ui.redo();
+        }
+        if undo {
+            self.undo();
+        }
+    }
+
+    /// 收进后台：丢掉界面专用的状态并落盘。
+    pub fn enter_background(&mut self) {
+        self.cancel_capture();
+        self.flush_clipboard();
+        self.logs.shrink_to_fit();
+        self.options = OptionsState::new(&self.config);
+        self.save_state();
+        let _ = storage::save_config(&self.config);
+    }
+
+    /// 退出前的收尾，可重复调用。
+    pub fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.quitting, true) {
+            return;
+        }
+        self.config.paused = self.engine.is_paused();
+        self.save_state();
+        let _ = storage::save_config(&self.config);
+        self.engine.shutdown();
+        self.tray = None;
+    }
+}
+
+/// 此刻按着的修饰键，区分左右。
+fn held_modifiers() -> ModifierFlags {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    let on = |vk: u16| unsafe { GetKeyState(vk as i32) < 0 };
+    ModifierFlags {
+        l_alt: on(VK_LMENU),
+        r_alt: on(VK_RMENU),
+        l_ctrl: on(VK_LCONTROL),
+        r_ctrl: on(VK_RCONTROL),
+        l_shift: on(VK_LSHIFT),
+        r_shift: on(VK_RSHIFT),
+        l_win: on(VK_LWIN),
+        r_win: on(VK_RWIN),
+        user_mods: 0,
+    }
+}
+
+/// 应用标志：蓝色键帽加键盘图标。
+pub(super) fn app_mark(ui: &mut Ui, c: Pos2, size: f32) {
+    let r = Rect::from_center_size(c, Vec2::splat(size));
+    let face = r.with_max_y(r.max.y - (size * 0.09).max(1.5));
+    let Palette { accent_fill, .. } = ui.pal;
+    ui.fill(r, size * 0.24, mix(accent_fill, Color32::BLACK, 0.38));
+    ui.fill(face, size * 0.24, accent_fill);
+    ui.icon(Icon::Keyboard, face.center(), size * 0.62, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::theme::ThemeMode;
+    use super::super::ui::{testing, vk, KeyPress};
+    use super::*;
+    use crate::model::{ActionNode, ExceptionScope};
+
+    /// 与真实窗口默认大小相近，按 1 倍缩放。
+    const SIZE: (i32, i32) = (1060, 740);
+
+    fn node(i: u64, kind: usize) -> ActionNode {
+        let mut n = Editor::new(i, None, ActionKind::default_for_index(kind)).node;
+        n.name = format!("动作{i}");
+        n.auto_name = false;
+        n
+    }
+
+    /// 预览模式：不装钩子；测试里也不写配置文件。
+    fn app(page: &str) -> App {
+        let mut cfg = AppConfig::default();
+        let mut menu = node(10, 0);
+        menu.children = vec![node(11, 4), node(12, 12)];
+        cfg.profiles[0].items = vec![menu, node(13, 5), node(14, 3)];
+        cfg.next_id = 100;
+        cfg.exceptions.push(crate::model::ExceptionRule {
+            id: 50,
+            entries: vec![ExceptionEntry::ExePath("a.exe".into())],
+            ..Default::default()
+        });
+        let launch = LaunchOptions {
+            load_notice: None,
+            load_notice_level: NoticeLevel::Info,
+            screenshot_path: None,
+            updated: false,
+            preview: true,
+            theme: Some(ThemeMode::Light),
+            page: Some(page.into()),
+            open_dialog: None,
+        };
+        App::new(
+            cfg,
+            UiStateFile::default(),
+            &launch,
+            std::sync::Arc::new(|| {}),
+        )
+    }
+
+    fn draw(a: &mut App, u: &mut Ui) {
+        u.frame(SIZE, 1.0, |ui| a.render(ui)).unwrap();
+    }
+
+    fn press(a: &mut App, u: &mut Ui, vk: u16, ctrl: bool) {
+        u.input.keys.push(KeyPress {
+            vk,
+            ctrl,
+            ..Default::default()
+        });
+        draw(a, u);
+    }
+
+    fn click(a: &mut App, u: &mut Ui, at: Pos2) {
+        u.input.mouse = Some(at);
+        u.input.down = true;
+        u.input.pressed = true;
+        u.input.clicks = 1;
+        draw(a, u);
+        u.input.down = false;
+        u.input.released = true;
+        draw(a, u);
+    }
+
+    fn ids(a: &App) -> Vec<u64> {
+        a.config
+            .active_profile()
+            .items
+            .iter()
+            .map(|n| n.id)
+            .collect()
+    }
+
+    #[test]
+    fn every_page_draws_in_both_languages() {
+        for lang in [UiLanguage::Chinese, UiLanguage::English] {
+            for p in [
+                "actions",
+                "exceptions",
+                "modifiers",
+                "clipboard",
+                "logs",
+                "options",
+            ] {
+                let (mut a, mut u) = (app(p), testing::ui());
+                a.config.language = lang;
+                assert_eq!(a.page.as_key(), p);
+                draw(&mut a, &mut u);
+                // 只是看一眼，不该出现未保存的更改
+                draw(&mut a, &mut u);
+                assert_eq!(a.bar, 0.0, "{p}");
+            }
+        }
+    }
+
+    #[test]
+    fn delete_asks_for_folders_and_undo_restores() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        draw(&mut a, &mut u);
+        assert_eq!(a.actions.selected, Some(10));
+        press(&mut a, &mut u, vk::DELETE, false);
+        assert!(matches!(a.confirm, Some(Confirm::DeleteNode(10))));
+        assert_eq!(ids(&a), [10, 13, 14]);
+        press(&mut a, &mut u, vk::ESCAPE, false);
+        assert!(a.confirm.is_none());
+        a.actions.selected = Some(13);
+        press(&mut a, &mut u, vk::DELETE, false);
+        assert_eq!(ids(&a), [10, 14]);
+        press(&mut a, &mut u, b'Z' as u16, true);
+        assert_eq!(ids(&a), [10, 13, 14]);
+        // 没有可撤销的了
+        press(&mut a, &mut u, b'Z' as u16, true);
+        assert_eq!(ids(&a), [10, 13, 14]);
+    }
+
+    #[test]
+    fn undo_does_not_run_behind_a_dialog() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.push_undo("x".into());
+        a.dialog = Some(Dialog::About);
+        press(&mut a, &mut u, b'Z' as u16, true);
+        assert_eq!(a.undo.len(), 1);
+    }
+
+    #[test]
+    fn toasts_wait_until_dialogs_close() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.toast(Tone::Info, "hi".into());
+        a.dialog = Some(Dialog::About);
+        draw(&mut a, &mut u);
+        a.toasts[0].until = Some(Instant::now() - Duration::from_secs(1));
+        a.pump();
+        assert_eq!(a.toasts.len(), 1);
+        a.dialog = None;
+        draw(&mut a, &mut u);
+        a.pump();
+        assert_eq!(a.toasts.len(), 1);
+        assert!(a.toasts[0].until > Some(Instant::now()));
+    }
+
+    #[test]
+    fn editor_draws_every_kind_and_keeps_drafts() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        let mut n = node(13, 4);
+        n.kind = ActionKind::TypeText {
+            text: "留着".into(),
+        };
+        a.editor = Some(Editor::edit(n, false));
+        draw(&mut a, &mut u);
+        // 用键盘焦点之外的真实点击逐个切换类型
+        for i in (0..13).chain([4]) {
+            let ed = a.editor.as_mut().unwrap();
+            ed.switch_kind(i);
+            draw(&mut a, &mut u);
+            assert_eq!(a.editor.as_ref().unwrap().node.kind.type_index(), i);
+        }
+        let ed = a.editor.as_ref().unwrap();
+        assert!(matches!(&ed.node.kind, ActionKind::TypeText { text } if text == "留着"));
+        press(&mut a, &mut u, vk::ESCAPE, false);
+        assert!(a.editor.is_none());
+    }
+
+    #[test]
+    fn editor_captures_a_trigger_and_escape_only_cancels_capture() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.editor = Some(Editor::edit(node(13, 4), false));
+        let start = |a: &mut App| {
+            let ed = a.editor.as_mut().unwrap();
+            ed.start_capture(&a.engine, super::super::editor::Target::Trigger);
+        };
+        start(&mut a);
+        assert!(a.capturing());
+        // 钩子没装上时由窗口按键代替；修饰键按下时还不算完成
+        a.capture_key(0xA2, false, false);
+        assert!(a.capturing());
+        a.capture_key(0x41, false, false);
+        assert!(!a.capturing());
+        let key = |a: &App| a.editor.as_ref().unwrap().node.trigger.key;
+        assert_eq!(key(&a), Some(InputKey::VirtualKey(0x41)));
+        start(&mut a);
+        a.capture_key(0x1B, false, false);
+        assert!(!a.capturing());
+        assert_eq!(key(&a), Some(InputKey::VirtualKey(0x41)));
+        draw(&mut a, &mut u);
+        assert!(a.editor.is_some());
+        assert!(!a.engine.state.lock().unwrap().capture_mode);
+    }
+
+    #[test]
+    fn closing_the_editor_stops_recording() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.editor = Some(Editor::edit(node(14, 3), false));
+        a.engine.state.lock().unwrap().record_settings.active = true;
+        draw(&mut a, &mut u);
+        assert!(a.next_deadline() < Some(Duration::from_secs(1)));
+        press(&mut a, &mut u, vk::ESCAPE, false);
+        assert!(!a.engine.state.lock().unwrap().record_settings.active);
+    }
+
+    #[test]
+    fn saving_an_action_whose_place_is_gone_keeps_the_edits() {
+        let mut a = app("actions");
+        a.save_action(Editor::edit(node(999, 4), false));
+        let ed = a.editor.as_ref().expect("kept");
+        assert!(ed.is_new && ed.error.is_some());
+        let ed = a.editor.take().unwrap();
+        a.save_action(ed);
+        assert!(a.editor.is_none());
+        assert!(ids(&a).contains(&999));
+    }
+
+    #[test]
+    fn deleting_a_rule_clears_its_uses() {
+        let (mut a, mut u) = (app("exceptions"), testing::ui());
+        let scope = ExceptionScope::Exception(50);
+        a.config.active_profile_mut().items[1].condition.scope = scope.clone();
+        draw(&mut a, &mut u);
+        assert!(a.rule.is_some());
+        let mut ed = Editor::edit(node(14, 3), false);
+        ed.node.condition.scope = scope.clone();
+        a.editor = Some(ed);
+        a.confirm = Some(Confirm::DeleteRule(50));
+        press(&mut a, &mut u, vk::TAB, false);
+        press(&mut a, &mut u, vk::ESCAPE, false);
+        assert_eq!(a.config.exceptions.len(), 1);
+        a.confirmed(Confirm::DeleteRule(50));
+        let everywhere = ExceptionScope::Everywhere;
+        assert_eq!(
+            a.config.active_profile().items[1].condition.scope,
+            everywhere
+        );
+        assert_eq!(a.editor.as_ref().unwrap().node.condition.scope, everywhere);
+        assert!(a.rule.is_none());
+        a.editor = None;
+        a.undo();
+        assert_eq!(a.config.active_profile().items[1].condition.scope, scope);
+    }
+
+    #[test]
+    fn picked_files_go_to_the_front_dialog() {
+        let mut a = app("exceptions");
+        a.rule = Some(RuleState::new(60));
+        a.dialog = Some(Dialog::Rule(RuleState::new(61)));
+        a.picked(Pick::RuleExe, "b.exe".into());
+        a.picked(Pick::RuleExe, "B.EXE".into());
+        let Some(Dialog::Rule(st)) = &a.dialog else {
+            panic!()
+        };
+        assert_eq!(st.rule.entries.len(), 1);
+        assert!(st.status.is_some());
+        assert!(a.rule.as_ref().unwrap().rule.entries.is_empty());
+    }
+
+    #[test]
+    fn clipboard_edits_are_saved_after_a_pause_or_on_leaving() {
+        let (mut a, mut u) = (app("clipboard"), testing::ui());
+        draw(&mut a, &mut u);
+        click(&mut a, &mut u, pos2(400.0, 148.0));
+        u.input.keys.push(KeyPress {
+            ch: Some('x'),
+            ..Default::default()
+        });
+        draw(&mut a, &mut u);
+        assert_eq!(a.config.extended_clipboard[0], "x");
+        assert!(a.clip_at.is_some());
+        let v = a.version;
+        a.go(Page::Logs);
+        assert!(a.clip_at.is_none() && a.version > v);
+    }
+
+    #[test]
+    fn export_then_import_round_trips_and_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!("dction-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.display().to_string();
+        let mut a = app("actions");
+        let wait = |a: &mut App| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while matches!(&a.dialog, Some(Dialog::Transfer(t)) if t.busy()) {
+                assert!(Instant::now() < end, "timed out");
+                std::thread::sleep(Duration::from_millis(5));
+                a.poll_transfer();
+            }
+        };
+        a.open_transfer(true);
+        a.picked_transfer(path.clone(), true);
+        wait(&mut a);
+        a.config.active_profile_mut().items.remove(1);
+        assert_eq!(ids(&a), [10, 14]);
+        a.open_transfer(false);
+        a.picked_transfer(path, true);
+        wait(&mut a);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ids(&a), [10, 13, 14]);
+        a.undo();
+        assert_eq!(ids(&a), [10, 14]);
+    }
+}

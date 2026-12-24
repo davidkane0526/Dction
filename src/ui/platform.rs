@@ -43,6 +43,12 @@ mod win {
             lp_name: *const u16,
         ) -> *mut c_void;
         pub fn GetLastError() -> u32;
+        #[cfg(feature = "native-ui")]
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        #[cfg(feature = "native-ui")]
+        pub fn GetClassNameW(hwnd: Hwnd, name: *mut u16, max: i32) -> i32;
+        #[cfg(feature = "native-ui")]
+        pub fn MessageBoxW(owner: Hwnd, text: *const u16, title: *const u16, kind: u32) -> i32;
         // dwmapi.dll
         pub fn DwmSetWindowAttribute(
             hwnd: Hwnd,
@@ -131,6 +137,25 @@ pub enum SingleInstance {
     AlreadyRunning,
 }
 
+/// 正在运行的是不是同一套（新）界面。窗口可能尚在创建，短暂重试。
+#[cfg(all(windows, feature = "native-ui"))]
+fn same_ui_running() -> bool {
+    use win::*;
+    let title = wide(MAIN_WINDOW_TITLE);
+    for _ in 0..10 {
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                let mut name = [0u16; 32];
+                let n = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+                return String::from_utf16_lossy(&name[..n.max(0) as usize]) == "DctionMain";
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 /// 命名互斥量单实例；第二实例唤醒已有窗口（显示 + 前置）后返回 AlreadyRunning。
 pub fn acquire_single_instance() -> SingleInstance {
     #[cfg(windows)]
@@ -138,10 +163,37 @@ pub fn acquire_single_instance() -> SingleInstance {
         use win::*;
         unsafe {
             let name = wide("Local\\Dction_SingleInstance_v1");
-            let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            #[allow(unused_mut)]
+            let mut handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            // ERROR_ALREADY_EXISTS；后面的调用会改写 GetLastError，先记下
+            #[allow(unused_mut)]
+            let mut exists = !handle.is_null() && GetLastError() == 183;
+            // 迁移期间：占着锁的若是旧界面，唤醒它只会让人误以为打开的是新版，改为说明情况
+            #[cfg(feature = "native-ui")]
+            while exists && !same_ui_running() {
+                CloseHandle(handle);
+                let text = wide(
+                    "正式版 Dction 还在运行，新界面测试版无法同时打开。\n\n\
+                     请在托盘图标上右键选择“退出”，再点“重试”。",
+                );
+                const RETRYCANCEL_WARNING: u32 = 0x5 | 0x30;
+                const RETRY: i32 = 4;
+                let title = wide("Dction 新界面测试版");
+                if MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    RETRYCANCEL_WARNING,
+                ) != RETRY
+                {
+                    return SingleInstance::AlreadyRunning;
+                }
+                handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+                exists = !handle.is_null() && GetLastError() == 183;
+            }
             // 句柄故意不关闭：随进程退出由系统回收，保证整个生命周期持有。
-            if !handle.is_null() && GetLastError() == 183 {
-                // ERROR_ALREADY_EXISTS：唤醒已有窗口（可能尚在启动，短暂重试）。
+            if exists {
+                // 唤醒已有窗口（可能尚在启动，短暂重试）。
                 for _ in 0..20 {
                     let title = wide(MAIN_WINDOW_TITLE);
                     let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
@@ -424,5 +476,92 @@ pub fn trim_working_set() {
     #[cfg(windows)]
     unsafe {
         let _ = win::SetProcessWorkingSetSize(win::GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// 目标点所在显示器的 (缩放 ppp, 工作区物理像素 (l, t, r, b))。
+/// Windows: MonitorFromPoint + GetDpiForMonitor + GetMonitorInfoW；
+/// 非 Windows 或任一步失败返回 None，调用方回退主窗口缩放逻辑。
+pub fn target_monitor(screen_pos: (i32, i32)) -> Option<(f32, (i32, i32, i32, i32))> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Rect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[repr(C)]
+        struct MonitorInfo {
+            cb_size: u32,
+            rc_monitor: Rect,
+            rc_work: Rect,
+            dw_flags: u32,
+        }
+
+        extern "system" {
+            fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+            fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+        }
+        #[link(name = "shcore")]
+        extern "system" {
+            fn GetDpiForMonitor(
+                h_monitor: *mut c_void,
+                dpi_type: u32,
+                dpi_x: *mut u32,
+                dpi_y: *mut u32,
+            ) -> i32;
+        }
+
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const MDT_EFFECTIVE_DPI: u32 = 0;
+        unsafe {
+            let hmon = MonitorFromPoint(
+                Point {
+                    x: screen_pos.0,
+                    y: screen_pos.1,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            if hmon.is_null() {
+                return None;
+            }
+            let mut info = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut info) == 0 {
+                return None;
+            }
+            let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+            // GetDpiForMonitor 失败（如旧系统）时退回 96 DPI；
+            // 工作区钳制仍按目标显示器生效。
+            let ppp = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+                && dpi_x > 0
+            {
+                dpi_x as f32 / 96.0
+            } else {
+                1.0
+            };
+            let w = info.rc_work;
+            Some((ppp.max(0.5), (w.left, w.top, w.right, w.bottom)))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = screen_pos;
+        None
     }
 }

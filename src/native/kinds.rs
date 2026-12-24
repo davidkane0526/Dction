@@ -1,0 +1,1155 @@
+//! 动作编辑器里 13 种类型各自的参数。
+
+use emath::{pos2, vec2, Rect, Vec2};
+
+use super::app::Pick;
+use super::editor::{well, Ask, Ctx, Editor, Target};
+use super::gfx::font;
+use super::icons::Icon;
+use super::text::TextOpt;
+use super::tr;
+use super::ui::{Look, MenuItem, Rows, Ui, CTRL_H};
+use crate::keys::vk_name;
+use crate::model::{
+    ActionKind, ActiveWindowOp, CornerAnchor, CursorMoveMode, ExtClipboardOp, ImageFormatKind,
+    KmControlKind, MenuPosition, MonitorOp, PasteFormat, PowerOp, ScreenshotSource, SequenceStep,
+    SoundOp, SysCommandKind, WindowShowMode, EXTENDED_CLIPBOARD_SLOTS,
+};
+use crate::templates::{expand_templates, preset_templates};
+
+const COORD: (i64, i64) = (-32000, 32000);
+
+/// 标签在上、输入在下的整行字段。
+fn field(ui: &mut Ui, rows: &mut Rows, name: &str, value: &mut String, hint: &str) {
+    let opt = TextOpt {
+        hint,
+        ..Default::default()
+    };
+    rows.y += ui.label(rows.at(), name);
+    let r = Rect::from_min_size(rows.at(), vec2(rows.w, CTRL_H));
+    ui.text_box(name, r, value, opt);
+    rows.y += CTRL_H + 12.0;
+}
+
+/// 多行文本框。
+fn area(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    key: &str,
+    value: &mut String,
+    hint: &str,
+    lines: f32,
+    on: bool,
+) {
+    let r = Rect::from_min_size(rows.at(), vec2(rows.w, lines * 19.0 + 16.0));
+    let opt = TextOpt {
+        hint,
+        multi: true,
+        enabled: on,
+        ..Default::default()
+    };
+    ui.text_box(key, r, value, opt);
+    rows.y += r.height() + 12.0;
+}
+
+/// 并排的两个数。
+fn pair<T: Copy + TryInto<i64> + TryFrom<i64>>(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    (a, av): (&str, &mut T),
+    (b, bv): (&str, &mut T),
+    range: (i64, i64),
+) -> emath::Pos2 {
+    let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+    ui.labeled_int(a, &mut left, av, range, " px");
+    left.x += 4.0;
+    ui.labeled_int(b, &mut left, bv, range, " px");
+    rows.y += CTRL_H + 12.0;
+    left
+}
+
+fn choose<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    title: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let right = ui.row(rows, title, "", 256.0);
+    let changed = ui.dropdown(title, right, 248.0, value, options);
+    if changed {
+        ui.redo();
+    }
+    changed
+}
+
+fn toggle(ui: &mut Ui, rows: &mut Rows, title: &str, desc: &str, on: &mut bool) {
+    if ui.switch_row(rows, title, desc, on) {
+        ui.redo();
+    }
+}
+
+fn show_mode(ui: &mut Ui, rows: &mut Rows, mode: &mut WindowShowMode, zh: bool) {
+    let options: Vec<_> = WindowShowMode::ALL
+        .iter()
+        .map(|m| (*m, m.label(zh)))
+        .collect();
+    let mut sub = Rows::new(rows.at(), rows.w);
+    choose(
+        ui,
+        &mut sub,
+        tr(zh, "窗口打开方式", "Open window as"),
+        mode,
+        &options,
+    );
+    rows.y = sub.y;
+}
+
+impl Ctx<'_> {
+    pub(super) fn kind(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor) {
+        let zh = self.zh;
+        // 先取出来，免得与编辑器的其他字段借用冲突
+        let mut kind = std::mem::replace(&mut ed.node.kind, ActionKind::MenuSeparator);
+        match &mut kind {
+            ActionKind::PopupMenu {
+                focus_menu,
+                position,
+            } => self.popup(ui, rows, focus_menu, position),
+            ActionKind::KeyCombination {
+                key,
+                modifiers,
+                extended,
+                direct_global_remap,
+            } => {
+                rows.y += ui.label(rows.at(), tr(zh, "改为发送", "Send instead"));
+                let hint = tr(zh, "点击录入目标按键", "Click to record the target");
+                self.capture_row(ui, rows, ed, (Target::Combo, hint), (key, &*modifiers), 0.0);
+                self.modifiers(ui, rows, modifiers);
+                rows.y += 6.0;
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let t = tr(zh, "扩展键", "Extended key");
+                let d = tr(
+                    zh,
+                    "区分主键区与小键盘上的同名键",
+                    "Tells apart keys that also exist on the numpad",
+                );
+                toggle(ui, &mut sub, t, d, extended);
+                let t = tr(zh, "直接全局替换", "Replace globally");
+                let d = tr(
+                    zh,
+                    "无论是否按着修饰键，原键都当作新按键",
+                    "The original key always acts as the new one, with any modifiers",
+                );
+                toggle(ui, &mut sub, t, d, direct_global_remap);
+                rows.y = sub.y;
+            }
+            ActionKind::KeyBlocking { full_block } => {
+                for (v, name, desc) in [
+                    (
+                        false,
+                        tr(zh, "只屏蔽触发组合", "Only the exact trigger"),
+                        tr(
+                            zh,
+                            "配合其他修饰键按下时仍然有效",
+                            "Still works with other modifiers",
+                        ),
+                    ),
+                    (
+                        true,
+                        tr(zh, "完全屏蔽", "Block completely"),
+                        tr(zh, "配合任何修饰键都不再响应", "Ignored with any modifiers"),
+                    ),
+                ] {
+                    let r = Rect::from_min_size(rows.at(), vec2(rows.w, 48.0));
+                    ui.radio(r, full_block, v, name, desc);
+                    rows.y += 50.0;
+                }
+            }
+            ActionKind::KeySequence {
+                steps,
+                return_cursor,
+            } => self.sequence(ui, rows, ed, steps, return_cursor),
+            ActionKind::TypeText { text } => self.text(ui, rows, ed, text, true),
+            ActionKind::PasteText { format, text } => {
+                let mut sub = Rows::new(rows.at(), rows.w);
+                let right = ui.row(&mut sub, tr(zh, "粘贴格式", "Paste as"), "", 240.0);
+                ui.segmented(
+                    "format",
+                    right,
+                    format,
+                    &[
+                        (PasteFormat::PlainText, tr(zh, "纯文本", "Plain text")),
+                        (PasteFormat::RtfText, tr(zh, "富文本 RTF", "RTF")),
+                    ],
+                );
+                rows.y = sub.y + 4.0;
+                self.text(ui, rows, ed, text, false);
+            }
+            ActionKind::LaunchProgram {
+                path,
+                params,
+                show_mode: mode,
+            } => {
+                let hint = tr(
+                    zh,
+                    r"例如 C:\Windows\notepad.exe",
+                    r"e.g. C:\Windows\notepad.exe",
+                );
+                let t = tr(zh, "程序、文件或文件夹", "Program, file or folder");
+                field(ui, rows, t, path, hint);
+                let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+                for (t, p) in [
+                    (tr(zh, "选择文件", "Choose file"), Pick::LaunchFile),
+                    (tr(zh, "选择文件夹", "Choose folder"), Pick::LaunchFolder),
+                ] {
+                    if ui.button_left(&mut left, t, Look::Secondary, None) {
+                        ed.asks.push(Ask::Pick(p));
+                    }
+                }
+                rows.y += CTRL_H + 12.0;
+                field(
+                    ui,
+                    rows,
+                    tr(zh, "命令行参数", "Arguments"),
+                    params,
+                    tr(zh, "可选", "Optional"),
+                );
+                show_mode(ui, rows, mode, zh);
+            }
+            ActionKind::OpenWebPage {
+                url,
+                show_mode: mode,
+            } => {
+                field(ui, rows, tr(zh, "网址", "Address"), url, "https://");
+                let t = tr(
+                    zh,
+                    "%km_seltext 代表选中的文本，%km_cbtext 代表剪贴板内容。",
+                    "%km_seltext inserts the selection, %km_cbtext the clipboard.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t) + 4.0;
+                show_mode(ui, rows, mode, zh);
+            }
+            ActionKind::CreateEmail {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+            } => {
+                for (name, v) in [
+                    (tr(zh, "收件人", "To"), to),
+                    (tr(zh, "抄送", "Cc"), cc),
+                    (tr(zh, "密送", "Bcc"), bcc),
+                    (tr(zh, "主题", "Subject"), subject),
+                ] {
+                    let r = Rect::from_min_size(
+                        rows.at() + vec2(64.0, 0.0),
+                        vec2(rows.w - 64.0, CTRL_H),
+                    );
+                    let c = ui.pal.text_muted;
+                    ui.text(pos2(rows.x, r.center().y), name, font(13.0), c, 60.0);
+                    ui.text_box(name, r, v, TextOpt::default());
+                    rows.y += CTRL_H + 8.0;
+                }
+                rows.y += ui.label(rows.at(), tr(zh, "正文", "Body"));
+                area(ui, rows, "body", body, "", 6.0, true);
+                rows.y -= 12.0;
+            }
+            ActionKind::MakeScreenshot { .. } => self.screenshot(ui, rows, ed, &mut kind),
+            ActionKind::SystemCommand { command } => self.system(ui, rows, command),
+            ActionKind::KeyManagerControl { control } => self.control(ui, rows, control),
+            ActionKind::ExtendedClipboard { op, slot } => {
+                ui.segmented_left(
+                    "op",
+                    pos2(rows.x, rows.y + CTRL_H / 2.0),
+                    op,
+                    &[
+                        (ExtClipboardOp::CopyTo, tr(zh, "复制到槽位", "Copy to slot")),
+                        (ExtClipboardOp::CutTo, tr(zh, "剪切到槽位", "Cut to slot")),
+                        (
+                            ExtClipboardOp::PasteFrom,
+                            tr(zh, "从槽位粘贴", "Paste from slot"),
+                        ),
+                    ],
+                );
+                rows.y += CTRL_H + 14.0;
+                rows.y += ui.label(rows.at(), tr(zh, "槽位", "Slot"));
+                let names: Vec<String> = (1..=EXTENDED_CLIPBOARD_SLOTS)
+                    .map(|i| i.to_string())
+                    .collect();
+                let chips: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.as_str(), *slot == i))
+                    .collect();
+                let (hit, h) = ui.chips("slot", rows.at(), rows.w, &chips);
+                if let Some(i) = hit {
+                    *slot = i;
+                    ui.redo();
+                }
+                rows.y += h + 14.0;
+                rows.y += ui.label(rows.at(), tr(zh, "槽位里的内容", "Slot contents"));
+                let mut s = self
+                    .cfg
+                    .extended_clipboard
+                    .get(*slot)
+                    .cloned()
+                    .unwrap_or_default();
+                let empty = tr(zh, "这个槽位是空的", "This slot is empty");
+                area(ui, rows, "slot-text", &mut s, empty, 3.0, false);
+                rows.y -= 12.0;
+            }
+            ActionKind::MenuSeparator => {
+                let t = tr(
+                    zh,
+                    "在菜单中显示为一条分隔线。",
+                    "Shown as a line in the menu.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t);
+            }
+        }
+        ed.node.kind = kind;
+    }
+
+    fn popup(&self, ui: &mut Ui, rows: &mut Rows, focus: &mut bool, position: &mut MenuPosition) {
+        let zh = self.zh;
+        let mut sub = Rows::new(rows.at(), rows.w);
+        let t = tr(zh, "打开后接管键盘", "Take keyboard focus");
+        let d = tr(
+            zh,
+            "可用方向键和助记键选择菜单项",
+            "Navigate with arrow keys and mnemonics",
+        );
+        toggle(ui, &mut sub, t, d, focus);
+        let mode = match position {
+            MenuPosition::AtCaret { .. } => 0,
+            MenuPosition::AtMouse { .. } => 1,
+            MenuPosition::Exact { .. } => 2,
+        };
+        let d = if mode == 0 {
+            tr(
+                zh,
+                "找不到文本光标时显示在鼠标处",
+                "Falls back to the mouse when there is no caret",
+            )
+        } else {
+            ""
+        };
+        let right = ui.row(&mut sub, tr(zh, "显示位置", "Position"), d, 296.0);
+        let mut next = mode;
+        let options = [
+            (0, tr(zh, "文本光标", "Caret")),
+            (1, tr(zh, "鼠标", "Mouse")),
+            (2, tr(zh, "固定坐标", "Fixed")),
+        ];
+        if ui.segmented("position", right, &mut next, &options) {
+            *position = match next {
+                0 => MenuPosition::AtCaret { dx: 0, dy: 0 },
+                2 => MenuPosition::Exact { x: 400, y: 300 },
+                _ => MenuPosition::AtMouse { dx: 0, dy: 0 },
+            };
+            ui.redo();
+        }
+        rows.y = sub.y + 4.0;
+        match position {
+            MenuPosition::AtCaret { dx, dy } | MenuPosition::AtMouse { dx, dy } => pair(
+                ui,
+                rows,
+                (tr(zh, "左右偏移", "Offset X"), dx),
+                (tr(zh, "上下偏移", "Offset Y"), dy),
+                COORD,
+            ),
+            MenuPosition::Exact { x, y } => pair(ui, rows, ("X", x), ("Y", y), COORD),
+        };
+        let t = tr(
+            zh,
+            "在动作名称的某个字符前加 & 可设助记键：“粘贴日期 (&D)”在菜单打开时按 D 执行。",
+            "Put & before a letter in an action name to give it a mnemonic: Paste &date runs with D.",
+        );
+        rows.y += ui.hint(rows.at(), rows.w, t);
+    }
+
+    /// 标题在左、轻量操作在右；返回右端中点。
+    fn titled(&self, ui: &mut Ui, rows: &mut Rows, title: &str) -> emath::Pos2 {
+        let cy = rows.y + CTRL_H / 2.0;
+        ui.text(
+            pos2(rows.x, cy),
+            title,
+            font(13.0),
+            ui.pal.text_muted,
+            240.0,
+        );
+        rows.y += CTRL_H + 4.0;
+        pos2(rows.x + rows.w, cy)
+    }
+
+    fn text(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, text: &mut String, keys: bool) {
+        let zh = self.zh;
+        let right = self.titled(ui, rows, tr(zh, "文本", "Text"));
+        let r = Rect::from_min_size(pos2(right.x - 136.0, right.y - 16.0), vec2(136.0, CTRL_H));
+        let resp = ui.drop_button("template", r, tr(zh, "插入模板", "Insert template"));
+        let list: Vec<_> = preset_templates(zh)
+            .into_iter()
+            .filter(|(_, t)| keys || !t.starts_with("%km_vk_"))
+            .collect();
+        let items = || {
+            list.iter()
+                .map(|(n, t)| MenuItem::new(*n).note(t))
+                .collect()
+        };
+        if let Some(i) = ui.menu(&resp, r, items, None, 384.0) {
+            text.push_str(list[i].1);
+            ui.redo();
+        }
+        let hint = tr(
+            zh,
+            "输入要发送的文本，可插入日期、剪贴板等模板",
+            "Text to send. Templates insert dates, the clipboard and more",
+        );
+        area(ui, rows, "text", text, hint, 6.0, true);
+        rows.y -= 4.0;
+        let mut right = self.titled(ui, rows, tr(zh, "预览", "Preview"));
+        let t = tr(zh, "重新读取剪贴板", "Reload clipboard");
+        if ui.button(&mut right, t, Look::Ghost, None) {
+            ed.clip = None;
+        }
+        let read = ui.clipboard.0;
+        let clip = ed.clip.get_or_insert_with(|| read().unwrap_or_default());
+        let sel = tr(zh, "〈选中的文本〉", "<selected text>");
+        let mut preview = expand_templates(text, clip, sel);
+        let hint = tr(
+            zh,
+            "输入文本后在这里查看展开结果",
+            "The expanded text appears here",
+        );
+        area(ui, rows, "preview", &mut preview, hint, 3.0, false);
+        rows.y -= 12.0;
+    }
+
+    fn screenshot(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, kind: &mut ActionKind) {
+        let zh = self.zh;
+        let ActionKind::MakeScreenshot {
+            source,
+            include_frame,
+            resize_enabled,
+            resize_w,
+            resize_h,
+            keep_aspect,
+            save_to_clipboard,
+            save_to_file,
+            format,
+            quality,
+            ask_path,
+            folder,
+            prefix,
+            include_date,
+            include_counter,
+            counter,
+            suffix,
+        } = kind
+        else {
+            return;
+        };
+        let mut sub = Rows::new(rows.at(), rows.w);
+        let d = if *source == ScreenshotSource::SelectedRegion {
+            tr(
+                zh,
+                "执行时拖动鼠标框选",
+                "Drag to select when the action runs",
+            )
+        } else {
+            ""
+        };
+        let right = ui.row(&mut sub, tr(zh, "截取", "Capture"), d, 320.0);
+        let options = [
+            (
+                ScreenshotSource::FullScreen,
+                tr(zh, "整个屏幕", "Full screen"),
+            ),
+            (ScreenshotSource::ActiveWindow, tr(zh, "活动窗口", "Window")),
+            (
+                ScreenshotSource::SelectedRegion,
+                tr(zh, "框选区域", "Region"),
+            ),
+        ];
+        if ui.segmented("source", right, source, &options) {
+            ui.redo();
+        }
+        let t = tr(zh, "包含窗口边框", "Include window frame");
+        toggle(ui, &mut sub, t, "", include_frame);
+        toggle(
+            ui,
+            &mut sub,
+            tr(zh, "缩放图片", "Resize image"),
+            "",
+            resize_enabled,
+        );
+        if *resize_enabled {
+            let (w, h) = (tr(zh, "宽", "Width"), tr(zh, "高", "Height"));
+            let at = pair(ui, &mut sub, (w, resize_w), (h, resize_h), (16, 16000));
+            let t = tr(zh, "保持宽高比", "Keep aspect ratio");
+            ui.checkbox(at + vec2(4.0, 0.0), keep_aspect, t);
+        }
+        let t = tr(zh, "复制到剪贴板", "Copy to clipboard");
+        toggle(ui, &mut sub, t, "", save_to_clipboard);
+        toggle(
+            ui,
+            &mut sub,
+            tr(zh, "保存为文件", "Save as a file"),
+            "",
+            save_to_file,
+        );
+        rows.y = sub.y;
+        if !*save_to_file {
+            return;
+        }
+        let right = ui.row(&mut sub, tr(zh, "格式", "Format"), "", 208.0);
+        let options = [
+            (ImageFormatKind::Png, "PNG"),
+            (ImageFormatKind::Jpeg, "JPEG"),
+            (ImageFormatKind::Bmp, "BMP"),
+        ];
+        if ui.segmented("format", right, format, &options) {
+            ui.redo();
+        }
+        if *format == ImageFormatKind::Jpeg {
+            let right = ui.row(&mut sub, tr(zh, "质量", "Quality"), "", 280.0);
+            ui.percent("quality", right, quality);
+        }
+        let t = tr(zh, "每次询问保存位置", "Ask where to save");
+        toggle(ui, &mut sub, t, "", ask_path);
+        rows.y = sub.y;
+        if *ask_path {
+            return;
+        }
+        rows.y += 4.0;
+        rows.y += ui.label(rows.at(), tr(zh, "保存到", "Folder"));
+        let mut right = pos2(rows.x + rows.w, rows.y + CTRL_H / 2.0);
+        if ui.button(
+            &mut right,
+            tr(zh, "选择文件夹", "Choose folder"),
+            Look::Secondary,
+            None,
+        ) {
+            ed.asks.push(Ask::Pick(Pick::ShotFolder));
+        }
+        let r = Rect::from_min_max(rows.at(), pos2(right.x, rows.y + CTRL_H));
+        ui.text_box("folder", r, folder, TextOpt::default());
+        rows.y += CTRL_H + 12.0;
+        let half = (rows.w - 16.0) / 2.0;
+        let mut a = Rows::new(rows.at(), half);
+        let mut b = Rows::new(rows.at() + vec2(half + 16.0, 0.0), half);
+        field(
+            ui,
+            &mut a,
+            tr(zh, "文件名前缀", "File name prefix"),
+            prefix,
+            "",
+        );
+        field(
+            ui,
+            &mut b,
+            tr(zh, "文件名后缀", "File name suffix"),
+            suffix,
+            "",
+        );
+        rows.y = a.y;
+        let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+        left.x += ui
+            .checkbox(left, include_date, tr(zh, "加入日期", "Add date"))
+            .1
+            + 16.0;
+        let (changed, w) = ui.checkbox(left, include_counter, tr(zh, "加入编号", "Add number"));
+        if changed {
+            ui.redo();
+        }
+        left.x += w + 16.0;
+        if *include_counter {
+            ui.int("counter", &mut left, counter, (0, 999_999), "");
+        }
+        rows.y += CTRL_H;
+    }
+
+    fn control(&self, ui: &mut Ui, rows: &mut Rows, control: &mut KmControlKind) {
+        let zh = self.zh;
+        let mode = match control {
+            KmControlKind::PauseToggle => 0,
+            KmControlKind::Pause => 1,
+            KmControlKind::Unpause => 2,
+            KmControlKind::StopAction => 3,
+            KmControlKind::PreviousProfile => 4,
+            KmControlKind::NextProfile => 5,
+            KmControlKind::SelectProfile(_) => 6,
+        };
+        let mut next = mode;
+        for (i, name) in [
+            tr(zh, "暂停或恢复", "Pause or resume"),
+            tr(zh, "暂停", "Pause"),
+            tr(zh, "恢复", "Resume"),
+            tr(zh, "停止正在执行的动作", "Stop the running action"),
+            tr(zh, "切换到上一个配置", "Previous profile"),
+            tr(zh, "切换到下一个配置", "Next profile"),
+            tr(zh, "切换到指定配置", "Switch to a profile"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(rows.at(), vec2(rows.w, 36.0));
+            ui.radio(r, &mut next, i, name, "");
+            rows.y += 38.0;
+        }
+        let profiles = &self.cfg.profiles;
+        if next != mode {
+            *control = match next {
+                0 => KmControlKind::PauseToggle,
+                1 => KmControlKind::Pause,
+                2 => KmControlKind::Unpause,
+                3 => KmControlKind::StopAction,
+                4 => KmControlKind::PreviousProfile,
+                5 => KmControlKind::NextProfile,
+                _ => KmControlKind::SelectProfile(
+                    profiles.first().map(|p| p.name.clone()).unwrap_or_default(),
+                ),
+            };
+            ui.redo();
+        }
+        if let KmControlKind::SelectProfile(name) = control {
+            let now = name.clone();
+            let mut options: Vec<(&str, &str)> = profiles
+                .iter()
+                .map(|p| (p.name.as_str(), p.name.as_str()))
+                .collect();
+            // 指向的配置已经改名或删除时仍显示原来的名字
+            if !options.iter().any(|(n, _)| *n == now) {
+                options.push((&now, &now));
+            }
+            let mut v = now.as_str();
+            let r = Rect::from_min_size(rows.at() + vec2(36.0, 0.0), vec2(264.0, CTRL_H));
+            if ui.select("profile", r, &mut v, &options) {
+                *name = v.to_owned();
+            }
+            rows.y += CTRL_H;
+        }
+    }
+
+    fn system(&self, ui: &mut Ui, rows: &mut Rows, command: &mut SysCommandKind) {
+        let zh = self.zh;
+        let mut cat = match command {
+            SysCommandKind::ActiveWindow { .. } => 0,
+            SysCommandKind::MinimizeAllWindows => 1,
+            SysCommandKind::MinimizeOrRestoreAllWindows => 2,
+            SysCommandKind::StartScreensaver => 3,
+            SysCommandKind::Power { .. } => 4,
+            SysCommandKind::Monitor { .. } => 5,
+            SysCommandKind::Sound { .. } => 6,
+        };
+        let options = [
+            (0, tr(zh, "活动窗口", "Active window")),
+            (1, tr(zh, "最小化所有窗口", "Minimize all windows")),
+            (
+                2,
+                tr(
+                    zh,
+                    "最小化或还原所有窗口",
+                    "Minimize or restore all windows",
+                ),
+            ),
+            (3, tr(zh, "启动屏幕保护程序", "Start screensaver")),
+            (4, tr(zh, "电脑电源", "Computer power")),
+            (5, tr(zh, "显示器电源", "Display power")),
+            (6, tr(zh, "音量", "Volume")),
+        ];
+        let mut sub = Rows::new(rows.at(), rows.w);
+        if choose(ui, &mut sub, tr(zh, "命令", "Command"), &mut cat, &options) {
+            *command = match cat {
+                0 => SysCommandKind::default(),
+                1 => SysCommandKind::MinimizeAllWindows,
+                2 => SysCommandKind::MinimizeOrRestoreAllWindows,
+                3 => SysCommandKind::StartScreensaver,
+                4 => SysCommandKind::Power {
+                    op: PowerOp::Sleep,
+                    force: false,
+                },
+                5 => SysCommandKind::Monitor {
+                    op: MonitorOp::TurnOff,
+                },
+                _ => SysCommandKind::Sound {
+                    op: SoundOp::ToggleMute,
+                    volume_percent: 50,
+                },
+            };
+        }
+        let title = tr(zh, "操作", "Action");
+        match command {
+            SysCommandKind::ActiveWindow {
+                op,
+                move_enabled,
+                left,
+                top,
+                resize_enabled,
+                width,
+                height,
+                redraw,
+            } => {
+                let options = [
+                    (ActiveWindowOp::Close, tr(zh, "关闭", "Close")),
+                    (ActiveWindowOp::Minimize, tr(zh, "最小化", "Minimize")),
+                    (ActiveWindowOp::Maximize, tr(zh, "最大化", "Maximize")),
+                    (
+                        ActiveWindowOp::MinimizeRestore,
+                        tr(zh, "最小化或还原", "Minimize or restore"),
+                    ),
+                    (
+                        ActiveWindowOp::MinimizeMaximize,
+                        tr(zh, "最小化或最大化", "Minimize or maximize"),
+                    ),
+                    (ActiveWindowOp::Hide, tr(zh, "隐藏", "Hide")),
+                    (
+                        ActiveWindowOp::HideShow,
+                        tr(zh, "隐藏或显示", "Hide or show"),
+                    ),
+                    (ActiveWindowOp::Redraw, tr(zh, "重绘", "Redraw")),
+                    (ActiveWindowOp::Move, tr(zh, "移动", "Move")),
+                    (ActiveWindowOp::Resize, tr(zh, "调整大小", "Resize")),
+                    (
+                        ActiveWindowOp::MoveAndResize,
+                        tr(zh, "移动并调整大小", "Move and resize"),
+                    ),
+                ];
+                choose(ui, &mut sub, title, op, &options);
+                if matches!(
+                    op,
+                    ActiveWindowOp::Move | ActiveWindowOp::Resize | ActiveWindowOp::MoveAndResize
+                ) {
+                    let t = tr(zh, "移动到指定坐标", "Move to exact coordinates");
+                    toggle(ui, &mut sub, t, "", move_enabled);
+                    if *move_enabled {
+                        let (l, t) = (tr(zh, "左", "Left"), tr(zh, "上", "Top"));
+                        pair(ui, &mut sub, (l, left), (t, top), COORD);
+                    }
+                    let t = tr(zh, "调整到指定尺寸", "Resize to exact size");
+                    toggle(ui, &mut sub, t, "", resize_enabled);
+                    if *resize_enabled {
+                        let (w, h) = (tr(zh, "宽", "Width"), tr(zh, "高", "Height"));
+                        pair(ui, &mut sub, (w, width), (h, height), (0, 32000));
+                    }
+                    let t = tr(zh, "完成后重绘窗口", "Redraw the window afterwards");
+                    let d = tr(
+                        zh,
+                        "建议开启，避免残留旧画面",
+                        "Recommended, avoids stale content",
+                    );
+                    toggle(ui, &mut sub, t, d, redraw);
+                }
+            }
+            SysCommandKind::Power { op, force } => {
+                let options = [
+                    (PowerOp::Sleep, tr(zh, "睡眠", "Sleep")),
+                    (PowerOp::LightSleep, tr(zh, "轻度睡眠", "Light sleep")),
+                    (PowerOp::Hibernate, tr(zh, "休眠", "Hibernate")),
+                    (PowerOp::LogOut, tr(zh, "注销", "Log out")),
+                    (PowerOp::Restart, tr(zh, "重启", "Restart")),
+                    (PowerOp::ShutDown, tr(zh, "关机", "Shut down")),
+                ];
+                choose(ui, &mut sub, title, op, &options);
+                let d = tr(
+                    zh,
+                    "不等待程序关闭，未保存的内容会丢失",
+                    "Does not wait for programs to close; unsaved work is lost",
+                );
+                toggle(ui, &mut sub, tr(zh, "强制执行", "Force"), d, force);
+            }
+            SysCommandKind::Monitor { op } => {
+                let right = ui.row(&mut sub, title, "", 256.0);
+                let options = [
+                    (MonitorOp::TurnOff, tr(zh, "关闭显示器", "Turn off")),
+                    (MonitorOp::TurnOn, tr(zh, "打开显示器", "Turn on")),
+                ];
+                ui.segmented("monitor", right, op, &options);
+            }
+            SysCommandKind::Sound { op, volume_percent } => {
+                let options = [
+                    (SoundOp::ToggleMute, tr(zh, "切换静音", "Toggle mute")),
+                    (SoundOp::Mute, tr(zh, "静音", "Mute")),
+                    (SoundOp::Unmute, tr(zh, "取消静音", "Unmute")),
+                    (SoundOp::SetVolume, tr(zh, "设为指定音量", "Set volume")),
+                    (SoundOp::VolumeDown, tr(zh, "调低音量", "Volume down")),
+                    (SoundOp::VolumeUp, tr(zh, "调高音量", "Volume up")),
+                ];
+                choose(ui, &mut sub, title, op, &options);
+                if *op == SoundOp::SetVolume {
+                    let right = ui.row(&mut sub, tr(zh, "音量", "Volume"), "", 280.0);
+                    ui.percent("volume", right, volume_percent);
+                }
+            }
+            _ => {}
+        }
+        rows.y = sub.y;
+    }
+
+    // ------------------------------------------------------------ 按键序列
+
+    fn sequence(
+        &self,
+        ui: &mut Ui,
+        rows: &mut Rows,
+        ed: &mut Editor,
+        steps: &mut Vec<SequenceStep>,
+        return_cursor: &mut bool,
+    ) {
+        let zh = self.zh;
+        let recording = self
+            .engine
+            .state
+            .lock()
+            .is_ok_and(|s| s.record_settings.active);
+        let o = &self.cfg.options;
+        let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+        let (t, look) = if recording {
+            (tr(zh, "停止录制", "Stop recording"), Look::Danger)
+        } else {
+            (tr(zh, "录制按键", "Record keys"), Look::Secondary)
+        };
+        let clicked = ui.button_left(&mut left, t, look, None);
+        let hotkey = vk_name(if recording {
+            o.record_stop_vk
+        } else {
+            o.record_start_vk
+        });
+        ui.keycaps(left, &hotkey, true);
+        left.x += ui.keycaps_width(&hotkey) + 12.0;
+        if recording {
+            let n = steps.len();
+            let t = if zh {
+                format!("正在录制，已有 {n} 步")
+            } else {
+                format!("Recording, {n} steps so far")
+            };
+            ui.text(left, &t, font(12.0), ui.pal.danger, 280.0);
+        }
+        rows.y += CTRL_H + 8.0;
+
+        let s = &mut ed.seq;
+        let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+        let mut sync = false;
+        for (on, t) in [
+            (&mut s.delays, tr(zh, "记录间隔", "Record delays")),
+            (&mut s.mouse, tr(zh, "记录鼠标键", "Record mouse buttons")),
+            (
+                &mut s.pass_through,
+                tr(zh, "录制时按键照常生效", "Let keys through while recording"),
+            ),
+        ] {
+            let (changed, w) = ui.checkbox(left, on, t);
+            sync |= changed;
+            left.x += w + 12.0;
+        }
+        rows.y += CTRL_H + 4.0;
+
+        let modes = [
+            (CursorMoveMode::Screen, tr(zh, "相对屏幕", "Screen")),
+            (
+                CursorMoveMode::ActiveWindow,
+                tr(zh, "相对活动窗口", "Active window"),
+            ),
+            (
+                CursorMoveMode::RelativeShift,
+                tr(zh, "相对位移", "Relative shift"),
+            ),
+        ];
+        let mut sub = Rows::new(rows.at(), rows.w);
+        let mut options = vec![(None, tr(zh, "不录制", "Off"))];
+        options.extend(modes.map(|(m, t)| (Some(m), t)));
+        let t = tr(zh, "录制光标位置", "Record cursor position");
+        let right = ui.row(&mut sub, t, "", 184.0);
+        sync |= ui.dropdown("rec-cursor", right, 176.0, &mut s.cursor, &options);
+        let t = tr(zh, "执行后把光标移回原处", "Return the cursor afterwards");
+        toggle(ui, &mut sub, t, "", return_cursor);
+        rows.y = sub.y + 4.0;
+
+        if clicked || sync {
+            if let Ok(mut st) = self.engine.state.lock() {
+                if clicked && !recording {
+                    // 先清掉残留，免得旧步骤混进来
+                    st.recorded_steps.clear();
+                    st.last_record_time = None;
+                    st.last_record_cursor = None;
+                }
+                let r = &mut st.record_settings;
+                r.active = recording != clicked;
+                r.pass_through = s.pass_through;
+                r.record_delays = s.delays;
+                r.record_mouse = s.mouse;
+                r.record_cursor_mode = s.cursor;
+            }
+            ui.redo();
+        }
+
+        self.steps(ui, rows, ed, steps);
+        self.add_step(ui, rows, ed, steps, &modes);
+    }
+
+    fn steps(&self, ui: &mut Ui, rows: &mut Rows, ed: &mut Editor, steps: &mut Vec<SequenceStep>) {
+        let zh = self.zh;
+        let n = steps.len();
+        let title = if zh {
+            format!("步骤 {n}")
+        } else {
+            format!("Steps {n}")
+        };
+        let right = self.titled(ui, rows, &title);
+        let sel = ed.seq.selected.filter(|i| *i < n);
+        let mut hit = None;
+        for (k, (icon, on, cn, en)) in [
+            (Icon::Eraser, n > 0, "清空全部步骤", "Clear all steps"),
+            (Icon::Trash, sel.is_some(), "删除步骤", "Delete step"),
+            (
+                Icon::ArrowDown,
+                sel.is_some_and(|i| i + 1 < n),
+                "下移",
+                "Move down",
+            ),
+            (Icon::ArrowUp, sel.is_some_and(|i| i > 0), "上移", "Move up"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = right.x - (CTRL_H + 2.0) * (k + 1) as f32;
+            let r = Rect::from_min_size(pos2(x, right.y - 16.0), Vec2::splat(CTRL_H));
+            if ui.tool(cn, r, icon, on, tr(zh, cn, en)) {
+                hit = Some(k);
+            }
+        }
+        if let Some(k) = hit {
+            ed.seq.selected = match (k, sel) {
+                (0, _) => {
+                    steps.clear();
+                    None
+                }
+                (1, Some(i)) => {
+                    steps.remove(i);
+                    (!steps.is_empty()).then(|| i.min(steps.len() - 1))
+                }
+                (2, Some(i)) => {
+                    steps.swap(i, i + 1);
+                    Some(i + 1)
+                }
+                (3, Some(i)) => {
+                    steps.swap(i, i - 1);
+                    Some(i - 1)
+                }
+                (_, s) => s,
+            };
+            ui.redo();
+        }
+
+        const H: f32 = 36.0;
+        let n = steps.len();
+        let h = if n == 0 {
+            56.0
+        } else {
+            (n as f32 * H).min(196.0)
+        } + 8.0;
+        let card = Rect::from_min_size(rows.at(), vec2(rows.w, h));
+        well(ui, card);
+        rows.y += h + 12.0;
+        if n == 0 {
+            let t = tr(
+                zh,
+                "还没有步骤，录制按键或在下面手动添加",
+                "No steps yet. Record keys or add them below",
+            );
+            ui.text_center(card.center(), t, font(12.0), ui.pal.text_hint);
+            return;
+        }
+        let view = card.shrink(4.0);
+        ui.scroll_box("steps", view, |ui, top| {
+            for (i, step) in steps.iter().enumerate() {
+                let at = top + vec2(0.0, i as f32 * H);
+                let r = Rect::from_min_size(at, vec2(view.width() - 8.0, H));
+                if !view.intersects(r) {
+                    continue;
+                }
+                let on = ed.seq.selected == Some(i);
+                if ui.list_item(("step", i), r, None, "", "", on).clicked {
+                    ed.seq.selected = Some(i);
+                    ui.redo();
+                }
+                self.step(ui, r, i, step);
+            }
+            n as f32 * H
+        });
+    }
+
+    /// 序号、图标、动作，再加键帽或数值。
+    fn step(&self, ui: &mut Ui, r: Rect, i: usize, step: &SequenceStep) {
+        let zh = self.zh;
+        let pal = ui.pal;
+        let cy = r.center().y;
+        let c = pal.text_hint;
+        ui.text(
+            pos2(r.min.x + 12.0, cy),
+            &format!("{:02}", i + 1),
+            font(11.0),
+            c,
+            28.0,
+        );
+        let (icon, text) = match step {
+            SequenceStep::KeyEvent { pressed: true, .. } => {
+                (Icon::ArrowDown, tr(zh, "按下", "Down").to_owned())
+            }
+            SequenceStep::KeyEvent { .. } => (Icon::ArrowUp, tr(zh, "松开", "Up").to_owned()),
+            SequenceStep::Delay { ms } => {
+                (Icon::Clock, format!("{} {ms} ms", tr(zh, "等待", "Wait")))
+            }
+            SequenceStep::CursorMove { mode, anchor, x, y } => {
+                let place = match mode {
+                    CursorMoveMode::RelativeShift => tr(zh, "相对位移", "Shift by").to_owned(),
+                    CursorMoveMode::Screen => {
+                        format!("{} {}", tr(zh, "屏幕", "Screen"), anchor_name(*anchor, zh))
+                    }
+                    CursorMoveMode::ActiveWindow => {
+                        format!(
+                            "{} {}",
+                            tr(zh, "活动窗口", "Window"),
+                            anchor_name(*anchor, zh)
+                        )
+                    }
+                };
+                (Icon::Cursor, format!("{place}  {x}, {y}"))
+            }
+        };
+        ui.icon(icon, pos2(r.min.x + 48.0, cy), 14.0, pal.text_muted);
+        let w = ui.text(pos2(r.min.x + 64.0, cy), &text, font(14.0), pal.text, 320.0);
+        if let SequenceStep::KeyEvent { key, extended, .. } = step {
+            let name = key.display_name();
+            let x = r.min.x + 64.0 + w + 12.0;
+            ui.keycaps(pos2(x, cy), &name, true);
+            if *extended {
+                let x = x + ui.keycaps_width(&name) + 8.0;
+                ui.text(
+                    pos2(x, cy),
+                    tr(zh, "扩展", "extended"),
+                    font(11.0),
+                    pal.text_hint,
+                    80.0,
+                );
+            }
+        }
+    }
+
+    fn add_step(
+        &self,
+        ui: &mut Ui,
+        rows: &mut Rows,
+        ed: &mut Editor,
+        steps: &mut Vec<SequenceStep>,
+        modes: &[(CursorMoveMode, &str)],
+    ) {
+        let zh = self.zh;
+        let s = &mut ed.seq;
+        rows.y += ui.label(rows.at(), tr(zh, "手动添加", "Add manually"));
+        let kinds = [
+            (0, tr(zh, "按键", "Key")),
+            (1, tr(zh, "移动光标", "Move cursor")),
+            (2, tr(zh, "等待", "Wait")),
+        ];
+        let at = pos2(rows.x, rows.y + CTRL_H / 2.0);
+        if ui.segmented_left("adding", at, &mut s.adding, &kinds) {
+            ui.redo();
+        }
+        // 添加按钮固定在这一行右端，不随下面的内容移动
+        let can = s.adding != 0 || (s.key.is_some() && (s.down || s.up));
+        let look = if can { Look::Secondary } else { Look::Disabled };
+        let mut right = pos2(rows.x + rows.w, at.y);
+        let add = ui.button(
+            &mut right,
+            tr(zh, "添加步骤", "Add step"),
+            look,
+            Some(Icon::Plus),
+        );
+        rows.y += CTRL_H + 10.0;
+
+        let mut left = pos2(rows.x, rows.y + CTRL_H / 2.0);
+        let slot =
+            |x: f32, w: f32| Rect::from_min_size(pos2(x, left.y - CTRL_H / 2.0), vec2(w, CTRL_H));
+        match s.adding {
+            0 => {
+                let r = slot(left.x, 160.0);
+                let name = s.key.map(|k| k.display_name()).unwrap_or_default();
+                ui.key_picker("step-key", r, &name, &mut s.key);
+                left.x = r.max.x + 16.0;
+                for (on, t) in [
+                    (&mut s.down, tr(zh, "按下", "Down")),
+                    (&mut s.up, tr(zh, "松开", "Up")),
+                    (&mut s.extended, tr(zh, "扩展键", "Extended")),
+                ] {
+                    let (changed, w) = ui.checkbox(left, on, t);
+                    left.x += w + 12.0;
+                    if changed {
+                        ui.redo();
+                    }
+                }
+            }
+            1 => {
+                let r = slot(left.x, 136.0);
+                if ui.select("step-mode", r, &mut s.mode, modes) {
+                    ui.redo();
+                }
+                left.x = r.max.x + 8.0;
+                if s.mode != CursorMoveMode::RelativeShift {
+                    let anchors = [
+                        CornerAnchor::UpperLeft,
+                        CornerAnchor::UpperRight,
+                        CornerAnchor::LowerLeft,
+                        CornerAnchor::LowerRight,
+                    ]
+                    .map(|a| (a, anchor_name(a, zh)));
+                    let r = slot(left.x, 112.0);
+                    ui.select("step-anchor", r, &mut s.anchor, &anchors);
+                    left.x = r.max.x + 12.0;
+                }
+                ui.labeled_int("X", &mut left, &mut s.x, (-16000, 16000), "");
+                ui.labeled_int("Y", &mut left, &mut s.y, (-16000, 16000), "");
+            }
+            _ => {
+                ui.int("step-wait", &mut left, &mut s.wait, (0, 600_000), " ms");
+            }
+        }
+        rows.y += CTRL_H;
+        if !add {
+            return;
+        }
+        match (s.adding, s.key) {
+            (0, Some(key)) => {
+                for (on, pressed) in [(s.down, true), (s.up, false)] {
+                    if on {
+                        steps.push(SequenceStep::KeyEvent {
+                            key,
+                            pressed,
+                            extended: s.extended,
+                        });
+                    }
+                }
+            }
+            (0, None) => {}
+            (1, _) => steps.push(SequenceStep::CursorMove {
+                mode: s.mode,
+                anchor: s.anchor,
+                x: s.x,
+                y: s.y,
+            }),
+            _ => steps.push(SequenceStep::Delay { ms: s.wait }),
+        }
+        ui.redo();
+    }
+}
+
+fn anchor_name(a: CornerAnchor, zh: bool) -> &'static str {
+    match a {
+        CornerAnchor::UpperLeft => tr(zh, "左上角", "Top left"),
+        CornerAnchor::UpperRight => tr(zh, "右上角", "Top right"),
+        CornerAnchor::LowerLeft => tr(zh, "左下角", "Bottom left"),
+        CornerAnchor::LowerRight => tr(zh, "右下角", "Bottom right"),
+    }
+}

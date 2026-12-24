@@ -7,6 +7,7 @@
 //! - 对话框打开时，底层页面的控件自动退出焦点序列（见 `click_sense`）。
 
 use super::icons::{paint_icon, Icon};
+use super::validate::{split_keys, KeyPart};
 use super::theme::{dialog_shadow, font, font_semibold, mix, motion, popup_shadow, Palette};
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Id, Key, Painter, Pos2, Rect, Response, RichText, Sense,
@@ -1356,48 +1357,6 @@ pub fn paint_badge(painter: &Painter, pal: &Palette, rect: Rect, text: &str) {
     );
     let x = rect.center().x - g.size().x / 2.0;
     paint_left(painter, pos2(x, rect.center().y), g);
-}
-
-/// 触发键摘要拆分后的片段。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum KeyPart {
-    Cap(String),
-    /// 二次按键的分隔
-    Then,
-    /// 长按等附注
-    Note(String),
-}
-
-fn cap_name(raw: &str) -> String {
-    raw.strip_suffix(" Button").unwrap_or(raw).to_owned()
-}
-
-/// 拆分 `TriggerSpec::display_summary`：`LCtrl + X -> Y [长按 2t]`。
-fn split_keys(summary: &str) -> Vec<KeyPart> {
-    let mut out = Vec::new();
-    let (keys, note) = match summary.rfind(" [") {
-        Some(i) if summary.ends_with(']') => {
-            (&summary[..i], Some(&summary[i + 2..summary.len() - 1]))
-        }
-        _ => (summary, None),
-    };
-    for (i, stage) in keys.split(" -> ").enumerate() {
-        if i > 0 {
-            out.push(KeyPart::Then);
-        }
-        for k in stage.split(" + ").filter(|k| !k.is_empty()) {
-            out.push(KeyPart::Cap(cap_name(k)));
-        }
-    }
-    if let Some(n) = note.filter(|n| !n.is_empty()) {
-        // 模型摘要里的 “长按 2t” 换成界面用语
-        let text = match (n.strip_prefix("长按 "), n.strip_suffix('t')) {
-            (Some(_), Some(n)) => format!("{n} 拍"),
-            _ => n.to_owned(),
-        };
-        out.push(KeyPart::Note(text));
-    }
-    out
 }
 
 const CAP_H: f32 = 22.0;

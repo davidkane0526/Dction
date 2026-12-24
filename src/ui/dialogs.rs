@@ -8,14 +8,20 @@
 use super::controls::*;
 use super::first_frame;
 use super::icons::{paint_icon, Icon};
+use super::platform::target_monitor;
+pub use super::state::UiPrefs;
 use super::material::{MaterialKind, MaterialPrefs, MaterialSession, SurfaceRole};
 use super::theme::{font, font_semibold, Palette, ThemeMode};
+use super::transfer::{ImportMode, IoDone, Job, StatusKind};
+use super::tree::{
+    clamp_menu_pos, clean_menu_name, extract_mnemonic, first_enabled, flatten_menu,
+};
+use super::validate::{entry_eq, validate_exception, validate_modifiers};
 use crate::keys::{egui_key_to_vk, vk_name, InputKey};
 use crate::model::{
     ActionNode, AppConfig, AppOptions, ExceptionEntry, ExceptionMode, ExceptionRule, UserModifier,
     USER_MODIFIER_SLOTS,
 };
-use crate::storage;
 use crate::win_engine::{
     apply_startup_registry, enumerate_running_windows, KeyManagerEngine, PendingPopupMenu,
     RunningWindowInfo,
@@ -23,7 +29,7 @@ use crate::win_engine::{
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 /// 双语取词。
 pub fn tr<'a>(zh: bool, cn: &'a str, en: &'a str) -> &'a str {
@@ -31,32 +37,6 @@ pub fn tr<'a>(zh: bool, cn: &'a str, en: &'a str) -> &'a str {
         cn
     } else {
         en
-    }
-}
-
-/// UI 偏好（存 ui_state.json，不进 model）：外观、材质、更新与窗口行为。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct UiPrefs {
-    pub theme_mode: ThemeMode,
-    /// DKMaterial 材质与参数。
-    pub material: crate::ui::material::MaterialPrefs,
-    /// 关闭窗口隐藏到托盘（false = 关闭即退出）。
-    pub close_to_tray: bool,
-    /// 在通知区域显示托盘图标。
-    pub show_tray_icon: bool,
-    /// 启动时自动检查 GitHub Releases 更新。
-    pub auto_check_updates: bool,
-}
-
-impl Default for UiPrefs {
-    fn default() -> Self {
-        Self {
-            theme_mode: ThemeMode::System,
-            material: crate::ui::material::MaterialPrefs::default(),
-            close_to_tray: true,
-            show_tray_icon: true,
-            auto_check_updates: true,
-        }
     }
 }
 
@@ -184,61 +164,6 @@ impl ExceptionDialogState {
             show_running_picker: false,
             status_msg: None,
         }
-    }
-}
-
-/// 例外规则校验：条目非空、名称非空且不与其它规则重名、条目不重复。
-pub fn validate_exception(
-    st: &ExceptionDialogState,
-    cfg: &AppConfig,
-    zh: bool,
-) -> Result<(), String> {
-    if st.rule.entries.is_empty() {
-        return Err(if zh {
-            "例外规则至少需要一个条目（程序、文件夹或窗口标题），空规则不能保存。".into()
-        } else {
-            "An exception needs at least one entry; empty rules cannot be saved.".into()
-        });
-    }
-    let name = st.rule.name.trim();
-    if name.is_empty() {
-        return Err(if zh {
-            "例外规则名称不能为空。".into()
-        } else {
-            "Exception name cannot be empty.".into()
-        });
-    }
-    if cfg
-        .exceptions
-        .iter()
-        .any(|e| e.id != st.rule.id && e.name.trim().eq_ignore_ascii_case(name))
-    {
-        return Err(if zh {
-            format!("已有同名例外规则“{name}”，请改名。")
-        } else {
-            format!("An exception named \"{name}\" already exists.")
-        });
-    }
-    for i in 0..st.rule.entries.len() {
-        for j in (i + 1)..st.rule.entries.len() {
-            if entry_eq(&st.rule.entries[i], &st.rule.entries[j]) {
-                return Err(if zh {
-                    "规则中存在重复条目，请删除重复项。".into()
-                } else {
-                    "The rule contains duplicate entries.".into()
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn entry_eq(a: &ExceptionEntry, b: &ExceptionEntry) -> bool {
-    match (a, b) {
-        (ExceptionEntry::ExePath(x), ExceptionEntry::ExePath(y))
-        | (ExceptionEntry::AppFolder(x), ExceptionEntry::AppFolder(y)) => x.eq_ignore_ascii_case(y),
-        (ExceptionEntry::WindowTitle(x), ExceptionEntry::WindowTitle(y)) => x == y,
-        _ => false,
     }
 }
 
@@ -564,7 +489,7 @@ pub fn show_exception_dialog(
             return Some(None);
         }
         match footer {
-            Some(true) => match validate_exception(st, cfg, zh) {
+            Some(true) => match validate_exception(&st.rule, cfg, zh) {
                 Ok(()) => Some(Some(st.rule.clone())),
                 Err(e) => {
                     st.status_msg = Some(e);
@@ -612,42 +537,6 @@ pub fn stop_modifier_capture(st: &mut UserModifiersDialogState, engine: &KeyMana
         est.capture_mode = false;
         est.captured_input = None;
     }
-}
-
-/// 修饰键校验：重复绑定、重名（忽略空槽）。
-pub fn validate_modifiers(slots: &[UserModifier], zh: bool) -> Result<(), String> {
-    for i in 0..slots.len() {
-        for j in (i + 1)..slots.len() {
-            if let (Some(a), Some(b)) = (slots[i].key, slots[j].key) {
-                if a == b && slots[i].extended == slots[j].extended {
-                    return Err(if zh {
-                        format!(
-                            "槽位 {} 与 {} 绑定了同一个按键（{}），请改掉其一。",
-                            i + 1,
-                            j + 1,
-                            a.display_name()
-                        )
-                    } else {
-                        format!(
-                            "Slots {} and {} are both bound to {}.",
-                            i + 1,
-                            j + 1,
-                            a.display_name()
-                        )
-                    });
-                }
-            }
-            let (na, nb) = (slots[i].name.trim(), slots[j].name.trim());
-            if !na.is_empty() && na.eq_ignore_ascii_case(nb) {
-                return Err(if zh {
-                    format!("槽位 {} 与 {} 名称重复（“{na}”）。", i + 1, j + 1)
-                } else {
-                    format!("Slots {} and {} share the name \"{na}\".", i + 1, j + 1)
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 fn poll_modifier_capture(
@@ -1494,31 +1383,10 @@ pub fn show_profile_dialog(
 
 // ================================================================ 导入 / 导出
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportMode {
-    AppBackup,
-    LegacyMigration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusKind {
-    Success,
-    Warning,
-    Info,
-    Error,
-}
-
 pub struct ImportOutcome {
     pub config: AppConfig,
     pub status_kind: StatusKind,
     pub toast_summary: String,
-}
-
-struct IoDone {
-    result: Result<String, String>,
-    status_kind: StatusKind,
-    toast_summary: Option<String>,
-    imported_cfg: Option<AppConfig>,
 }
 
 pub struct ImportExportDialogState {
@@ -1800,96 +1668,17 @@ pub fn show_import_export_dialog(
     (close || (backdrop && !busy), imported)
 }
 
-fn legacy_severity_to_status(sev: crate::legacy_import::LegacyImportSeverity) -> StatusKind {
-    match sev {
-        crate::legacy_import::LegacyImportSeverity::Success => StatusKind::Success,
-        crate::legacy_import::LegacyImportSeverity::Partial => StatusKind::Warning,
-        crate::legacy_import::LegacyImportSeverity::NoChange => StatusKind::Info,
-    }
-}
-
 fn start_io(ctx: &egui::Context, st: &mut ImportExportDialogState, cfg: &AppConfig) {
-    let path = PathBuf::from(st.folder_path.trim());
-    let include_settings = st.include_settings;
-    let include_clipboard = st.include_clipboard;
-    let is_export = st.is_export;
-    let mode = st.mode;
-    let mut work_cfg = cfg.clone();
-    let (tx, rx): (Sender<IoDone>, Receiver<IoDone>) = std::sync::mpsc::channel();
-    st.rx = Some(rx);
+    let job = Job {
+        is_export: st.is_export,
+        mode: st.mode,
+        path: PathBuf::from(st.folder_path.trim()),
+        include_settings: st.include_settings,
+        include_clipboard: st.include_clipboard,
+    };
     st.status = None;
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let done = if is_export {
-            match storage::export_to_folder(&work_cfg, &path, include_settings, include_clipboard) {
-                Ok(msg) => IoDone {
-                    toast_summary: Some(msg.clone()),
-                    result: Ok(msg),
-                    status_kind: StatusKind::Success,
-                    imported_cfg: None,
-                },
-                Err(e) => IoDone {
-                    result: Err(e),
-                    status_kind: StatusKind::Error,
-                    toast_summary: None,
-                    imported_cfg: None,
-                },
-            }
-        } else if path.is_file() {
-            match crate::legacy_import::import_legacy_file(&mut work_cfg, &path) {
-                Ok(outcome) => IoDone {
-                    status_kind: legacy_severity_to_status(outcome.severity),
-                    toast_summary: Some(outcome.summary),
-                    result: Ok(outcome.report),
-                    imported_cfg: Some(work_cfg),
-                },
-                Err(e) => IoDone {
-                    result: Err(e),
-                    status_kind: StatusKind::Error,
-                    toast_summary: None,
-                    imported_cfg: None,
-                },
-            }
-        } else {
-            let has_backup = path.join("profiles_backup.json").exists();
-            let has_legacy = crate::legacy_import::find_legacy_file_in_dir(&path, "profiles.kps")
-                .is_some()
-                || crate::legacy_import::find_legacy_file_in_dir(&path, "settings.dat").is_some();
-            if mode == ImportMode::LegacyMigration || (!has_backup && has_legacy) {
-                match crate::legacy_import::import_legacy_folder(&mut work_cfg, &path) {
-                    Ok(outcome) => IoDone {
-                        status_kind: legacy_severity_to_status(outcome.severity),
-                        toast_summary: Some(outcome.summary),
-                        result: Ok(outcome.report),
-                        imported_cfg: Some(work_cfg),
-                    },
-                    Err(e) => IoDone {
-                        result: Err(e),
-                        status_kind: StatusKind::Error,
-                        toast_summary: None,
-                        imported_cfg: None,
-                    },
-                }
-            } else {
-                match storage::import_from_folder(&mut work_cfg, &path, include_settings) {
-                    Ok(msg) => IoDone {
-                        status_kind: StatusKind::Success,
-                        toast_summary: Some(msg.clone()),
-                        result: Ok(msg),
-                        imported_cfg: Some(work_cfg),
-                    },
-                    Err(e) => IoDone {
-                        result: Err(e),
-                        status_kind: StatusKind::Error,
-                        toast_summary: None,
-                        imported_cfg: None,
-                    },
-                }
-            }
-        };
-        let _ = tx.send(done);
-        ctx.request_repaint();
-    });
+    st.rx = Some(job.start(cfg, move || ctx.request_repaint()));
 }
 
 // ================================================================ 弹出菜单
@@ -1932,55 +1721,6 @@ impl PopupMenuState {
     }
 }
 
-fn first_enabled(items: &[ActionNode]) -> Option<u64> {
-    items
-        .iter()
-        .find(|n| n.enabled && !n.kind.is_separator())
-        .map(|n| n.id)
-}
-
-/// 展平可见菜单行（迭代，深度上限防栈溢出）：(节点引用, 深度, 父 id)
-fn flatten_menu<'a>(
-    items: &'a [ActionNode],
-    expanded: &HashSet<u64>,
-) -> Vec<(&'a ActionNode, usize, Option<u64>)> {
-    const MAX_DEPTH: usize = 24;
-    let mut rows = Vec::new();
-    let mut stack: Vec<(&ActionNode, usize, Option<u64>)> =
-        items.iter().rev().map(|n| (n, 0, None)).collect();
-    while let Some((node, depth, parent)) = stack.pop() {
-        rows.push((node, depth, parent));
-        if node.kind.is_folder() && expanded.contains(&node.id) && depth < MAX_DEPTH {
-            for child in node.children.iter().rev() {
-                stack.push((child, depth + 1, Some(node.id)));
-            }
-        }
-    }
-    rows
-}
-
-fn clean_menu_name(name: &str) -> String {
-    name.replace("&&", "\u{1}")
-        .replace('&', "")
-        .replace('\u{1}', "&")
-}
-
-fn extract_mnemonic(name: &str) -> Option<char> {
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '&' {
-            if chars.peek() == Some(&'&') {
-                chars.next();
-                continue;
-            }
-            if let Some(next) = chars.next() {
-                return Some(next.to_ascii_lowercase());
-            }
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // 弹出菜单多 DPI 定位：按目标点所在显示器的缩放换算，并钳制在该显示器工作区
 // ---------------------------------------------------------------------------
@@ -1996,109 +1736,6 @@ fn physical_to_logical(pos: (i32, i32), ppp: f32) -> (f32, f32) {
 fn logical_to_physical(pos: (f32, f32), ppp: f32) -> (f32, f32) {
     let ppp = ppp.max(0.5);
     (pos.0 * ppp, pos.1 * ppp)
-}
-
-/// 把菜单左上角（逻辑点）钳制进工作区（逻辑点 (left, top, right, bottom)），
-/// 四边留 margin；菜单比工作区还大时贴齐工作区左/上边。
-fn clamp_menu_pos(
-    pos: (f32, f32),
-    size: (f32, f32),
-    work: (f32, f32, f32, f32),
-    margin: f32,
-) -> (f32, f32) {
-    let max_x = (work.2 - size.0 - margin).max(work.0 + margin);
-    let max_y = (work.3 - size.1 - margin).max(work.1 + margin);
-    (
-        pos.0.clamp(work.0 + margin, max_x),
-        pos.1.clamp(work.1 + margin, max_y),
-    )
-}
-
-/// 目标点所在显示器的 (缩放 ppp, 工作区物理像素 (l, t, r, b))。
-/// Windows: MonitorFromPoint + GetDpiForMonitor + GetMonitorInfoW；
-/// 非 Windows 或任一步失败返回 None，调用方回退主窗口缩放逻辑。
-pub(super) fn target_monitor(screen_pos: (i32, i32)) -> Option<(f32, (i32, i32, i32, i32))> {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-
-        #[repr(C)]
-        #[derive(Clone, Copy, Default)]
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-        #[repr(C)]
-        #[derive(Clone, Copy, Default)]
-        struct Rect {
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-        }
-        #[repr(C)]
-        struct MonitorInfo {
-            cb_size: u32,
-            rc_monitor: Rect,
-            rc_work: Rect,
-            dw_flags: u32,
-        }
-
-        extern "system" {
-            fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
-            fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
-        }
-        #[link(name = "shcore")]
-        extern "system" {
-            fn GetDpiForMonitor(
-                h_monitor: *mut c_void,
-                dpi_type: u32,
-                dpi_x: *mut u32,
-                dpi_y: *mut u32,
-            ) -> i32;
-        }
-
-        const MONITOR_DEFAULTTONEAREST: u32 = 2;
-        const MDT_EFFECTIVE_DPI: u32 = 0;
-        unsafe {
-            let hmon = MonitorFromPoint(
-                Point {
-                    x: screen_pos.0,
-                    y: screen_pos.1,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            );
-            if hmon.is_null() {
-                return None;
-            }
-            let mut info = MonitorInfo {
-                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                rc_monitor: Rect::default(),
-                rc_work: Rect::default(),
-                dw_flags: 0,
-            };
-            if GetMonitorInfoW(hmon, &mut info) == 0 {
-                return None;
-            }
-            let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-            // GetDpiForMonitor 失败（如旧系统）时退回 96 DPI；
-            // 工作区钳制仍按目标显示器生效。
-            let ppp = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
-                && dpi_x > 0
-            {
-                dpi_x as f32 / 96.0
-            } else {
-                1.0
-            };
-            let w = info.rc_work;
-            Some((ppp.max(0.5), (w.left, w.top, w.right, w.bottom)))
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = screen_pos;
-        None
-    }
 }
 
 const MENU_WINDOW_TITLE: &str = "Dction Menu";

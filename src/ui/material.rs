@@ -368,6 +368,9 @@ impl MaterialPrefs {
         }
         if p.kind.is_companion() {
             flags |= GlassFlags::CLIENT_AREA_ONLY | GlassFlags::SOLID_FALLBACK;
+            // 重新显示窗口时，材质是在处理 WM_SHOWWINDOW 的途中才挂上的，DKMaterial 收不到这条
+            // 消息；不预先标为可见，玻璃就一直不出来。窗口真正显示之前它仍会保持隐藏。
+            flags |= GlassFlags::INITIALLY_VISIBLE;
         }
         DkmGlassParamsV1 {
             struct_size: std::mem::size_of::<DkmGlassParamsV1>() as u32,
@@ -986,6 +989,7 @@ mod tests {
         assert_ne!(params.flags & GlassFlags::DARK, 0);
         assert_ne!(params.flags & GlassFlags::CLIENT_AREA_ONLY, 0);
         assert_ne!(params.flags & GlassFlags::SOLID_FALLBACK, 0);
+        assert_ne!(params.flags & GlassFlags::INITIALLY_VISIBLE, 0);
         assert_eq!(p.clamped().opacity, 30);
         assert_eq!(p.build_glass_style(false).thickness, 1.0);
         assert_eq!(p.build_glass_edge().intensity, 200.0);

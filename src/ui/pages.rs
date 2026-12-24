@@ -4,12 +4,13 @@ use super::controls::*;
 use super::dialogs::{
     modifiers_intro, render_appearance_section, render_delays_and_remapping_section,
     render_exception_editor, render_general_and_recording_section, render_modifiers_editor,
-    stop_modifier_capture, tr, try_apply_options, validate_exception, validate_modifiers,
+    stop_modifier_capture, tr, try_apply_options,
     ExceptionDialogState, ImportExportDialogState, OptionsDialogState, ProfileDialogState,
     UserModifiersDialogState,
 };
 use super::icons::{paint_icon, Icon};
 use super::theme::{font, font_mono, font_semibold, Palette};
+use super::validate::{validate_exception, validate_modifiers};
 use super::{
     find_node, find_node_mut, flatten_visible, is_descendant, move_node, move_node_to, remove_node,
     ConfirmAction, DragState, DropPos, KeyManagerApp, Page, ToastKind, TreeCommand,
@@ -744,7 +745,7 @@ impl KeyManagerApp {
         });
         if dirty {
             match save_bar(ui, &pal, zh, tr(zh, "保存规则", "Save rule")) {
-                Some(true) => match validate_exception(&st, &self.config, zh) {
+                Some(true) => match validate_exception(&st.rule, &self.config, zh) {
                     Ok(()) => {
                         match self
                             .config

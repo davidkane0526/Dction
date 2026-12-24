@@ -4,7 +4,7 @@
 //! 全部事件通过 `TrayIconEvent::set_event_handler` 回调驱动，**不再起 40ms 轮询线程**。
 //!
 //! 关键可靠性修复：
-//! - 隐藏到托盘（SW_HIDE）时 Win32 不向不可见窗口派发 WM_PAINT，导致 `ctx.request_repaint()`
+//! - 隐藏到托盘（SW_HIDE）时 Win32 不向不可见窗口派发 WM_PAINT，导致 请求重绘
 //!   永远无法唤醒 `eframe::App::update()`；因此托盘的「显示」「暂停/恢复」「退出」动作
 //!   改为记录位标志后通过主线程 1ms 一次性 Win32 Timer 执行：
 //!   - 退出：直接 `DestroyWindow(main_hwnd)` 触发 winit `Destroyed` → eframe `EventResult::Exit`
@@ -51,7 +51,8 @@ mod win_tray {
     }
 
     pub struct TrayUiHooks {
-        pub ctx: egui::Context,
+        /// 让主界面尽快处理托盘命令。
+        pub wake: Arc<dyn Fn() + Send + Sync>,
         pub tray: Rc<TrayIcon>,
         pub zh: Arc<AtomicBool>,
         pub paused: Arc<AtomicBool>,
@@ -91,8 +92,7 @@ mod win_tray {
             if !crate::ui::platform::destroy_main_window() {
                 TRAY_UI_HOOKS.with(|cell| {
                     if let Some(hooks) = cell.borrow().as_ref() {
-                        hooks.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        hooks.ctx.request_repaint();
+                        (hooks.wake)();
                     }
                 });
             }
@@ -108,7 +108,7 @@ mod win_tray {
                     let _ = hooks
                         .tray
                         .set_tooltip(Some(super::tooltip_text(zh, paused)));
-                    hooks.ctx.request_repaint();
+                    (hooks.wake)();
                 }
             });
         }
@@ -131,7 +131,7 @@ mod win_tray {
             let _ = crate::ui::platform::restore_main_window();
             TRAY_UI_HOOKS.with(|cell| {
                 if let Some(hooks) = cell.borrow().as_ref() {
-                    hooks.ctx.request_repaint();
+                    (hooks.wake)();
                 }
             });
         }
@@ -182,14 +182,14 @@ impl TrayHandle {
     /// 创建托盘图标与菜单。失败（如非 Windows / 图标创建失败）返回 None，
     /// 调用方据此把「关闭隐藏到托盘」降级为直接退出，避免窗口消失找不回。
     pub fn new(
-        ctx: egui::Context,
+        wake: Arc<dyn Fn() + Send + Sync>,
         zh: bool,
         paused: bool,
         on_toggle_pause: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Option<Self> {
         #[cfg(windows)]
         {
-            match Self::new_windows(ctx, zh, paused, on_toggle_pause) {
+            match Self::new_windows(wake, zh, paused, on_toggle_pause) {
                 Ok(h) => Some(h),
                 Err(e) => {
                     eprintln!("Dction: tray icon unavailable: {e}");
@@ -199,14 +199,14 @@ impl TrayHandle {
         }
         #[cfg(not(windows))]
         {
-            let _ = (ctx, zh, paused, on_toggle_pause);
+            let _ = (wake, zh, paused, on_toggle_pause);
             None
         }
     }
 
     #[cfg(windows)]
     fn new_windows(
-        ctx: egui::Context,
+        wake: Arc<dyn Fn() + Send + Sync>,
         zh: bool,
         paused: bool,
         on_toggle_pause: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -228,7 +228,7 @@ impl TrayHandle {
         let paused_flag = Arc::new(AtomicBool::new(paused));
         win_tray::TRAY_UI_HOOKS.with(|cell| {
             *cell.borrow_mut() = Some(win_tray::TrayUiHooks {
-                ctx: ctx.clone(),
+                wake,
                 tray: Rc::clone(&tray),
                 zh: Arc::clone(&zh_flag),
                 paused: Arc::clone(&paused_flag),
@@ -313,7 +313,7 @@ fn tooltip_text(zh: bool, paused: bool) -> &'static str {
 
 /// 程序化生成托盘图标 RGBA（强调色圆角方块 + 白色 K），免外部资源文件。
 #[cfg(windows)]
-fn make_icon_rgba(size: u32) -> Vec<u8> {
+pub(super) fn make_icon_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let s = size as f32;
     for y in 0..size {

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 /// - 0xFE98: 短按/超时回放的原按键，放行且不进长按/二次匹配
 /// - 0xFE95: 直接全局替换输出，放行且跳过直接替换表防止死循环
 /// - 0xFE94: 摘钩探针事件，钩子吞掉（探针被看到 = 钩子还活着）
-const INJECTED_EXTRA_INFO: usize = 0xFE99;
+pub const INJECTED_EXTRA_INFO: usize = 0xFE99;
 const REPLAY_EXTRA_INFO: usize = 0xFE98;
 const DIRECT_REMAP_EXTRA_INFO: usize = 0xFE95;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2490,14 +2490,14 @@ mod win_impl {
         IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
         RegisterClassW, SendMessageW, SetCursorPos, SetForegroundWindow,
         SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-        TranslateMessage, UnhookWindowsHookEx, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT,
-        LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SC_MONITORPOWER,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
-        SW_MINIMIZE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPLACEMENT, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-        WM_XBUTTONUP, WNDCLASSW,
+        TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GUITHREADINFO, HHOOK,
+        KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+        SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WINDOWPLACEMENT, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -3268,6 +3268,10 @@ mod win_impl {
                         return true;
                     }
                 }
+                // 点在自己窗口上的是在操作界面（例如“停止录制”），照常生效，不录
+                if key.is_mouse() && over_own_window(pos) {
+                    return false;
+                }
                 return handle_record_event(shared, m, key, true, extended, pos);
             }
         }
@@ -3482,7 +3486,15 @@ mod win_impl {
         // 录制中的松开（只录按下时录过的键，避免孤儿 up 步骤）
         if let Some(m) = mode {
             if m.record.active && !injected {
-                let was_recorded = lock_tracker(shared).recorded_down.remove(&key);
+                let was_recorded = {
+                    let mut tr = lock_tracker(shared);
+                    let hit = tr.recorded_down.remove(&key);
+                    if hit {
+                        // 这次松开在下面处理；标记留着会吞掉下一次的松开，造成卡键
+                        tr.suppressed.remove(&key);
+                    }
+                    hit
+                };
                 if was_recorded {
                     return handle_record_event(shared, m, key, false, extended, pos);
                 }
@@ -3571,6 +3583,15 @@ mod win_impl {
             st.notify_ui();
         }
         true
+    }
+
+    fn over_own_window(pos: (i32, i32)) -> bool {
+        let mut pid = 0;
+        unsafe {
+            let hwnd = WindowFromPoint(POINT { x: pos.0, y: pos.1 });
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        pid == std::process::id()
     }
 
     fn handle_record_event(
@@ -4389,16 +4410,32 @@ mod win_impl {
 
     // -- 剪贴板 -------------------------------------------------------------------
 
-    fn open_clipboard_retry() -> bool {
+    /// 打开着的剪贴板，离开作用域时关闭。
+    ///
+    /// 不带窗口打开时，不能指望系统替同一进程里的线程互斥，而一个线程关闭
+    /// 剪贴板会让另一个线程正在读的内存失效。界面与动作线程都会用到，所以自己加锁。
+    struct Clipboard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Clipboard {
+        fn drop(&mut self) {
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    fn open_clipboard_retry() -> Option<Clipboard> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..5 {
             if unsafe { OpenClipboard(null_mut()) } != 0 {
-                return true;
+                return Some(Clipboard { _lock: lock });
             }
             if attempt < 4 {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        false
+        None
     }
 
     pub fn clipboard_sequence_number() -> u32 {
@@ -4407,9 +4444,7 @@ mod win_impl {
 
     pub fn get_clipboard_text() -> Option<String> {
         unsafe {
-            if !open_clipboard_retry() {
-                return None;
-            }
+            let _open = open_clipboard_retry()?;
             let h = GetClipboardData(CF_UNICODETEXT);
             let res = if !h.is_null() {
                 let size = GlobalSize(h as HGLOBAL);
@@ -4431,7 +4466,6 @@ mod win_impl {
             } else {
                 None
             };
-            CloseClipboard();
             res
         }
     }
@@ -4461,20 +4495,18 @@ mod win_impl {
             if hmem.is_null() {
                 return false;
             }
-            if !open_clipboard_retry() {
+            let Some(_open) = open_clipboard_retry() else {
                 GlobalFree(hmem);
                 return false;
-            }
+            };
             if EmptyClipboard() == 0 {
                 GlobalFree(hmem);
-                CloseClipboard();
                 return false;
             }
             let ok = !SetClipboardData(CF_UNICODETEXT, hmem as _).is_null();
             if !ok {
                 GlobalFree(hmem);
             }
-            CloseClipboard();
             ok
         }
     }
@@ -4503,15 +4535,14 @@ mod win_impl {
                 GlobalFree(hrtf);
                 return false;
             }
-            if !open_clipboard_retry() {
+            let Some(_open) = open_clipboard_retry() else {
                 GlobalFree(htext);
                 GlobalFree(hrtf);
                 return false;
-            }
+            };
             if EmptyClipboard() == 0 {
                 GlobalFree(htext);
                 GlobalFree(hrtf);
-                CloseClipboard();
                 return false;
             }
             let ok_text = !SetClipboardData(CF_UNICODETEXT, htext as _).is_null();
@@ -4522,7 +4553,6 @@ mod win_impl {
             if !ok_rtf {
                 GlobalFree(hrtf);
             }
-            CloseClipboard();
             ok_text && ok_rtf
         }
     }
@@ -5552,21 +5582,48 @@ mod win_impl {
             if hmem.is_null() {
                 return false;
             }
-            if !open_clipboard_retry() {
+            let Some(_open) = open_clipboard_retry() else {
                 GlobalFree(hmem);
                 return false;
-            }
+            };
             if EmptyClipboard() == 0 {
                 GlobalFree(hmem);
-                CloseClipboard();
                 return false;
             }
             let ok = !SetClipboardData(CF_DIB, hmem as _).is_null();
             if !ok {
                 GlobalFree(hmem);
             }
-            CloseClipboard();
             ok
+        }
+    }
+
+    #[cfg(test)]
+    mod record_tests {
+        use super::*;
+
+        /// 录过的键松开后，紧接着再按同一个键必须完整放行，否则会卡键，
+        /// “停止录制”按钮也点不动。
+        #[test]
+        fn recorded_keys_do_not_swallow_the_next_release() {
+            let shared = Shared::new(AppConfig::default());
+            // 屏幕之外，光标下没有窗口
+            let send = |key, down| {
+                handle_input_event(&shared, key, down, false, false, 0, (-30000, -30000))
+            };
+            let record = |on| {
+                let mut st = shared.state.lock().unwrap();
+                st.record_settings.active = on;
+                st.record_settings.record_mouse = true;
+            };
+            for key in [InputKey::VirtualKey(0x41), InputKey::MouseLeft] {
+                record(true);
+                assert!(send(key, true) && send(key, false));
+                record(false);
+                assert!(!send(key, true));
+                assert!(!send(key, false), "{key:?}");
+            }
+            assert_eq!(shared.state.lock().unwrap().recorded_steps.len(), 4);
         }
     }
 }

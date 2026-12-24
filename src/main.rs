@@ -1,19 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#![cfg_attr(feature = "native-ui", allow(dead_code))] // 与旧界面共用的模块里，有些函数只有旧界面在用
+
+#[cfg(all(feature = "egui-ui", feature = "native-ui"))]
+compile_error!("egui-ui 与 native-ui 只能启用一个：加上 --no-default-features");
+
 mod keys;
 mod legacy_import;
 mod model;
 mod sha256;
 mod storage;
 mod templates;
+#[cfg(feature = "egui-ui")]
+mod ui;
+#[cfg(feature = "native-ui")]
+#[path = "native/mod.rs"]
 mod ui;
 mod updater;
 mod win_engine;
 
 use std::path::PathBuf;
-use ui::platform::{acquire_single_instance, SingleInstance, MAIN_WINDOW_TITLE};
+use ui::platform::{acquire_single_instance, SingleInstance};
 use ui::theme::ThemeMode;
-use ui::{KeyManagerApp, LaunchOptions};
+use ui::LaunchOptions;
 
 struct Cli {
     screenshot: Option<PathBuf>,
@@ -146,7 +155,7 @@ fn validate_page(name: String) -> Result<String, String> {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     let cli = match parse_cli_args() {
         Ok(cli) => cli,
         Err(e) => {
@@ -160,7 +169,7 @@ fn main() -> eframe::Result<()> {
 
     // 单实例：第二实例唤醒已有窗口后退出（截图与预览模式允许并行，不抢占）。
     if !standalone && acquire_single_instance() == SingleInstance::AlreadyRunning {
-        return Ok(());
+        return;
     }
 
     if !standalone {
@@ -169,7 +178,40 @@ fn main() -> eframe::Result<()> {
 
     let report = storage::load_config_detailed();
     let config = report.config;
-    let mut ui_state = ui::load_ui_state();
+    let ui_state = ui::load_ui_state();
+    #[cfg(feature = "native-ui")]
+    let result = {
+        let launch = LaunchOptions {
+            load_notice: report.notice,
+            load_notice_level: report.notice_level,
+            screenshot_path: cli.screenshot,
+            updated: cli.updated,
+            preview: cli.preview,
+            theme: cli.theme,
+            page: cli.page,
+            open_dialog: cli.open_dialog,
+        };
+        ui::run(config, ui_state, launch)
+    };
+    #[cfg(feature = "egui-ui")]
+    let result = run_egui(cli, config, ui_state, report.notice, report.notice_level);
+    if let Err(e) = result {
+        eprintln!("Dction: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(feature = "egui-ui")]
+fn run_egui(
+    cli: Cli,
+    config: model::AppConfig,
+    mut ui_state: ui::UiStateFile,
+    load_notice: Option<String>,
+    load_notice_level: storage::NoticeLevel,
+) -> eframe::Result<()> {
+    use ui::platform::MAIN_WINDOW_TITLE;
+    let is_screenshot = cli.screenshot.is_some();
+    let standalone = is_screenshot || cli.preview;
     if let Some(p) = cli.page {
         ui_state.page = p;
     }
@@ -230,8 +272,8 @@ fn main() -> eframe::Result<()> {
     }
 
     let launch = LaunchOptions {
-        load_notice: report.notice,
-        load_notice_level: report.notice_level,
+        load_notice,
+        load_notice_level,
         screenshot_path: cli.screenshot,
         open_dialog: cli.open_dialog,
         updated: cli.updated,
@@ -243,7 +285,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_zoom_factor(ui::UI_SCALE);
-            Ok(Box::new(KeyManagerApp::new(cc, config, ui_state, launch)))
+            Ok(Box::new(ui::KeyManagerApp::new(cc, config, ui_state, launch)))
         }),
     )
 }
