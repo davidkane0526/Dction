@@ -13,7 +13,7 @@ use super::ui::{Look, Rows, Ui, CTRL_H};
 use super::widgets::Note;
 use crate::keys::vk_name;
 use crate::model::{AppConfig, AppOptions, UiLanguage};
-use crate::updater;
+use crate::updater::{self, UpdateChannel};
 use crate::win_engine::apply_startup_registry;
 
 pub(super) const FORM_W: f32 = 760.0;
@@ -385,6 +385,24 @@ impl App {
             } else {
                 format!("From GitHub {}", updater::GITHUB_REPO)
             };
+            let busy = self.updates.downloading;
+            let mut channel = self.prefs.update_channel;
+            let hint = match channel {
+                UpdateChannel::Stable => tr(zh, "只收正式发布的版本", "Only finished releases"),
+                UpdateChannel::Beta => tr(
+                    zh,
+                    "更早用到新功能，可能不稳定；也会收到更新的稳定版",
+                    "New features earlier, possibly unstable; newer stable versions too",
+                ),
+            };
+            let right = ui.row(rows, tr(zh, "更新通道", "Update channel"), hint, 176.0);
+            let channels = [
+                (UpdateChannel::Stable, tr(zh, "稳定版", "Stable")),
+                (UpdateChannel::Beta, tr(zh, "测试版", "Beta")),
+            ];
+            if ui.segmented("update-channel", right, &mut channel, &channels) && !busy {
+                self.set_update_channel(channel);
+            }
             let status = self.updates.status.clone();
             let mut right = ui.row(rows, &status, &source, 224.0);
             let found = self

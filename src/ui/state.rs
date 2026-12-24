@@ -3,6 +3,7 @@
 use super::material::{MaterialKind, MaterialPrefs};
 use super::theme::ThemeMode;
 use crate::storage;
+use crate::updater::UpdateChannel;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -18,6 +19,8 @@ pub struct UiPrefs {
     pub show_tray_icon: bool,
     /// 启动时自动检查 GitHub Releases 更新。
     pub auto_check_updates: bool,
+    /// 收稳定版还是测试版。
+    pub update_channel: UpdateChannel,
 }
 
 impl Default for UiPrefs {
@@ -28,6 +31,7 @@ impl Default for UiPrefs {
             close_to_tray: true,
             show_tray_icon: true,
             auto_check_updates: true,
+            update_channel: UpdateChannel::from_key(""),
         }
     }
 }
@@ -112,6 +116,8 @@ pub struct UiStateFile {
     pub material_tone: f32,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_channel: String,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
@@ -159,6 +165,7 @@ impl Default for UiStateFile {
             material_edge: def_mat.edge,
             material_tone: def_mat.tone,
             auto_check_updates: true,
+            update_channel: String::new(),
             close_to_tray: true,
             show_tray_icon: true,
             page: "actions".into(),
@@ -195,6 +202,7 @@ impl UiStateFile {
             close_to_tray: self.close_to_tray,
             show_tray_icon: self.show_tray_icon,
             auto_check_updates: self.auto_check_updates,
+            update_channel: UpdateChannel::from_key(&self.update_channel),
         }
     }
 }

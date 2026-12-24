@@ -6,6 +6,10 @@
 #ifndef AppVersion
   #error AppVersion is required
 #endif
+; 文件属性里的版本只能是数字，测试版要另外传 /DFileVersion=0.2.0.3
+#ifndef FileVersion
+  #define FileVersion AppVersion
+#endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\dction.exe"
 #endif
@@ -22,7 +26,7 @@ AppVerName=Dction {#AppVersion}
 AppPublisher=davidkane0526
 AppPublisherURL=https://github.com/davidkane0526/Dction
 AppUpdatesURL=https://github.com/davidkane0526/Dction/releases
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\Dction
 DisableProgramGroupPage=yes
