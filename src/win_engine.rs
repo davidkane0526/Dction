@@ -39,7 +39,11 @@ pub const INJECTED_EXTRA_INFO: usize = 0xFE99;
 const REPLAY_EXTRA_INFO: usize = 0xFE98;
 const DIRECT_REMAP_EXTRA_INFO: usize = 0xFE95;
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(not(test))]
 const PROBE_EXTRA_INFO: usize = 0xFE94;
+/// 测试另用一个值，免得与正在运行的 Dction 互相吞掉探针。
+#[cfg(test)]
+const PROBE_EXTRA_INFO: usize = 0xFE84;
 
 /// 二次按键第一键等待超时：超时回放第一键，不让按键凭空消失。
 const SECOND_PRESS_TIMEOUT_MS: u64 = 350;
@@ -262,6 +266,11 @@ impl LongPressMachine {
             return true;
         }
         false
+    }
+
+    /// 还没触发时，到阈值的时刻。
+    pub fn due_ms(&self) -> Option<u64> {
+        (!self.fired).then(|| self.down_ms + self.threshold_ms())
     }
 
     /// 定时检查（鼠标长按在按住期间到阈值即触发，不等松开）。
@@ -2437,16 +2446,16 @@ mod win_impl {
     use std::ptr::{null, null_mut};
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, GlobalFree, BOOL, COLORREF, HGLOBAL, HINSTANCE, HWND, LPARAM,
-        LRESULT, POINT, RECT, WPARAM,
+        CloseHandle, GetLastError, GlobalFree, BOOL, COLORREF, HANDLE, HGLOBAL, HINSTANCE, HWND,
+        LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
         CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, FrameRect, GetDC, GetDIBits,
-        GetMonitorInfoW, InvalidateRect, MonitorFromWindow, RedrawWindow, ReleaseDC, SelectObject,
-        UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBRUSH, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-        RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+        GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
+        ReleaseDC, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+        RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
     };
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -2470,8 +2479,10 @@ mod win_impl {
         ExitWindowsEx, EWX_FORCEIFHUNG, EWX_LOGOFF, EWX_REBOOT, EWX_SHUTDOWN,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-        QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        CancelWaitableTimer, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread,
+        GetCurrentThreadId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        SetThreadPriority, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+        PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MapVirtualKeyW, ReleaseCapture,
@@ -2487,17 +2498,18 @@ mod win_impl {
         EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
         GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SendMessageW, SetCursorPos, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-        TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GUITHREADINFO, HHOOK,
+        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx,
+        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursorPos,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
+        ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GUITHREADINFO, HHOOK,
         KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
-        SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WINDOWPLACEMENT, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+        MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPLACEMENT, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+        WM_XBUTTONUP, WNDCLASSW,
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -2584,28 +2596,37 @@ mod win_impl {
             let mut probe_sent_at: Option<Instant> = None;
             let mut last_probe = Instant::now();
 
+            // 钩子回调排在别的线程后面，整个系统的鼠标键盘都会跟着慢
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let mut due = DueTimer::new();
             let mut msg: MSG = std::mem::zeroed();
-            loop {
-                let ret = GetMessageW(&mut msg, null_mut(), 0, 0);
-                if ret <= 0 {
-                    break;
+            'run: loop {
+                // 钩子回调在取消息时执行，每轮都按最新的长按重新定时
+                due.arm(&shared);
+                if due.wait_or_message() {
+                    fire_due(&shared);
                 }
-                if msg.message == WM_TIMER {
-                    tick_count += 1;
-                    hook_tick(
-                        &shared,
-                        tick_count,
-                        &mut kb_hook,
-                        &mut ms_hook,
-                        &mut probe_sent_at,
-                        &mut last_probe,
-                    );
-                    if shared.shutdown_requested.load(Ordering::SeqCst) {
-                        break;
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        break 'run;
                     }
-                } else {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    if msg.message == WM_TIMER {
+                        tick_count += 1;
+                        hook_tick(
+                            &shared,
+                            tick_count,
+                            &mut kb_hook,
+                            &mut ms_hook,
+                            &mut probe_sent_at,
+                            &mut last_probe,
+                        );
+                        if shared.shutdown_requested.load(Ordering::SeqCst) {
+                            break 'run;
+                        }
+                    } else {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
 
@@ -2651,15 +2672,93 @@ mod win_impl {
         }
     }
 
-    /// 钩子线程 50ms 定时器：长按判定、二次超时、捕获超时、对账、摘钩探针。
-    fn hook_tick(
-        shared: &Arc<Shared>,
-        tick_count: u64,
-        kb_hook: &mut HHOOK,
-        ms_hook: &mut HHOOK,
-        probe_sent_at: &mut Option<Instant>,
-        last_probe: &mut Instant,
-    ) {
+    /// 长按与二次按键的到点唤醒。50ms 的轮询会让 100ms 的长按拖到 150ms 以上，
+    /// 所以按最近的到点时刻单独定一个高精度定时器。
+    struct DueTimer {
+        handle: HANDLE,
+        armed: Option<u64>,
+    }
+
+    impl DueTimer {
+        fn new() -> Self {
+            let handle = unsafe {
+                let h = CreateWaitableTimerExW(
+                    null(),
+                    null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                );
+                if h.is_null() {
+                    // 旧系统没有高精度定时器
+                    CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS)
+                } else {
+                    h
+                }
+            };
+            Self {
+                handle,
+                armed: None,
+            }
+        }
+
+        fn arm(&mut self, shared: &Shared) {
+            let next = {
+                let tr = lock_tracker(shared);
+                let holds = tr.holds.values().filter_map(|h| h.machine.due_ms());
+                let second = tr.pending.as_ref().map(|p| p.machine.deadline_ms);
+                holds.chain(second).min()
+            };
+            if self.handle.is_null() || next == self.armed {
+                return;
+            }
+            self.armed = next;
+            unsafe {
+                match next {
+                    Some(at) => {
+                        // 相对时间，单位 100ns
+                        let ms = at.saturating_sub(monotonic_ms()).max(1) as i64;
+                        SetWaitableTimer(self.handle, &(-ms * 10_000), 0, None, null(), 0);
+                    }
+                    None => {
+                        CancelWaitableTimer(self.handle);
+                    }
+                }
+            }
+        }
+
+        /// 等到点或有消息，返回是否到点。
+        fn wait_or_message(&mut self) -> bool {
+            let n = u32::from(!self.handle.is_null());
+            let r = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    n,
+                    &self.handle,
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if r == WAIT_FAILED {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let hit = n == 1 && r == WAIT_OBJECT_0;
+            if hit {
+                self.armed = None;
+            }
+            hit
+        }
+    }
+
+    impl Drop for DueTimer {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { CloseHandle(self.handle) };
+            }
+        }
+    }
+
+    /// 触发到点的长按，回放等不到第二键的第一键。
+    fn fire_due(shared: &Arc<Shared>) {
         let now_ms = monotonic_ms();
 
         // 长按到阈值触发（按住期间，不等松开）
@@ -2715,6 +2814,18 @@ mod win_impl {
             }
         }
         shared.enqueue_replay(pending_replay);
+    }
+
+    /// 钩子线程 50ms 定时器：捕获超时、对账、摘钩探针，并兜底长按与二次超时。
+    fn hook_tick(
+        shared: &Arc<Shared>,
+        tick_count: u64,
+        kb_hook: &mut HHOOK,
+        ms_hook: &mut HHOOK,
+        probe_sent_at: &mut Option<Instant>,
+        last_probe: &mut Instant,
+    ) {
+        fire_due(shared);
 
         // 捕获超时自动取消
         let capture_expired = {
@@ -2748,7 +2859,11 @@ mod win_impl {
                 let ms_seen = shared.probe_ms_seen.load(Ordering::SeqCst);
                 *probe_sent_at = None;
                 *last_probe = Instant::now();
-                if !kb_seen || !ms_seen {
+                // 前台是管理员权限的窗口时，系统会悄悄拦下探针。两个都没到、
+                // 真实输入却一直收得到，说明钩子还在，重装反而会漏掉按键。
+                let since = monotonic_ms().saturating_sub(sent.elapsed().as_millis() as u64);
+                let alive = shared.last_callback_ms.load(Ordering::Relaxed) > since;
+                if probe_means_unhooked(kb_seen, ms_seen, alive) {
                     unsafe {
                         if !kb_hook.is_null() {
                             UnhookWindowsHookEx(*kb_hook);
@@ -2780,18 +2895,41 @@ mod win_impl {
         }
     }
 
+    /// 只有一个探针没到，是那个钩子掉了；两个都没到，要再看有没有真实输入。
+    fn probe_means_unhooked(kb_seen: bool, ms_seen: bool, real_input: bool) -> bool {
+        match (kb_seen, ms_seen) {
+            (true, true) => false,
+            (false, false) => !real_input,
+            _ => true,
+        }
+    }
+
     fn send_probe() -> bool {
-        let mut inputs: Vec<INPUT> = Vec::new();
-        inputs.push(make_key_input(0xFF, true, false, PROBE_EXTRA_INFO));
-        inputs.push(make_key_input(0xFF, false, false, PROBE_EXTRA_INFO));
-        inputs.push(make_mouse_input(
-            MOUSEEVENTF_MOVE,
-            0,
-            0,
-            0,
-            PROBE_EXTRA_INFO,
-        ));
+        // 位移或滚动量为 0 的鼠标事件不会交给钩子，会被误判成掉钩。
+        // 移动 1 像素会，并且被钩子吞掉，光标不会真的动。
+        let inputs = [
+            make_key_input(0xFF, true, false, PROBE_EXTRA_INFO),
+            make_key_input(0xFF, false, false, PROBE_EXTRA_INFO),
+            make_mouse_input(MOUSEEVENTF_MOVE, 0, probe_dx(), 0, PROBE_EXTRA_INFO),
+        ];
         send_input_batch(&inputs).is_ok()
+    }
+
+    /// 朝屏幕中间移动，光标贴着屏幕边时也不会被截成 0。
+    fn probe_dx() -> i32 {
+        unsafe {
+            let mut p: POINT = std::mem::zeroed();
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetCursorPos(&mut p) != 0
+                && GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+                && p.x > (mi.rcMonitor.left + mi.rcMonitor.right) / 2
+            {
+                -1
+            } else {
+                1
+            }
+        }
     }
 
     /// 状态对账：用 GetAsyncKeyState 修正 pressed/suppressed/holds，
@@ -5601,6 +5739,86 @@ mod win_impl {
     #[cfg(test)]
     mod record_tests {
         use super::*;
+
+        /// 长按必须到点就触发，不能等下一次 50ms 轮询。
+        #[test]
+        fn long_press_fires_on_time() {
+            let shared = Shared::new(AppConfig::default());
+            let mut due = DueTimer::new();
+            let mut late = Vec::new();
+            for _ in 0..10 {
+                let node = ActionNode {
+                    kind: ActionKind::MenuSeparator,
+                    ..Default::default()
+                };
+                let entry = HoldEntry {
+                    machine: LongPressMachine::new(true, 1, monotonic_ms()),
+                    node: Arc::new(node),
+                    extended: false,
+                    down_pos: (0, 0),
+                };
+                let start = Instant::now();
+                lock_tracker(&shared).holds.insert(InputKey::MouseX1, entry);
+                loop {
+                    due.arm(&shared);
+                    if due.wait_or_message() {
+                        fire_due(&shared);
+                    }
+                    if lock_tracker(&shared).holds[&InputKey::MouseX1]
+                        .machine
+                        .fired
+                    {
+                        break;
+                    }
+                }
+                late.push(start.elapsed().as_secs_f64() * 1000.0);
+                lock_tracker(&shared).holds.clear();
+            }
+            late.sort_by(f64::total_cmp);
+            println!("按下到触发 ms: {late:.1?}");
+            assert!(late[0] >= 98.0, "{late:?}");
+            // 取中位数，偶尔被系统抢占不算
+            assert!(late[5] < 115.0, "{late:?}");
+        }
+
+        #[test]
+        fn blocked_probe_is_not_a_lost_hook() {
+            assert!(!probe_means_unhooked(true, true, false));
+            assert!(!probe_means_unhooked(false, false, true));
+            assert!(probe_means_unhooked(false, false, false));
+            assert!(probe_means_unhooked(true, false, true));
+            assert!(probe_means_unhooked(false, true, true));
+        }
+
+        /// 真实钩子跑一轮：收得到输入、不会无故重装，并能及时退出。
+        /// 会短暂安装全局钩子，只手动运行；没有启用任何动作，输入照常放行。
+        #[test]
+        #[ignore]
+        fn hook_loop_receives_events_and_stops() {
+            let shared = Shared::new(AppConfig::default());
+            // 钩子回调靠全局登记找到引擎
+            register_global(&shared);
+            let weak = Arc::downgrade(&shared);
+            let t = std::thread::spawn(move || run_hook_loop(weak));
+            // 循环每 5 秒自己发一次探针
+            std::thread::sleep(Duration::from_millis(5600));
+            let got = shared.last_callback_ms.load(Ordering::SeqCst);
+            let (active, logs) = {
+                let st = shared.state.lock().unwrap();
+                (st.hook_active, st.recent_logs.clone())
+            };
+            shared.shutdown();
+            let stop = Instant::now();
+            t.join().unwrap();
+            let seen = (
+                shared.probe_kb_seen.load(Ordering::SeqCst),
+                shared.probe_ms_seen.load(Ordering::SeqCst),
+            );
+            println!("探针 {seen:?}，最近一次输入 {got} ms，日志 {logs:?}");
+            assert!(active && seen == (true, true), "{seen:?}");
+            assert!(!logs.iter().any(|l| l.contains("重装")), "{logs:?}");
+            assert!(stop.elapsed() < Duration::from_millis(200));
+        }
 
         /// 录过的键松开后，紧接着再按同一个键必须完整放行，否则会卡键，
         /// “停止录制”按钮也点不动。
