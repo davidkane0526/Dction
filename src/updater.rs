@@ -255,10 +255,18 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// 更新换下来的旧程序：`dction.exe.old.exe` 或 `dction.exe.数字.old.exe`。
+fn is_old_copy(name: &str, head: &str) -> bool {
+    let mid = name.strip_prefix(head).and_then(|r| r.strip_suffix("old.exe"));
+    mid.is_some_and(|m| m.is_empty() || m.strip_suffix('.').is_some_and(|n| n.parse::<u32>().is_ok()))
+}
+
 pub fn build_swap_script(old_exe: &Path, new_exe: &Path, pid: u32) -> String {
     let old_s = ps_quote(&old_exe.to_string_lossy());
     let new_s = ps_quote(&new_exe.to_string_lossy());
     let bak_s = ps_quote(&format!("{}.old.exe", old_exe.to_string_lossy()));
+    // AI 助手开着的 `--mcp` 会占住旧文件：删不掉就换个名字，运行中的程序可以改名
+    let spare_s = ps_quote(&format!("{}.{pid}.old.exe", old_exe.to_string_lossy()));
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
          $old = {old_s}\r\n\
@@ -273,7 +281,7 @@ pub fn build_swap_script(old_exe: &Path, new_exe: &Path, pid: u32) -> String {
          try {{\r\n\
            for ($attempt = 0; $attempt -lt 5; $attempt++) {{\r\n\
              try {{\r\n\
-               if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force }}\r\n\
+               if (Test-Path -LiteralPath $bak) {{ try {{ Remove-Item -LiteralPath $bak -Force }} catch {{ $bak = {spare_s} }} }}\r\n\
                if (Test-Path -LiteralPath $old) {{ Move-Item -LiteralPath $old -Destination $bak -Force }}\r\n\
                Move-Item -LiteralPath $new -Destination $old -Force\r\n\
                $moved = $true\r\n\
@@ -719,8 +727,14 @@ mod win {
         let Some(dir) = current_exe.parent() else {
             return;
         };
-        let bak = format!("{}.old.exe", current_exe.to_string_lossy());
-        let _ = std::fs::remove_file(bak);
+        let head = current_exe.file_name().map(|n| format!("{}.", n.to_string_lossy()));
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            // 还被占着的删不掉，下次启动再试
+            if head.as_ref().is_some_and(|h| is_old_copy(&name, h)) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
         let _ = std::fs::remove_file(dir.join("dction.new.exe"));
         let _ = std::fs::remove_file(dir.join("dction.update.ps1"));
     }
@@ -881,5 +895,15 @@ mod tests {
         assert!(script.contains("Program''s"));
         assert!(script.contains("--updated"));
         assert!(script.contains("$procId = 42"));
+        assert!(script.contains("dction.exe.42.old.exe'"));
+        for (name, old) in [
+            ("dction.exe.old.exe", true),
+            ("dction.exe.42.old.exe", true),
+            ("dction.exe", false),
+            ("dction.exe.mine.old.exe", false),
+            ("other.exe.old.exe", false),
+        ] {
+            assert_eq!(is_old_copy(name, "dction.exe."), old, "{name}");
+        }
     }
 }

@@ -115,7 +115,7 @@ impl App {
                 at.y += ui.banner(at, full, Note::Error, &e) + 12.0;
             }
             type Group = fn(&mut App, &mut Ui, Pos2, f32, bool) -> f32;
-            let groups: [Group; 9] = [
+            let groups: [Group; 10] = [
                 Self::appearance,
                 Self::language,
                 Self::startup,
@@ -123,14 +123,15 @@ impl App {
                 Self::delays,
                 Self::remapping,
                 Self::external,
+                Self::assistants,
                 Self::backup,
                 Self::update_group,
             ];
             // 按顺序切成几段，每段一栏；分法固定，展开某一项时别的组不会跳到另一栏
             let cuts: &[usize] = match cols {
-                1 => &[9],
-                2 => &[4, 9],
-                _ => &[3, 6, 9],
+                1 => &[10],
+                2 => &[4, 10],
+                _ => &[3, 6, 10],
             };
             let (mut from, mut bottom) = (0, at.y);
             for (i, to) in cuts.iter().enumerate() {
@@ -406,6 +407,48 @@ impl App {
             );
             ui.switch_row(rows.icon(Icon::Link), t, d, &mut o.allow_links);
         })
+    }
+
+    fn assistants(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
+        let saved = self.config.options.allow_ai;
+        let o = &mut self.options.opts;
+        let mut copied = false;
+        let y = ui.group(tr(zh, "AI 助手", "AI assistants"), at, w, |ui, rows| {
+            let t = tr(zh, "允许 AI 助手编排动作", "Let AI assistants build actions");
+            let d = tr(
+                zh,
+                "AI 能看到动作内容和窗口里的文字，看不到保密内容。它写的动作要你启用才会执行",
+                "They can see your actions and text in windows, but not secrets. What they build stays off until you turn it on",
+            );
+            ui.switch_row(rows.icon(Icon::Assistant), t, d, &mut o.allow_ai);
+            if !saved || !o.allow_ai {
+                return;
+            }
+            let exe = std::env::current_exe().unwrap_or_default().display().to_string();
+            for (title, desc, text) in [
+                (
+                    "Claude Code",
+                    tr(zh, "在终端里运行一次", "Run once in a terminal"),
+                    crate::mcp::setup_command(&exe),
+                ),
+                (
+                    tr(zh, "其他 AI 软件", "Other AI apps"),
+                    tr(zh, "支持 MCP 的都行，贴进它的 MCP 设置", "Any app with MCP; paste into its MCP settings"),
+                    crate::mcp::setup_json(&exe),
+                ),
+            ] {
+                let mut right = ui.row(rows.icon(Icon::Copy), title, desc, 96.0);
+                ui.scoped(title, |ui| {
+                    if ui.button(&mut right, tr(zh, "复制", "Copy"), Look::Secondary, None) {
+                        copied = (ui.clipboard.1)(&text);
+                    }
+                });
+            }
+        });
+        if copied {
+            self.toast(Tone::Success, tr(zh, "已复制", "Copied").into());
+        }
+        y
     }
 
     fn backup(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {

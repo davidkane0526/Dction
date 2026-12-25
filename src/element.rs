@@ -1047,6 +1047,110 @@ fn point_in(h: HWND, t: &UiTarget) -> Option<(i32, i32)> {
     (at.0 < r.right && at.1 < r.bottom).then_some(at)
 }
 
+// ---------------------------------------------------------------- 清单
+
+/// 开着的窗口：程序文件名和标题，靠前的在前。
+pub fn open_windows() -> Vec<(String, String)> {
+    let named = |h: HWND| {
+        let title = title_of(h);
+        let app = crate::ui::program_of(h)?;
+        let app = app.rsplit('\\').next()?.to_owned();
+        (!title.trim().is_empty()).then_some((app, title))
+    };
+    windows().into_iter().filter_map(named).collect()
+}
+
+/// 窗口里的控件，附带是不是灰着；第二项说明还有没有没列出来的。
+///
+/// 编号和第几个的数法与执行时一致，拿去就能用。
+pub fn controls(t: &UiTarget, find: &str, max: usize) -> Result<(Vec<(UiTarget, bool)>, bool), Miss> {
+    let u = client()?;
+    let h = main_window(t).ok_or(Miss::NotFound)?;
+    let mut all = unsafe { snapshot(&u, h) }.map_err(failed)?;
+    if class_of(h).starts_with("Chrome_WidgetWin") {
+        // 网页被问到了才开始准备内容
+        std::thread::sleep(Duration::from_millis(600));
+        all = unsafe { snapshot(&u, h) }.map_err(failed)?;
+    }
+    let app = crate::ui::program_of(h).unwrap_or_default();
+    let app = app.rsplit('\\').next().unwrap_or("").to_owned();
+    let mut out: Vec<(UiTarget, bool)> = Vec::new();
+    let mut more = false;
+    for (i, (role, name, id, off)) in all.iter().enumerate() {
+        let bare = name.is_empty() && id.is_empty();
+        let layout = [
+            UIA_WindowControlTypeId.0,
+            UIA_PaneControlTypeId.0,
+            UIA_GroupControlTypeId.0,
+            UIA_CustomControlTypeId.0,
+        ];
+        let box_like = [UIA_EditControlTypeId.0, UIA_ComboBoxControlTypeId.0, UIA_CheckBoxControlTypeId.0];
+        if layout.contains(role) && name.is_empty() || bare && !box_like.contains(role) {
+            continue;
+        }
+        if !find.is_empty() && !contains(name, find) && !contains(id, find) {
+            continue;
+        }
+        if out.len() == max {
+            more = true;
+            break;
+        }
+        // 同样的控件里排第几：名称、类型相同的，编号也相同的优先
+        let lower = name.to_lowercase();
+        let twin = |o: &&Control| {
+            o.0 == *role
+                && (lower.is_empty() || o.1.to_lowercase() == lower)
+                && (id.is_empty() || o.2 == *id)
+        };
+        out.push((
+            UiTarget {
+                app: app.clone(),
+                title: t.title.clone(),
+                name: name.clone(),
+                id: id.clone(),
+                role: *role,
+                nth: all[..i].iter().filter(twin).count() as u32,
+                ..Default::default()
+            },
+            *off,
+        ));
+    }
+    Ok((out, more))
+}
+
+type Control = (i32, String, String, bool);
+
+/// 一次取回所有看得见的控件，不逐个去问。
+unsafe fn snapshot(u: &IUIAutomation, h: HWND) -> windows::core::Result<Vec<Control>> {
+    let cache = u.CreateCacheRequest()?;
+    for p in [
+        UIA_NamePropertyId,
+        UIA_AutomationIdPropertyId,
+        UIA_ControlTypePropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_IsEnabledPropertyId,
+    ] {
+        cache.AddProperty(p)?;
+    }
+    let root = u.ElementFromHandle(WHWND(h))?;
+    let found = root.FindAllBuildCache(TreeScope_Subtree, &u.ControlViewCondition()?, &cache)?;
+    let short = |s: windows::core::Result<BSTR>| -> String {
+        s.map(|s| s.to_string()).unwrap_or_default().trim().chars().take(200).collect()
+    };
+    Ok(list(found)
+        .iter()
+        .filter(|e| e.CachedBoundingRectangle().is_ok_and(|r| r.right > r.left && r.bottom > r.top))
+        .map(|e| {
+            (
+                e.CachedControlType().map_or(0, |c| c.0),
+                short(e.CachedName()),
+                short(e.CachedAutomationId()),
+                !e.CachedIsEnabled().is_ok_and(|b| b.as_bool()),
+            )
+        })
+        .collect())
+}
+
 // ---------------------------------------------------------------- 拾取
 
 /// 光标下面是什么，以及它在屏幕上的位置。

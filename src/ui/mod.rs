@@ -17,6 +17,7 @@ pub mod validate;
 
 mod access;
 mod actions;
+mod ai;
 mod app;
 mod apps;
 mod ask;
@@ -43,6 +44,7 @@ mod widgets;
 mod window;
 
 pub use apps::program_of;
+pub use kind_picker::kind_note;
 pub use state::load_ui_state;
 pub use window::run;
 

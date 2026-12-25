@@ -1734,6 +1734,8 @@ impl KeyManagerEngine {
                 self.set_paused(*on);
                 return Reply::Done;
             }
+            // 要改配置，由主窗口处理
+            Call::Ai(..) => return Reply::NotAllowed,
         };
         let found = {
             let Ok(st) = self.state.lock() else {
@@ -7764,6 +7766,7 @@ mod tests {
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             }),
             trigger_key: trigger.key.unwrap(),
             modifiers: trigger.modifiers,

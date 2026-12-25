@@ -1801,6 +1801,7 @@ fn apply_profiles(
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             });
             imported_actions += 1;
             profile_imported += 1;

@@ -538,7 +538,7 @@ fn serialize_config_for_disk(cfg: &AppConfig) -> Result<String, String> {
     for slot in &mut to_save.extended_clipboard {
         *slot = encrypt_clipboard_slot(slot)?;
     }
-    serde_json::to_string_pretty(&to_save).map_err(|e| format!("序列化配置失败: {e}"))
+    write_json(&to_save).map_err(|e| format!("序列化配置失败: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +552,7 @@ fn serialize_config_for_disk(cfg: &AppConfig) -> Result<String, String> {
 fn parse_config_bytes(bytes: &[u8]) -> Result<(AppConfig, Vec<String>, NoticeLevel), String> {
     check_json_nesting(bytes)?;
     let mut cfg: AppConfig =
-        serde_json::from_slice(bytes).map_err(|e| format!("解析配置失败: {e}"))?;
+        read_json(bytes).map_err(|e| format!("解析配置失败: {e}"))?;
     // 扩展剪贴板：密文解密 / 旧明文原样载入（下次保存自动加密迁移）
     for slot in &mut cfg.extended_clipboard {
         *slot = decrypt_clipboard_slot(slot)?;
@@ -939,7 +939,7 @@ pub fn export_to_folder(
         params: Some(cfg.params.clone()),
     };
     let profiles_json =
-        serde_json::to_string_pretty(&backup).map_err(|e| format!("序列化备份失败: {e}"))?;
+        write_json(&backup).map_err(|e| format!("序列化备份失败: {e}"))?;
     write_atomic(
         &folder.join("profiles_backup.json"),
         profiles_json.as_bytes(),
@@ -947,7 +947,7 @@ pub fn export_to_folder(
 
     let settings_path = folder.join("settings_backup.json");
     if include_settings {
-        let settings_json = serde_json::to_string_pretty(&cfg.options)
+        let settings_json = write_json(&cfg.options)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
         write_atomic(&settings_path, settings_json.as_bytes())?;
     } else if settings_path.exists() {
@@ -1003,7 +1003,7 @@ pub fn import_from_folder(
     let bytes = read_capped(&profiles_path, "备份文件")?;
     check_json_nesting(&bytes)?;
     let backup: ProfilesBackupFile =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析备份失败: {e}"))?;
+        read_json(&bytes).map_err(|e| format!("解析备份失败: {e}"))?;
     match backup.version {
         1 | BACKUP_FORMAT_VERSION => {}
         0 => {
@@ -1037,7 +1037,7 @@ pub fn import_from_folder(
         let sbytes = read_capped(&settings_path, "设置备份")?;
         check_json_nesting(&sbytes)?;
         Some(
-            serde_json::from_slice(&sbytes)
+            read_json(&sbytes)
                 .map_err(|e| format!("解析设置备份失败，已取消导入（当前配置未改动）: {e}"))?,
         )
     } else {
@@ -1096,6 +1096,15 @@ pub fn import_from_folder(
         ));
     }
     Ok(summary)
+}
+
+/// 读写配置都从这里走，先过一道 `Value`：同一套结构只编译一份，程序小不少。
+pub fn read_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_value(serde_json::from_slice(bytes)?)
+}
+
+pub fn write_json<T: serde::Serialize>(v: &T) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(&serde_json::to_value(v)?)
 }
 
 #[cfg(test)]

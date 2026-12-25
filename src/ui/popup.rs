@@ -781,6 +781,7 @@ mod tests {
             rest_s: 0,
             pause: false,
             folded: false,
+            draft: false,
         }
     }
 

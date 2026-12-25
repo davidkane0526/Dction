@@ -467,6 +467,7 @@ mod native_static {
         pub fn dction_clear_glass_style(hwnd: usize) -> i32;
         pub fn dction_material_ready(hwnd: usize) -> i32;
         pub fn dction_material_host(hwnd: usize) -> usize;
+        pub fn dction_material_trim();
     }
 }
 
@@ -613,6 +614,14 @@ pub fn native_host(_hwnd: usize) -> usize {
     return unsafe { native_static::dction_material_host(_hwnd) };
     #[cfg(not(all(windows, has_dkmaterial_static)))]
     0
+}
+
+/// 归还玻璃贴图占用的内存。旧贴图不会自己释放，改大小和收起之后要催一次。
+pub fn native_trim() {
+    #[cfg(all(windows, has_dkmaterial_static))]
+    unsafe {
+        native_static::dction_material_trim()
+    };
 }
 
 /// 挂载失败后先重试几次再回退：开机或系统繁忙时 DWM 可能暂时拒绝。

@@ -6,8 +6,14 @@
 use std::ptr::{null, null_mut};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
@@ -21,7 +27,7 @@ pub const SCHEME: &str = "dction";
 pub const MAIN_CLASS: &str = "DctionMain";
 /// `COPYDATASTRUCT::dwData`，认出是自己人发的。
 const MAGIC: usize = 0x4443_544E;
-const MAX_LEN: usize = 64 * 1024;
+const MAX_LEN: usize = 1024 * 1024;
 const TIMEOUT_MS: u32 = 5_000;
 /// 答复加上这个数，好与“没人处理”（返回 0）分开。
 const REPLY: isize = 100;
@@ -32,6 +38,20 @@ pub enum Call {
     Run(String),
     Set(String, String),
     Pause(bool),
+    /// AI 助手的要求，回答写进这个名字的共享内存。
+    Ai(AiCall, String),
+}
+
+/// AI 助手能让正在运行的 Dction 做的事。没有“启用”：只有用户能打开动作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiCall {
+    /// 只问开关打开了没有
+    Hello,
+    List,
+    Get(u64),
+    Create(serde_json::Value),
+    Update(u64, serde_json::Value),
+    Run(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +214,113 @@ pub unsafe fn receive(lp: LPARAM) -> Option<Request> {
     serde_json::from_slice(std::slice::from_raw_parts(data.lpData as *const u8, len)).ok()
 }
 
+// ---------------------------------------------------------------- 带文字的回答
+
+const BOX_PREFIX: &str = "Local\\Dction-ai-";
+const BOX_LEN: usize = 4 * 1024 * 1024;
+
+/// 一块共享内存：前 4 个字节是长度，后面是 JSON。
+struct ReplyBox {
+    handle: HANDLE,
+    view: *mut u8,
+}
+
+impl Drop for ReplyBox {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.view.is_null() {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view.cast() });
+            }
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+impl ReplyBox {
+    fn view(handle: HANDLE) -> Option<Self> {
+        if handle.is_null() {
+            return None;
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, BOX_LEN) };
+        let me = Self { handle, view: view.Value.cast() };
+        (!me.view.is_null()).then_some(me)
+    }
+
+    /// 提问的一方建好，等对方来写。
+    fn new() -> Option<(Self, String)> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_nanos());
+        let name = format!("{BOX_PREFIX}{}-{now:x}-{n}", std::process::id());
+        unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                null(),
+                PAGE_READWRITE,
+                0,
+                BOX_LEN as u32,
+                wide(&name).as_ptr(),
+            );
+            if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return None;
+            }
+            Self::view(h).map(|b| (b, name))
+        }
+    }
+
+    /// 只认我们自己起的名字。
+    fn open(name: &str) -> Option<Self> {
+        name.starts_with(BOX_PREFIX).then_some(())?;
+        Self::view(unsafe {
+            OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, 0, wide(name).as_ptr())
+        })
+    }
+
+    fn write(&self, v: &[u8]) -> bool {
+        let fits = !v.is_empty() && v.len() <= BOX_LEN - 4;
+        if fits {
+            unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), self.view.add(4), v.len());
+                self.view.cast::<u32>().write_unaligned(v.len() as u32);
+            }
+        }
+        fits
+    }
+
+    fn read(&self) -> Option<Vec<u8>> {
+        let n = unsafe { self.view.cast::<u32>().read_unaligned() } as usize;
+        (1..=BOX_LEN - 4)
+            .contains(&n)
+            .then(|| unsafe { std::slice::from_raw_parts(self.view.add(4), n) }.to_vec())
+    }
+}
+
+/// 把 AI 助手的要求交给正在运行的 Dction，等它的回答。
+pub fn ask_ai(call: AiCall) -> Result<serde_json::Value, String> {
+    let (answer, name) = ReplyBox::new().ok_or("could not prepare the request")?;
+    let r = Request { call: Call::Ai(call, name), web: false };
+    match send(&r) {
+        Reply::Done => {}
+        Reply::NotRunning => return Err("Dction is not running. Ask the user to start it.".into()),
+        _ => return Err("Dction did not answer. It may be busy, older than this file, or running as administrator while the AI app is not.".into()),
+    }
+    let text = answer.read().ok_or("Dction gave no answer")?;
+    serde_json::from_slice(&text).map_err(|e| e.to_string())?
+}
+
+/// 写下回答；写不进去时对方会当作没有答复。
+pub fn reply_ai(name: &str, answer: &Result<serde_json::Value, String>) -> Reply {
+    let long = || serde_json::to_vec(&Err::<(), _>("the answer is too long")).unwrap_or_default();
+    let text = serde_json::to_vec(answer).unwrap_or_default();
+    match ReplyBox::open(name) {
+        Some(b) if b.write(&text) || b.write(&long()) => Reply::Done,
+        _ => Reply::Failed,
+    }
+}
+
 // ---------------------------------------------------------------- 登记网址
 
 fn set_text(path: &str, name: &str, value: &str) -> Result<(), String> {
@@ -322,6 +449,24 @@ mod tests {
         assert_eq!(unsafe { receive(lp(&data)) }, Some(r));
         data.dwData = 1;
         assert_eq!(unsafe { receive(lp(&data)) }, None);
+    }
+
+    #[test]
+    fn answers_come_back_through_the_box() {
+        let (b, name) = ReplyBox::new().unwrap();
+        assert_eq!(b.read(), None);
+        let text = Ok(serde_json::json!({ "名字": "x".repeat(200_000) }));
+        assert_eq!(reply_ai(&name, &text), Reply::Done);
+        let back: Result<serde_json::Value, String> = serde_json::from_slice(&b.read().unwrap()).unwrap();
+        assert_eq!(back, text);
+        // 太长时换成一句说明，不是什么也没有
+        let huge = Ok(serde_json::Value::String("x".repeat(BOX_LEN)));
+        assert_eq!(reply_ai(&name, &huge), Reply::Done);
+        let back: Result<serde_json::Value, String> = serde_json::from_slice(&b.read().unwrap()).unwrap();
+        assert!(back.is_err());
+        drop(b);
+        assert_eq!(reply_ai(&name, &text), Reply::Failed, "对方已经走了");
+        assert_eq!(reply_ai("Local\\别人的", &text), Reply::Failed);
     }
 
     #[test]

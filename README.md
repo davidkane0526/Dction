@@ -17,6 +17,11 @@
   ```
 
   退出码：0 成功，1 失败，3 没在运行，4 找不到动作，5 已暂停，6 不允许。在选项里打开后，还能用 `dction://run/动作名称` 网址触发选了“外部调用”的动作。
+- **AI 助手（MCP）**：在“选项 → AI 助手”里打开后，支持 MCP 的 AI 软件可以通过 `dction.exe --mcp` 查看窗口控件、编写和修改动作。默认关闭；AI 写的动作要你启用才会执行，保密内容只给名称。
+
+  ```powershell
+  claude mcp add --scope user dction -- "C:\路径\dction.exe" --mcp
+  ```
 - **DKMaterial v1.3.3 材质引擎**：通过 Git 子模块静态接入 `davidkane0526/DKMaterial`（`v1.3.3`），支持桌面亚克力（推荐，支持 1.3 玻璃样式与厚度调节）、持久亚克力、光学液态玻璃、Mica、Mica Alt、Aero 毛玻璃与纯色模式；系统不支持时自动降级。
 - **内置更新通道**：基于 WinHTTP 直连 GitHub Releases（`davidkane0526/Dction`），支持启动静默检查、手动检查、强制 SHA-256 校验、断点/异常回滚与一键替换重启。
 - **配置兼容与迁移**：

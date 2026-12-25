@@ -41,7 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::access::{self, Host};
 use super::app::{App, Cmd, Pick, Wake, CAPTION_H, CAPTION_W, TITLEBAR_H};
 use super::gfx::Gfx;
-use super::material::{native_host, MaterialKind, MaterialSession};
+use super::material::{native_host, native_trim, MaterialKind, MaterialSession};
 use super::platform::{round_window_corners, trim_working_set, MAIN_WINDOW_TITLE};
 use super::state::UiStateFile;
 use super::theme::{set_motion_enabled, system_animations_enabled, Palette};
@@ -63,6 +63,7 @@ const WM_REMOTE: u32 = WM_APP + 4;
 const TIMER: usize = 1;
 /// 桌面上的窗口次序变过，稍后检查玻璃还在不在背后。
 const HEAL_TIMER: usize = 2;
+const TRIM_TIMER: usize = 102;
 const HEAL_DELAY: u32 = 10;
 /// 重新挂载材质的最短间隔，一直失败时不至于反复闪。
 const REATTACH_GAP: Duration = Duration::from_secs(3);
@@ -533,6 +534,9 @@ impl Win {
         if self.synced != size {
             self.synced = size;
             self.session.sync();
+            native_trim();
+            // 合成器放掉旧贴图要晚一步，停手后再清一次
+            unsafe { SetTimer(self.hwnd, TRIM_TIMER, 400, None) };
         }
         self.heal();
         if self.app.prefs != prefs {
@@ -1063,6 +1067,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_COPYDATA => {
             let Some(r) = remote::receive(lp) else { return 0 };
+            if let (remote::Call::Ai(call, to), false) = (&r.call, r.web) {
+                let Some(out) = with(|w| w.app.ai(call.clone())) else { return 0 };
+                invalidate(hwnd);
+                return remote::reply_ai(to, &out).to_result();
+            }
             return match with(|w| w.app.engine.call(&r)) {
                 Some(reply) => reply.to_result(),
                 None => 0,
@@ -1093,6 +1102,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     perform(work);
                 }
             }
+            return 0;
+        }
+        WM_TIMER if wp == TRIM_TIMER => {
+            KillTimer(hwnd, TRIM_TIMER);
+            native_trim();
             return 0;
         }
         WM_TIMER if wp == HEAL_TIMER => {
@@ -1131,13 +1145,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             frame();
             invalidate(hwnd);
         }
-        // 此时窗口还没真正消失，等它隐藏之后再拆材质
-        WM_SHOWWINDOW if lp == 0 => {
+        // `WM_SHOWWINDOW` 来得太早：由别的程序隐藏时，窗口那时还看得见，会漏掉释放
+        WM_WINDOWPOSCHANGED if (*(lp as *const WINDOWPOS)).flags & SWP_HIDEWINDOW != 0 => {
             PostMessageW(hwnd, WM_HIDDEN, 0, 0);
         }
         WM_HIDDEN => {
             if IsWindowVisible(hwnd) == 0 {
                 with(Win::release);
+                native_trim();
                 trim_working_set();
             }
             return 0;

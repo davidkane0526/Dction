@@ -76,8 +76,45 @@ Filename: "{app}\dction.exe"; Description: "{cm:RunApp}"; Flags: nowait postinst
 Type: files; Name: "{app}\dction.new.exe"
 Type: files; Name: "{app}\dction.update.ps1"
 Type: files; Name: "{app}\dction.exe.old.exe"
+Type: files; Name: "{app}\dction.exe.*.old.exe"
 
 [Code]
+// AI 助手开着的 dction.exe --mcp 会占住旧程序：运行中的文件不能覆盖，但可以改名。
+// 改名后的文件由 Dction 下次启动时清掉；安装没做成就改回来。
+var
+  Aside: String;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  I: Integer;
+begin
+  Result := '';
+  Exe := ExpandConstant('{app}\dction.exe');
+  if not FileExists(Exe) then
+    Exit;
+  for I := 1 to 20 do
+  begin
+    Aside := Exe + '.' + IntToStr(I) + '.old.exe';
+    if (not FileExists(Aside)) and RenameFile(Exe, Aside) then
+      Exit;
+  end;
+  Aside := '';
+end;
+
+procedure DeinitializeSetup();
+var
+  Exe: String;
+begin
+  if Aside = '' then
+    Exit;
+  Exe := ExpandConstant('{app}\dction.exe');
+  if FileExists(Exe) then
+    DeleteFile(Aside)
+  else
+    RenameFile(Aside, Exe);
+end;
+
 // 开机启动项由程序自己写入；只在它指向本次安装目录时才清除，不影响单文件版。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var

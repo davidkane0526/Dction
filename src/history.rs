@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::logs;
 use crate::model::{ActionNode, AppConfig, AppOptions};
-use crate::storage::{check_json_nesting, read_capped, write_atomic};
+use crate::storage::{check_json_nesting, read_capped, read_json, write_atomic};
 
 /// 自动记的最多这么多份，隔这么久才记下一份。
 const MAX_AUTO: usize = 60;
@@ -113,7 +113,7 @@ fn write(
         note: note.unwrap_or_default().to_owned(),
         config,
     };
-    let json = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
+    let json = serde_json::to_value(&saved).and_then(|v| serde_json::to_vec(&v)).map_err(|e| e.to_string())?;
     let tail = if note.is_some() { KEPT } else { "" };
     let file = to.join(format!("{}{tail}.json", at.format(STAMP)));
     write_atomic(&file, &json)
@@ -167,7 +167,7 @@ pub fn remove(v: &Version) -> Result<(), String> {
 fn read(file: &Path) -> Result<Saved, String> {
     let bytes = read_capped(file, "历史版本")?;
     check_json_nesting(&bytes)?;
-    let mut s: Saved = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut s: Saved = read_json(&bytes).map_err(|e| e.to_string())?;
     s.config.check_tree_limits()?;
     s.config.validate_and_clamp();
     Ok(s)
@@ -258,7 +258,7 @@ impl Changes {
 }
 
 fn text<T: Serialize>(v: &T) -> String {
-    serde_json::to_string(v).unwrap_or_default()
+    serde_json::to_value(v).unwrap_or_default().to_string()
 }
 
 fn flat(c: &AppConfig) -> BTreeMap<u64, &ActionNode> {

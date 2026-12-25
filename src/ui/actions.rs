@@ -58,7 +58,7 @@ pub struct ActionsState {
     /// 复制或剪切下来的步骤，可以粘贴到别的触发器。
     pub step_clip: Vec<ActionStep>,
     /// 选中项刚由键盘移动，列表要跟过去。
-    reveal: bool,
+    pub(super) reveal: bool,
     /// 打开着的右键菜单里每一项对应的命令。
     menu: Vec<Option<Act>>,
 }
@@ -955,6 +955,7 @@ impl App {
             rest_s: 0,
             pause: false,
             folded: false,
+            draft: false,
         };
         self.place(
             parent,
@@ -1017,6 +1018,7 @@ impl App {
             rest_s: 0,
             pause: false,
             folded: false,
+            draft: false,
         });
         let t = tr(
             self.zh(),
@@ -1248,12 +1250,19 @@ impl Rows<'_> {
                 false => format!("{n} steps · {sub}"),
             };
         }
+        if node.draft {
+            sub = format!("{} · {sub}", tr(zh, "AI 写的，待确认", "By AI, review"));
+        }
         let missing = matches!(node.condition.scope, ExceptionScope::Exception(_))
             && self.cfg.app_of(node).is_none();
         if self.searching || missing {
             sub += &format!(" · {}", self.cfg.exception_name(&node.condition.scope, zh));
         }
-        let c = if missing { pal.danger } else { pal.text_hint };
+        let c = match (missing, node.draft) {
+            (true, _) => pal.danger,
+            (_, true) => pal.accent,
+            _ => pal.text_hint,
+        };
         ui.text(pos2(x, cy + 10.0), &sub, font(12.0), c, w);
     }
 

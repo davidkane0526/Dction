@@ -175,6 +175,7 @@ impl Editor {
             rest_s: 0,
             pause: false,
             folded: false,
+            draft: false,
         };
         Self {
             is_new: true,

@@ -228,7 +228,7 @@ pub fn ui_state_path() -> PathBuf {
 pub fn load_ui_state() -> UiStateFile {
     let path = ui_state_path();
     if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(state) = serde_json::from_slice::<UiStateFile>(&bytes) {
+        if let Ok(state) = crate::storage::read_json::<UiStateFile>(&bytes) {
             return state;
         }
     }

@@ -56,6 +56,11 @@ fn about(i: usize, zh: bool) -> (&'static str, &'static str) {
     }
 }
 
+/// 给 AI 助手看的一句话说明。
+pub fn kind_note(i: usize) -> &'static str {
+    about(i, false).0
+}
+
 /// 选中的是一种类型，还是已经填好的动作。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Choice {

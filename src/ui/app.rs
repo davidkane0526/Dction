@@ -617,6 +617,12 @@ impl App {
     pub fn persist_and_sync(&mut self) -> bool {
         self.version += 1;
         self.edit_at = None;
+        // 用户打开了，就是看过了
+        for p in &mut self.config.profiles {
+            for n in &mut p.items {
+                n.each_mut(&mut |n| n.draft &= !n.enabled);
+            }
+        }
         self.engine.sync_config(&self.config);
         self.apply_snap();
         // 测试不碰用户的配置文件
@@ -683,7 +689,7 @@ impl App {
             ..self.state.clone()
         };
         if std::fs::create_dir_all(storage::config_dir()).is_ok() {
-            if let Ok(json) = serde_json::to_string_pretty(&state) {
+            if let Ok(json) = storage::write_json(&state) {
                 let _ = std::fs::write(ui_state_path(), json);
             }
         }
@@ -1222,7 +1228,7 @@ impl App {
         }
     }
 
-    fn modal(&self) -> bool {
+    pub(super) fn modal(&self) -> bool {
         self.editor.is_some() || self.dialog.is_some() || self.confirm.is_some()
     }
 
@@ -1759,6 +1765,183 @@ mod tests {
         a.save_action(ed);
         assert!(a.editor.is_none());
         assert!(ids(&a).contains(&999));
+    }
+
+    fn ai_app() -> App {
+        let mut a = app("actions");
+        a.config.options.allow_ai = true;
+        a
+    }
+
+    #[test]
+    fn ai_needs_the_switch() {
+        use crate::remote::AiCall;
+        let mut a = app("actions");
+        let before = a.config.clone();
+        for c in [AiCall::Hello, AiCall::List, AiCall::Get(13), AiCall::Run(13)] {
+            assert!(a.ai(c).unwrap_err().contains("AI access is off"));
+        }
+        let v = serde_json::json!({ "name": "x", "steps": [{ "type": "TypeText", "text": "a" }] });
+        assert!(a.ai(AiCall::Create(v)).is_err());
+        assert_eq!(a.config.profiles, before.profiles);
+    }
+
+    #[test]
+    fn ai_work_waits_for_the_user() {
+        use crate::remote::AiCall;
+        use serde_json::json;
+        let mut a = ai_app();
+        let out = a.ai(AiCall::Create(json!({
+            "name": "保存并提醒",
+            "trigger": { "keys": "Ctrl+Alt+S" },
+            "app": "notepad.exe",
+            "steps": [
+                { "type": "Group", "name": "保存" },
+                { "type": "KeyCombination", "keys": "Ctrl+S" },
+                { "type": "End" },
+                { "type": "TypeText", "text": "好了", "delay_ms": 200 },
+            ],
+        }))).unwrap();
+        let i = out["saved"]["id"].as_u64().unwrap();
+        let n = find_node(&a.config.active_profile().items, i).unwrap().clone();
+        assert!(!n.enabled && n.draft && n.extra.len() == 3);
+        assert_eq!(a.actions.selected, Some(i));
+        assert_eq!(a.config.app_of(&n).map(|r| r != 50), Some(true), "另建了记事本的规则");
+        assert!(a.ai(AiCall::Run(i)).unwrap_err().contains("off"), "没启用就不能执行");
+        // 读出来的能原样写回去
+        let got = a.ai(AiCall::Get(i)).unwrap();
+        let steps = got["steps"].clone();
+        a.ai(AiCall::Update(i, json!({ "steps": steps, "trigger": got["trigger"] }))).unwrap();
+        let again = find_node(&a.config.active_profile().items, i).unwrap();
+        assert_eq!((&again.kind, &again.extra, &again.trigger), (&n.kind, &n.extra, &n.trigger));
+
+        // 用户启用之后标记去掉；AI 再改，又要重新确认
+        a.act(Act::SetEnabled(i, true));
+        assert!(!find_node(&a.config.active_profile().items, i).unwrap().draft);
+        let rules = a.config.exceptions.len();
+        a.ai(AiCall::Update(i, json!({ "name": "改名", "app": "NOTEPAD.exe" }))).unwrap();
+        let n = find_node(&a.config.active_profile().items, i).unwrap();
+        assert!(!n.enabled && n.draft && n.name == "改名");
+        assert_eq!(a.config.exceptions.len(), rules, "同一个程序不重复建规则");
+        a.undo();
+        assert!(find_node(&a.config.active_profile().items, i).unwrap().enabled, "能撤销");
+    }
+
+    #[test]
+    fn bad_ai_requests_change_nothing() {
+        use crate::remote::AiCall;
+        use serde_json::json;
+        let mut a = ai_app();
+        let before = a.config.clone();
+        let step = json!([{ "type": "TypeText", "text": "a" }]);
+        for v in [
+            json!({ "steps": step }),
+            json!({ "name": "x" }),
+            json!({ "name": "", "steps": step }),
+            json!({ "name": "x", "steps": step, "enabled": true }),
+            json!({ "name": "x", "steps": step, "app": "C:\\*" }),
+            json!({ "name": "x", "steps": [{ "type": "ClickElement" }] }),
+            json!({ "name": "x", "steps": step, "trigger": { "keys": "Ctrl+Nope" } }),
+        ] {
+            assert!(a.ai(AiCall::Create(v.clone())).is_err(), "{v}");
+        }
+        assert!(a.ai(AiCall::Update(999, json!({ "name": "x" }))).is_err());
+        assert!(a.ai(AiCall::Update(10, json!({ "steps": step }))).is_err(), "菜单只能用户改");
+        let same = |c: &AppConfig| serde_json::to_string(c).unwrap();
+        assert_eq!(same(&a.config), same(&before));
+        a.confirm = Some(Confirm::DeleteAll);
+        let ok = json!({ "name": "x", "steps": step });
+        assert!(a.ai(AiCall::Create(ok.clone())).unwrap_err().contains("dialog"));
+        a.confirm = None;
+        // 没写触发键也行，由用户来定
+        let out = a.ai(AiCall::Create(ok)).unwrap();
+        assert!(out["notes"][0].as_str().unwrap().contains("No trigger"));
+    }
+
+    /// 真的启动 `dction --mcp`，经管道和隐藏窗口走完一遍。要用 `DCTION_EXE` 指明程序。
+    #[test]
+    #[ignore = "要先编译好程序"]
+    fn mcp_live() {
+        use crate::remote;
+        use std::io::{BufRead, BufReader, Write};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        thread_local!(static APP: std::cell::RefCell<Option<App>> = const { std::cell::RefCell::new(None) });
+        unsafe extern "system" fn proc(h: isize, m: u32, w: usize, l: isize) -> isize {
+            if m != WM_COPYDATA {
+                return DefWindowProcW(h as _, m, w, l);
+            }
+            let Some(r) = remote::receive(l) else { return 0 };
+            let remote::Call::Ai(c, to) = r.call else { return 0 };
+            let out = APP.with(|a| a.borrow_mut().as_mut().unwrap().ai(c));
+            remote::reply_ai(&to, &out).to_result()
+        }
+        let exe = std::env::var("DCTION_EXE").unwrap();
+        let class = format!("DctionAiTest{}", std::process::id());
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        APP.with(|a| *a.borrow_mut() = Some(ai_app()));
+        unsafe {
+            let name = wide(&class);
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(std::mem::transmute::<*const (), unsafe extern "system" fn(_, _, _, _) -> _>(proc as *const ()));
+            wc.lpszClassName = name.as_ptr();
+            RegisterClassW(&wc);
+            let nil = std::ptr::null_mut();
+            let h = CreateWindowExW(0, name.as_ptr(), wide("Dction").as_ptr(), 0, 0, 0, 0, 0, nil, nil, nil, std::ptr::null());
+            assert!(!h.is_null());
+        }
+        let talk = std::thread::spawn(move || {
+            let mut p = std::process::Command::new(exe)
+                .arg("--mcp")
+                .env("DCTION_CLASS", class)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut to = p.stdin.take().unwrap();
+            let mut from = BufReader::new(p.stdout.take().unwrap()).lines();
+            let mut say = |method: &str, params: serde_json::Value| {
+                let m = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+                writeln!(to, "{m}").unwrap();
+                let v: serde_json::Value = serde_json::from_str(&from.next().unwrap().unwrap()).unwrap();
+                v["result"].clone()
+            };
+            let mut use_tool = |name: &str, args: serde_json::Value| {
+                let r = say("tools/call", serde_json::json!({ "name": name, "arguments": args }));
+                (r["isError"] == true, r["content"][0]["text"].as_str().unwrap().to_owned())
+            };
+            let guide = use_tool("describe_steps", serde_json::json!({}));
+            let made = use_tool("create_trigger", serde_json::json!({
+                "name": "测试", "steps": [{ "type": "TypeText", "text": "中文" }] }));
+            let list = use_tool("list_triggers", serde_json::json!({}));
+            let windows = use_tool("list_windows", serde_json::json!({}));
+            // 找一个开着的窗口数一数控件，只看数量
+            let all: serde_json::Value = serde_json::from_str(&windows.1).unwrap();
+            let mut counts = Vec::new();
+            for w in all.as_array().unwrap().iter().take(4) {
+                let t = std::time::Instant::now();
+                let (bad, s) = use_tool("list_controls", w.clone());
+                let v: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
+                counts.push((bad, v["controls"].as_array().map(|c| c.len()), t.elapsed()));
+            }
+            drop(use_tool);
+            drop(say);
+            drop(to);
+            assert!(p.wait().unwrap().success());
+            (guide, made, list, all.as_array().unwrap().len(), counts)
+        });
+        while !talk.is_finished() {
+            unsafe {
+                let mut m = std::mem::zeroed();
+                while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (guide, made, list, windows, counts) = talk.join().unwrap();
+        println!("说明 {} 字节，窗口 {windows} 个，控件 {counts:?}", guide.1.len());
+        assert!(!guide.0 && !made.0 && !list.0, "{made:?}");
+        assert!(list.1.contains("测试") && list.1.contains("waiting_for_user"));
     }
 
     #[test]

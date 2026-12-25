@@ -193,6 +193,11 @@ fn is_token_continuation(c: char) -> bool {
 
 /// 在 `rest` 开头尝试匹配一个令牌，返回 (令牌字节长度, 种类)。
 /// 多个候选命中时取最长者；命中还须通过令牌边界检查。
+#[cfg(test)]
+pub fn known(token: &str) -> bool {
+    match_token(token).is_some_and(|(n, _)| n == token.len())
+}
+
 fn match_token(rest: &str) -> Option<(usize, &'static TokenKind)> {
     if !rest.starts_with("%km_") {
         return None;

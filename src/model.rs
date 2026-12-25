@@ -1497,16 +1497,22 @@ pub enum ActionKind {
 mod kind_format {
     use super::ActionKind;
     use serde::ser::SerializeStruct;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{de, ser, Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+
+    // 先过一道 `Value`：动作种类很多，每条读写路径各编译一份会让程序大上一截
+    fn value<E: ser::Error>(kind: &ActionKind) -> Result<Value, E> {
+        serde_json::to_value(kind).map_err(E::custom)
+    }
 
     pub fn serialize<S: Serializer>(kind: &ActionKind, s: S) -> Result<S::Ok, S::Error> {
         let new = kind.is_new();
         let mut out = s.serialize_struct("Kind", 1 + usize::from(new))?;
         if new {
-            out.serialize_field("kind", &ActionKind::default())?;
-            out.serialize_field("more", kind)?;
+            out.serialize_field("kind", &value(&ActionKind::default())?)?;
+            out.serialize_field("more", &value(kind)?)?;
         } else {
-            out.serialize_field("kind", kind)?;
+            out.serialize_field("kind", &value(kind)?)?;
         }
         out.end()
     }
@@ -1515,12 +1521,15 @@ mod kind_format {
         #[derive(Deserialize)]
         struct Both {
             #[serde(default)]
-            kind: ActionKind,
+            kind: Option<Value>,
             #[serde(default)]
-            more: Option<ActionKind>,
+            more: Option<Value>,
         }
         let both = Both::deserialize(d)?;
-        Ok(both.more.unwrap_or(both.kind))
+        match both.more.or(both.kind) {
+            Some(v) => serde_json::from_value(v).map_err(de::Error::custom),
+            None => Ok(ActionKind::default()),
+        }
     }
 }
 
@@ -2286,6 +2295,9 @@ pub struct ActionNode {
     pub pause: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub folded: bool,
+    /// AI 助手写的，用户还没看过；启用后就不算了
+    #[serde(skip_serializing_if = "is_false")]
+    pub draft: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2313,6 +2325,7 @@ impl Default for ActionNode {
             rest_s: 0,
             pause: false,
             folded: false,
+            draft: false,
         }
     }
 }
@@ -2400,6 +2413,8 @@ pub struct AppOptions {
     pub snap: SnapOptions,
     /// 允许用 dction:// 网址触发
     pub allow_links: bool,
+    /// 允许 AI 助手经 `--mcp` 查看和编排动作
+    pub allow_ai: bool,
     /// 动作没做成而停下时，在屏幕右下角提示
     pub tell_failures: bool,
 }
@@ -2421,6 +2436,7 @@ impl Default for AppOptions {
             export_clipboard: false,
             snap: SnapOptions::default(),
             allow_links: false,
+            allow_ai: false,
             tell_failures: true,
         }
     }
@@ -3090,6 +3106,7 @@ impl AppConfig {
                         rest_s: 0,
                         pause: false,
                         folded: false,
+                        draft: false,
                     },
                     ActionNode {
                         id: 3,
@@ -3108,6 +3125,7 @@ impl AppConfig {
                         rest_s: 0,
                         pause: false,
                         folded: false,
+                        draft: false,
                     },
                     ActionNode {
                         id: 4,
@@ -3123,6 +3141,7 @@ impl AppConfig {
                         rest_s: 0,
                         pause: false,
                         folded: false,
+                        draft: false,
                     },
                     ActionNode {
                         id: 5,
@@ -3156,12 +3175,14 @@ impl AppConfig {
                         rest_s: 0,
                         pause: false,
                         folded: false,
+                        draft: false,
                     },
                 ],
                 extra: Vec::new(),
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             },
             ActionNode {
                 id: 6,
@@ -3192,6 +3213,7 @@ impl AppConfig {
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             },
             ActionNode {
                 id: 7,
@@ -3217,6 +3239,7 @@ impl AppConfig {
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             },
             ActionNode {
                 id: 8,
@@ -3243,6 +3266,7 @@ impl AppConfig {
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             },
             ActionNode {
                 id: 9,
@@ -3268,6 +3292,7 @@ impl AppConfig {
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             },
             ActionNode {
                 id: 10,
@@ -3289,6 +3314,7 @@ impl AppConfig {
                 rest_s: 0,
                 pause: false,
                 folded: false,
+                draft: false,
             },
         ];
 

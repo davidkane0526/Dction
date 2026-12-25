@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("Dction 只支持 Windows");
 
+mod ai;
 mod ask;
 mod element;
 mod flow;
@@ -11,6 +12,7 @@ mod history;
 mod keys;
 mod legacy_import;
 mod logs;
+mod mcp;
 mod model;
 mod ocr;
 mod picker;
@@ -73,7 +75,7 @@ const PAGES: &[&str] = &[
 
 fn print_usage() {
     eprintln!(
-        "Dction\n\nUsage: dction [--screenshot <file.png>] [--open-dialog <name>] [--page <name>] [--theme <light|dark>] [--preview] [--updated]\n       dction --run <action> | --set <name>=<value> | --pause | --resume\n\nOptions:\n  --run <action>            Run an enabled action by name or #id in the running Dction\n  --set <name>=<value>      Set a variable\n  --pause, --resume         Pause or resume triggers\n                            Exit codes: 0 ok, 1 failed, 3 not running, 4 not found,\n                            5 paused, 6 not allowed\n  --screenshot <file.png>   Render the main window, save a PNG screenshot and exit\n                            (exit code 1 on failure)\n  --open-dialog <name>      Open a dialog at startup: {}\n  --page <name>             Open a sidebar page at startup: {}\n  --theme <light|dark>      Override the theme for this run\n  --preview                 Open the window without hooks, tray icon, updates\n                            or the single-instance lock (UI development)\n  --updated                 Show post-update confirmation toast\n  --help                    Show this help",
+        "Dction\n\nUsage: dction [--screenshot <file.png>] [--open-dialog <name>] [--page <name>] [--theme <light|dark>] [--preview] [--updated]\n       dction --run <action> | --set <name>=<value> | --pause | --resume\n       dction --mcp\n\nOptions:\n  --run <action>            Run an enabled action by name or #id in the running Dction\n  --set <name>=<value>      Set a variable\n  --pause, --resume         Pause or resume triggers\n                            Exit codes: 0 ok, 1 failed, 3 not running, 4 not found,\n                            5 paused, 6 not allowed\n  --mcp                     Serve AI assistants over MCP on stdin/stdout\n                            (off until allowed in Options)\n  --screenshot <file.png>   Render the main window, save a PNG screenshot and exit\n                            (exit code 1 on failure)\n  --open-dialog <name>      Open a dialog at startup: {}\n  --page <name>             Open a sidebar page at startup: {}\n  --theme <light|dark>      Override the theme for this run\n  --preview                 Open the window without hooks, tray icon, updates\n                            or the single-instance lock (UI development)\n  --updated                 Show post-update confirmation toast\n  --help                    Show this help",
         OPEN_DIALOGS.join(", "),
         PAGES.join(", ")
     );
@@ -203,6 +205,9 @@ fn validate_page(name: String) -> Result<String, String> {
 }
 
 fn main() {
+    if std::env::args().skip(1).eq(["--mcp"]) {
+        return mcp::serve();
+    }
     let cli = match parse_cli_args() {
         Ok(cli) => cli,
         Err(e) => {
