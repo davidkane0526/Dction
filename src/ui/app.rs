@@ -82,6 +82,7 @@ pub enum Pick {
     RuleFolder,
     TransferFile,
     TransferFolder,
+    FlowFile,
 }
 
 /// 等待确认的操作。
@@ -389,6 +390,7 @@ impl App {
                 self.dialog = Some(Dialog::Apps(AppPicker::open(None), AppSlot::Launch));
             }
             "import" => self.open_transfer(false),
+            "import-flow" => self.open_flow_import(),
             "export" => self.open_transfer(true),
             "kinds" => {
                 self.show_action_tab();
@@ -532,7 +534,7 @@ impl App {
                     st.add(entry, zh);
                 }
             }
-            Pick::TransferFile => self.picked_transfer(path, true),
+            Pick::TransferFile | Pick::FlowFile => self.picked_transfer(path, true),
             Pick::TransferFolder => self.picked_transfer(path, false),
         }
     }
@@ -2204,6 +2206,99 @@ mod tests {
         assert_eq!(ids(&a), [10, 13, 14]);
         a.undo();
         assert_eq!(ids(&a), [10, 14]);
+    }
+
+    #[test]
+    fn flow_files_add_triggers_that_wait_for_the_user() {
+        let file = std::env::temp_dir().join(format!("dction-flow-{}.dction", std::process::id()));
+        // 记事本另存的文件开头可能有 BOM
+        std::fs::write(&file, format!("\u{feff}{}", crate::ai::FILE_EXAMPLE)).unwrap();
+        let mut a = app("actions");
+        assert!(!a.config.options.allow_ai, "自己导入文件不用打开 AI 开关");
+        let before = ids(&a);
+        a.open_flow_import();
+        a.picked_transfer(file.display().to_string(), true);
+        let end = Instant::now() + Duration::from_secs(10);
+        while matches!(&a.dialog, Some(Dialog::Transfer(t)) if t.busy()) {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+            a.poll_transfer();
+        }
+        std::fs::remove_file(&file).unwrap();
+        let now = ids(&a);
+        assert_eq!(now[..before.len()], before[..], "原来的都在");
+        assert_eq!(now.len(), before.len() + 1);
+        let n = a.config.active_profile().items.last().unwrap().clone();
+        assert!(!n.enabled && n.draft && n.extra.len() == 1);
+        assert_eq!(a.actions.selected, Some(n.id));
+        a.undo();
+        assert_eq!(ids(&a), before);
+    }
+
+    #[test]
+    fn the_flow_import_dialog_fits_and_copies_the_guide() {
+        for (zh, names, copy, copied) in [
+            (true, ["Dction 备份", "流程文件", "从 Key Manager 迁移", "选择文件", "导入"], "复制写法说明", "已复制"),
+            (false, ["Dction backup", "Flow file", "Migrate from Key Manager", "Choose file", "Import"], "Copy the guide", "Copied"),
+        ] {
+            let (mut a, mut u) = (app("actions"), testing::ui());
+            a.config.language = if zh { UiLanguage::Chinese } else { UiLanguage::English };
+            a.open_flow_import();
+            let look = |a: &mut App, u: &mut Ui| {
+                let t = tree(a, u);
+                let mut at: Vec<(String, Rect)> = Vec::new();
+                for name in names.into_iter().chain([copy]) {
+                    let n = t.nodes.iter().rev().find(|n| n.name == name);
+                    let n = n.unwrap_or_else(|| panic!("没有 {name}"));
+                    assert_eq!(n.rect, n.full, "{name} 被挡住一截");
+                    at.push((name.into(), n.rect));
+                }
+                for (i, (x, p)) in at.iter().enumerate() {
+                    for (y, q) in &at[i + 1..] {
+                        let r = p.intersect(*q);
+                        assert!(r.width() <= 0.5 || r.height() <= 0.5, "{x} 和 {y} 叠在一起：{p:?} {q:?}");
+                    }
+                }
+                let all = at.iter().fold(at[0].1, |r, (_, p)| r.union(*p));
+                assert!(all.width() <= 560.0, "超出对话框：{all:?}");
+                println!("{at:?}");
+            };
+            look(&mut a, &mut u);
+            remote(&mut a, &mut u, Role::Button, copy, Remote::Press);
+            // 多了一行提示，别的不能被挤到
+            look(&mut a, &mut u);
+            let Some(Dialog::Transfer(st)) = &a.dialog else { panic!() };
+            assert!(st.said().is_some_and(|s| s.starts_with(copied)));
+        }
+    }
+
+    #[test]
+    fn a_wrong_flow_file_changes_nothing() {
+        use super::super::ai::add_flows;
+        let mut a = app("actions");
+        let before = a.config.clone();
+        let good = r#"{"name":"x","steps":[{"type":"TypeText","text":"a"}]}"#;
+        for (text, want) in [
+            ("{", "JSON"),
+            ("[]", "\"dction\""),
+            (r#"{"version":2,"profiles":[]}"#, "\"dction\""),
+            (r#"{"dction":2,"flows":[]}"#, "更新版本"),
+            (r#"{"dction":1,"flows":[]}"#, "没有流程"),
+            (r#"{"dction":1,"flows":[],"extra":1}"#, "extra"),
+            (r#"{"dction":1,"flows":[GOOD,{"name":"y"}]}"#, "flows[1]: steps is missing"),
+            (r#"{"dction":1,"flows":[GOOD,{"name":"y","steps":[{"type":"Nope"}]}]}"#, "flows[1]: steps[0]"),
+            (r#"{"dction":1,"flows":[{"name":"y","enabled":true,"steps":[{"type":"TypeText","text":"a"}]}]}"#, "enabled"),
+        ] {
+            let e = add_flows(&mut a.config, text.replace("GOOD", good).as_bytes(), true);
+            let e = e.err().expect(text);
+            assert!(e.contains(want), "{text}: {e}");
+            assert_eq!(a.config.profiles, before.profiles);
+        }
+        let two = format!(r#"{{"dction":1,"flows":[{good},{good}]}}"#);
+        let added = add_flows(&mut a.config, two.as_bytes(), true).unwrap();
+        assert!(added.count == 2 && added.has_notes, "没写触发方式要提醒");
+        let new = &a.config.active_profile().items[before.active_profile().items.len()..];
+        assert!(new.len() == 2 && new[0].id != new[1].id && new[0].id == added.first);
     }
 
     fn root(a: &App, i: usize) -> &ActionNode {

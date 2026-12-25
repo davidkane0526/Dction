@@ -884,6 +884,7 @@ fn pick(hwnd: HWND, p: Pick) {
         Pick::LaunchFile => d.pick_file(),
         Pick::RuleExe | Pick::AppFile(_) => d.add_filter("Executable", &["exe"]).pick_file(),
         Pick::TransferFile => d.add_filter("ATNSOFT Key Manager", &["kps", "dat"]).pick_file(),
+        Pick::FlowFile => d.add_filter("Dction", &["dction", "json"]).pick_file(),
         Pick::LaunchFolder | Pick::ShotFolder | Pick::RuleFolder | Pick::TransferFolder => d.pick_folder(),
     };
     if let Some(path) = path {

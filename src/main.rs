@@ -57,6 +57,7 @@ const OPEN_DIALOGS: &[&str] = &[
     "modifiers",
     "exception",
     "import",
+    "import-flow",
     "export",
     "apps",
     "choose-app",

@@ -22,6 +22,21 @@
   ```powershell
   claude mcp add --scope user dction -- "C:\路径\dction.exe" --mcp
   ```
+- **AI 流程文件（`.dction`）**：AI 不能直接连上 Dction 时，可以让它写成文件再导入。在“选项 → 更新与备份 → 导入 → 流程文件”里点“复制写法说明”发给 AI，导入后流程加到当前配置里，先停用，看过后再启用。最简单的一份：
+
+  ```json
+  {
+    "dction": 1,
+    "flows": [
+      {
+        "name": "保存",
+        "trigger": { "keys": "Ctrl+Alt+S" },
+        "app": "notepad.exe",
+        "steps": [{ "type": "KeyCombination", "keys": "Ctrl+S" }]
+      }
+    ]
+  }
+  ```
 - **DKMaterial v1.3.3 材质引擎**：通过 Git 子模块静态接入 `davidkane0526/DKMaterial`（`v1.3.3`），支持桌面亚克力（推荐，支持 1.3 玻璃样式与厚度调节）、持久亚克力、光学液态玻璃、Mica、Mica Alt、Aero 毛玻璃与纯色模式；系统不支持时自动降级。
 - **内置更新通道**：基于 WinHTTP 直连 GitHub Releases（`davidkane0526/Dction`），支持启动静默检查、手动检查、强制 SHA-256 校验、断点/异常回滚与一键替换重启。
 - **配置兼容与迁移**：

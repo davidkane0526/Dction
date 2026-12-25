@@ -1,6 +1,7 @@
 //! 导入与导出：后台线程执行，界面不冻结。与界面实现无关，两套界面共用。
 
-use crate::model::AppConfig;
+use super::tr;
+use crate::model::{AppConfig, UiLanguage};
 use crate::storage;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -8,6 +9,8 @@ use std::sync::mpsc::Receiver;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportMode {
     AppBackup,
+    /// AI 写的流程文件，加到现有的动作里
+    Flows,
     LegacyMigration,
 }
 
@@ -24,6 +27,8 @@ pub struct IoDone {
     pub status_kind: StatusKind,
     pub toast_summary: Option<String>,
     pub imported_cfg: Option<AppConfig>,
+    /// 新加的触发器，导入后选中它
+    pub select: Option<u64>,
 }
 
 fn legacy_severity_to_status(sev: crate::legacy_import::LegacyImportSeverity) -> StatusKind {
@@ -71,13 +76,52 @@ impl Job {
                     result: Ok(msg),
                     status_kind: StatusKind::Success,
                     imported_cfg: None,
+                    select: None,
                 },
                 Err(e) => IoDone {
                     result: Err(e),
                     status_kind: StatusKind::Error,
                     toast_summary: None,
                     imported_cfg: None,
+                    select: None,
                 },
+            }
+        } else if mode == ImportMode::Flows {
+            let zh = work_cfg.language == UiLanguage::Chinese;
+            let added = storage::read_capped(&path, tr(zh, "流程文件", "flow file"))
+                .and_then(|b| super::ai::add_flows(work_cfg, &b, zh));
+            match added {
+                Ok(a) => {
+                    let summary = if zh {
+                        format!("已加入 {} 个触发器，看过后再启用", a.count)
+                    } else {
+                        format!("Added {} trigger(s). Review, then turn on", a.count)
+                    };
+                    IoDone {
+                        status_kind: match a.has_notes {
+                            true => StatusKind::Warning,
+                            false => StatusKind::Success,
+                        },
+                        result: Ok(format!("{summary}\n{}", a.report)),
+                        toast_summary: Some(summary),
+                        imported_cfg: Some(work_cfg.clone()),
+                        select: Some(a.first),
+                    }
+                }
+                Err(e) => {
+                    let tip = tr(
+                        zh,
+                        "什么都没有导入。把这段话发给写文件的 AI，让它改好再试。",
+                        "Nothing was imported. Send this to the AI that wrote the file and try again.",
+                    );
+                    IoDone {
+                        result: Err(format!("{e}\n{tip}")),
+                        status_kind: StatusKind::Error,
+                        toast_summary: None,
+                        imported_cfg: None,
+                        select: None,
+                    }
+                }
             }
         } else if path.is_file() {
             match crate::legacy_import::import_legacy_file(work_cfg, &path) {
@@ -86,12 +130,14 @@ impl Job {
                     toast_summary: Some(outcome.summary),
                     result: Ok(outcome.report),
                     imported_cfg: Some(work_cfg.clone()),
+                    select: None,
                 },
                 Err(e) => IoDone {
                     result: Err(e),
                     status_kind: StatusKind::Error,
                     toast_summary: None,
                     imported_cfg: None,
+                    select: None,
                 },
             }
         } else {
@@ -106,12 +152,14 @@ impl Job {
                         toast_summary: Some(outcome.summary),
                         result: Ok(outcome.report),
                         imported_cfg: Some(work_cfg.clone()),
+                        select: None,
                     },
                     Err(e) => IoDone {
                         result: Err(e),
                         status_kind: StatusKind::Error,
                         toast_summary: None,
                         imported_cfg: None,
+                        select: None,
                     },
                 }
             } else {
@@ -121,12 +169,14 @@ impl Job {
                         toast_summary: Some(msg.clone()),
                         result: Ok(msg),
                         imported_cfg: Some(work_cfg.clone()),
+                        select: None,
                     },
                     Err(e) => IoDone {
                         result: Err(e),
                         status_kind: StatusKind::Error,
                         toast_summary: None,
                         imported_cfg: None,
+                        select: None,
                     },
                 }
             }

@@ -487,6 +487,47 @@ pub fn catalog() -> Value {
     json!({ "flow": FLOW, "text": TEXT, "targets": TARGET, "triggers": TRIGGER, "steps": steps })
 }
 
+// ---------------------------------------------------------------- 流程文件
+
+/// 流程文件开头 `dction` 一项的值；写法有不兼容的改动时加一。
+pub const FILE_VERSION: u64 = 1;
+
+/// 给 AI 看的例子；`tests` 保证它真的能导入。
+pub const FILE_EXAMPLE: &str = r#"{
+  "dction": 1,
+  "flows": [
+    {
+      "name": "Save and stamp",
+      "trigger": { "keys": "Ctrl+Alt+S" },
+      "app": "notepad.exe",
+      "steps": [
+        { "type": "KeyCombination", "keys": "Ctrl+S" },
+        { "type": "TypeText", "text": "%km_YYYY-%km_MM-%km_DD", "delay_ms": 200 }
+      ]
+    }
+  ]
+}"#;
+
+const FILE: &str = "Dction is a Windows automation app: a trigger (hotkey, mouse gesture, ...) runs a list of steps. Write what the user asks for as one Dction flow file: plain JSON in UTF-8, saved with the extension .dction. The user imports it in Dction under Options, Updates and backup, Import, Flow file. Imported flows are added to what is already there and stay off until the user turns them on.
+
+Each entry of \"flows\" takes:
+- name (required): short, in the user's language.
+- steps (required): list of steps, see the reference below.
+- trigger: see \"triggers\" below. Leave it out to let the user choose one.
+- app: only work while this program is in front, e.g. chrome.exe. Leave it out for every program.
+- cooldown_s: ignore repeats for this many seconds after a run.
+Any other field is an error, and one mistake rejects the whole file. If the user pastes an error from Dction, fix it and give them the whole file again.
+
+You cannot see the user's screen from here, so there is no list_controls or list_windows. Ask for the program, window title and button names you need instead of guessing them.";
+
+/// 一份能直接发给任何 AI 的说明，让它写出流程文件。
+pub fn file_guide() -> String {
+    format!(
+        "{FILE}\n\nExample:\n{FILE_EXAMPLE}\n\nReference:\n{}\n",
+        catalog()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

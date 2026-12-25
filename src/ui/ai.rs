@@ -1,6 +1,7 @@
 //! AI 助手经 MCP 提的要求，在主窗口这边执行。
 //!
 //! AI 写的动作一律停用，标成待确认，由用户打开；用户给了完全权限时它能自己启用、执行和删除。
+//! AI 写成文件（`.dction`）的流程也在这里加进来，同样停用。
 
 use serde_json::{json, Value};
 
@@ -14,6 +15,7 @@ use crate::model::{
     ActionNode, AppConfig, ExceptionEntry, ExceptionMode, ExceptionRule, ExceptionScope,
 };
 use crate::remote::{AiCall, Call, Reply, Request};
+use crate::storage;
 use crate::vault;
 
 const MAX_NAME: usize = 100;
@@ -86,28 +88,49 @@ fn fill(n: &mut ActionNode, cfg: &mut AppConfig, v: &Value) -> Result<(), String
     Ok(())
 }
 
+/// 一个新触发器，内容照 AI 写的填。
+fn new_node(cfg: &mut AppConfig, v: &Value) -> Result<ActionNode, String> {
+    for need in ["name", "steps"] {
+        if v.get(need).is_none() {
+            return Err(format!("{need} is missing"));
+        }
+    }
+    let mut n = ActionNode {
+        id: cfg.alloc_id(),
+        expanded: true,
+        ..Default::default()
+    };
+    fill(&mut n, cfg, v)?;
+    Ok(n)
+}
+
 /// 逐步检查，返回提醒。
-fn check(n: &ActionNode, cfg: &AppConfig, in_menu: bool) -> Result<Vec<String>, String> {
-    let mut notes = validate_action(n, cfg, in_menu || !n.trigger.is_set(), false)
+fn check(n: &ActionNode, cfg: &AppConfig, in_menu: bool, zh: bool) -> Result<Vec<String>, String> {
+    let mut notes = validate_action(n, cfg, in_menu || !n.trigger.is_set(), zh)
         .map_err(|e| format!("steps[0] or trigger: {e}"))?;
     for (i, s) in n.extra.iter().enumerate() {
         let one = ActionNode {
             kind: s.kind.clone(),
             ..Default::default()
         };
-        let more = validate_action(&one, cfg, true, false)
+        let more = validate_action(&one, cfg, true, zh)
             .map_err(|e| format!("steps[{}]: {e}", i + 1))?;
         notes.extend(more);
     }
     if !in_menu && !n.trigger.is_set() {
-        notes.push("No trigger yet: the user has to choose one in Dction.".into());
+        let t = tr(
+            zh,
+            "还没有触发方式，要自己选一个。",
+            "No trigger yet: the user has to choose one in Dction.",
+        );
+        notes.push(t.into());
     }
     // 停用着的不查冲突，这里提前告诉 AI
     let on = ActionNode {
         enabled: true,
         ..n.clone()
     };
-    for w in validate_action(&on, cfg, true, false).unwrap_or_default() {
+    for w in validate_action(&on, cfg, true, zh).unwrap_or_default() {
         if !notes.contains(&w) {
             notes.push(w);
         }
@@ -115,7 +138,92 @@ fn check(n: &ActionNode, cfg: &AppConfig, in_menu: bool) -> Result<Vec<String>, 
     Ok(notes)
 }
 
+/// 从流程文件里加进来的。
+pub struct Added {
+    /// 第一个的编号，导入后选中它。
+    pub first: u64,
+    pub count: usize,
+    /// 逐个列出名称和提醒。
+    pub report: String,
+    pub has_notes: bool,
+}
+
+/// 把流程文件里的触发器加到当前配置，一律停用、等用户确认。
+/// 有一处写错就整个不导入，`cfg` 不变。
+pub fn add_flows(cfg: &mut AppConfig, bytes: &[u8], zh: bool) -> Result<Added, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    storage::check_json_nesting(bytes)?;
+    let file: Value = serde_json::from_slice(bytes).map_err(|e| {
+        let t = tr(zh, "不是有效的 JSON", "not valid JSON");
+        format!("{t}: {e}")
+    })?;
+    let bad = || {
+        tr(
+            zh,
+            "这不是 Dction 流程文件，开头应该有 \"dction\": 1 和 \"flows\"。",
+            "this is not a Dction flow file; it needs \"dction\": 1 and \"flows\".",
+        )
+        .to_owned()
+    };
+    let top = file.as_object().ok_or_else(bad)?;
+    match top.get("dction").and_then(Value::as_u64) {
+        Some(crate::ai::FILE_VERSION) => {}
+        Some(v) if v > crate::ai::FILE_VERSION => {
+            let t = tr(
+                zh,
+                "这个流程文件要用更新版本的 Dction 打开。",
+                "this flow file needs a newer version of Dction.",
+            );
+            return Err(t.into());
+        }
+        _ => return Err(bad()),
+    }
+    if let Some(k) = top.keys().find(|k| !matches!(k.as_str(), "dction" | "flows")) {
+        return Err(format!("unknown field \"{k}\""));
+    }
+    let flows = top.get("flows").and_then(Value::as_array).ok_or_else(bad)?;
+    if flows.is_empty() {
+        return Err(tr(zh, "文件里没有流程。", "the file has no flows.").into());
+    }
+
+    let mut next = cfg.clone();
+    let (mut first, mut lines, mut has_notes) = (None, Vec::new(), false);
+    for (i, v) in flows.iter().enumerate() {
+        let at = |e| format!("flows[{i}]: {e}");
+        if v.get("enabled").is_some() {
+            return Err(at("unknown field \"enabled\"".into()));
+        }
+        let mut n = new_node(&mut next, v).map_err(at)?;
+        n.enabled = false;
+        n.draft = true;
+        let notes = check(&n, &next, false, zh).map_err(at)?;
+        has_notes |= !notes.is_empty();
+        lines.push(format!("- {}", n.name));
+        lines.extend(notes.iter().map(|t| format!("    {t}")));
+        first.get_or_insert(n.id);
+        next.active_profile_mut().items.push(n);
+    }
+    next.check_tree_limits()?;
+    next.validate_and_clamp();
+    *cfg = next;
+    Ok(Added {
+        first: first.unwrap_or_default(),
+        count: flows.len(),
+        report: lines.join("\n"),
+        has_notes,
+    })
+}
+
 impl App {
+    /// 在动作页里选中刚加进来的触发器，并让它看得见。
+    pub(super) fn reveal_new(&mut self, i: u64) {
+        self.actions.search.clear();
+        self.actions.filter = Default::default();
+        self.actions.app = self.ai_node(i).ok().and_then(|n| self.config.app_of(n));
+        self.actions.selected = Some(i);
+        self.actions.reveal = true;
+    }
+
     pub fn ai(&mut self, call: AiCall) -> Result<Value, String> {
         if !self.config.options.allow_ai {
             return Err("AI access is off. Ask the user to turn on \"Let AI assistants build actions\" (允许 AI 助手编排动作) in Dction under Options.".into());
@@ -234,33 +342,19 @@ impl App {
         let mut next = self.config.clone();
         let (mut n, in_menu) = match target {
             Some(i) => {
-                let n = self.ai_node(i)?.clone();
+                let mut n = self.ai_node(i)?.clone();
                 if n.kind.is_folder() && v.get("steps").is_some() {
                     return Err("this is a menu; its items can only be edited by the user".into());
                 }
+                fill(&mut n, &mut next, v)?;
                 (n, node_has_parent(&self.config.active_profile().items, i))
             }
-            None => {
-                for need in ["name", "steps"] {
-                    if v.get(need).is_none() {
-                        return Err(format!("{need} is missing"));
-                    }
-                }
-                (
-                    ActionNode {
-                        id: next.alloc_id(),
-                        expanded: true,
-                        ..Default::default()
-                    },
-                    false,
-                )
-            }
+            None => (new_node(&mut next, v)?, false),
         };
-        fill(&mut n, &mut next, v)?;
         // 有完全权限时，改动开着的触发器不会把它关掉
         n.enabled = wanted.unwrap_or(full && target.is_some() && n.enabled);
         n.draft = !n.enabled && (wanted.is_none() || n.draft);
-        let notes = check(&n, &next, in_menu)?;
+        let notes = check(&n, &next, in_menu, false)?;
         let (i, name, on) = (n.id, n.name.clone(), n.enabled);
         let items = &mut next.active_profile_mut().items;
         match target {
@@ -287,11 +381,7 @@ impl App {
         self.push_undo(what.clone());
         self.config = next;
         if target.is_none() && self.page == super::state::Page::Actions {
-            self.actions.search.clear();
-            self.actions.filter = Default::default();
-            self.actions.app = self.ai_node(i).ok().and_then(|n| self.config.app_of(n));
-            self.actions.selected = Some(i);
-            self.actions.reveal = true;
+            self.reveal_new(i);
         }
         if !self.persist_and_sync() {
             return Err("Dction could not save the change to disk".into());

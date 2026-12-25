@@ -573,6 +573,11 @@ impl TransferState {
         self.rx.is_some()
     }
 
+    #[cfg(test)]
+    pub fn said(&self) -> Option<&str> {
+        self.status.as_ref().map(|s| s.1.as_str())
+    }
+
     fn new(export: bool, clipboard: bool) -> Self {
         Self {
             export,
@@ -599,6 +604,13 @@ impl App {
     pub(super) fn open_transfer(&mut self, export: bool) {
         let clip = export && self.config.options.export_clipboard;
         self.dialog = Some(Dialog::Transfer(TransferState::new(export, clip)));
+    }
+
+    /// 导入 AI 写的流程文件。
+    pub(super) fn open_flow_import(&mut self) {
+        let mut st = TransferState::new(false, false);
+        st.mode = ImportMode::Flows;
+        self.dialog = Some(Dialog::Transfer(st));
     }
 
     /// 收取后台导入导出的结果。对话框开着时每帧调用，窗口隐藏时也由 `pump` 调用。
@@ -653,6 +665,9 @@ impl App {
             .filter(|i| find_node(items, *i).is_some());
         self.actions.selected = keep.or(items.first().map(|n| n.id));
         self.reset_pages();
+        if let Some(i) = done.select {
+            self.reveal_new(i);
+        }
         if self.persist_and_sync() {
             if matches!(done.status_kind, StatusKind::Success | StatusKind::Warning) {
                 self.push_toast(tone, summary, true);
@@ -918,14 +933,16 @@ impl App {
         };
         let busy = st.rx.is_some();
         let legacy = !st.export && st.mode == ImportMode::LegacyMigration;
+        let flows = !st.export && st.mode == ImportMode::Flows;
         let room = (ui.size.y - 440.0).clamp(96.0, 240.0);
-        let (mut go, mut done, mut pick) = (false, false, None);
+        let (mut go, mut done, mut pick, mut guide) = (false, false, None, false);
         let close = ui.dialog("transfer", 560.0, (title, ""), tr(zh, "关闭", "Close"), |ui, at, w| {
             let mut y = at.y;
             if !st.export {
                 let mut mode = st.mode;
                 let modes = [
                     (ImportMode::AppBackup, tr(zh, "Dction 备份", "Dction backup")),
+                    (ImportMode::Flows, tr(zh, "流程文件", "Flow file")),
                     (
                         ImportMode::LegacyMigration,
                         tr(zh, "从 Key Manager 迁移", "Migrate from Key Manager"),
@@ -946,14 +963,19 @@ impl App {
                     "profiles.kps、settings.dat 或它们所在的文件夹",
                     "profiles.kps, settings.dat, or their folder",
                 )
+            } else if flows {
+                tr(zh, "AI 写的 .dction 文件", ".dction file written by an AI")
             } else {
                 tr(zh, "备份所在文件夹", "Backup folder")
             };
             y += ui.label(pos2(at.x, y), t);
             let look = if busy { Look::Disabled } else { Look::Secondary };
             let mut right = pos2(at.x + w, y + CTRL_H / 2.0);
-            if ui.button(&mut right, tr(zh, "选择文件夹", "Choose folder"), look, None) {
+            if !flows && ui.button(&mut right, tr(zh, "选择文件夹", "Choose folder"), look, None) {
                 pick = Some(Pick::TransferFolder);
+            }
+            if flows && ui.button(&mut right, tr(zh, "选择文件", "Choose file"), look, None) {
+                pick = Some(Pick::FlowFile);
             }
             if legacy && ui.button(&mut right, tr(zh, "选择文件", "Choose file"), look, None) {
                 pick = Some(Pick::TransferFile);
@@ -976,6 +998,26 @@ impl App {
                     "profiles.kps is added as new profiles without overwriting yours; settings.dat only updates options, pause state and recording hotkeys. A report follows.",
                 );
                 y += ui.hint(pos2(at.x, y + 4.0), w, t) + 8.0;
+            } else if flows {
+                let t = tr(
+                    zh,
+                    "流程会加到当前配置里，不覆盖现有内容；导入后先停用，看过后再启用。可用 Ctrl+Z 撤销。",
+                    "Flows are added to the current profile without overwriting anything, and stay off until you turn them on. Ctrl+Z undoes it.",
+                );
+                y += ui.hint(pos2(at.x, y + 4.0), w, t) + 12.0;
+                let t = tr(
+                    zh,
+                    "还没有文件？把写法说明发给任何 AI，再说你要做什么，让它写成 .dction 文件。",
+                    "No file yet? Send the guide to any AI, say what you want done, and ask for a .dction file.",
+                );
+                y += ui.hint(pos2(at.x, y), w, t) + 8.0;
+                let mut left = pos2(at.x, y + CTRL_H / 2.0);
+                let t = tr(zh, "复制写法说明", "Copy the guide");
+                guide = ui.button_left(&mut left, t, look, Some(Icon::Copy));
+                if guide {
+                    guide = (ui.clipboard.1)(&crate::ai::file_guide());
+                }
+                y += CTRL_H;
             } else {
                 let t = tr(zh, "包含全局选项", "Include options");
                 ui.checkbox(pos2(at.x, y + CTRL_H / 2.0), &mut st.settings, t);
@@ -1035,9 +1077,18 @@ impl App {
         if let Some(p) = pick {
             self.pick(p);
         }
+        if guide {
+            // 通知要等对话框关了才出现，所以写在这里
+            let t = tr(zh, "已复制，发给 AI 并说明你要做什么。", "Copied. Send it to an AI and say what you want done.");
+            st.status = Some((Note::Success, t.into()));
+            ui.redo();
+        }
         if go && !busy {
             if st.path.trim().is_empty() {
-                let t = tr(zh, "请先选择文件夹", "Choose a folder first");
+                let t = match flows {
+                    true => tr(zh, "请先选择文件", "Choose a file first"),
+                    false => tr(zh, "请先选择文件夹", "Choose a folder first"),
+                };
                 st.status = Some((Note::Error, t.into()));
             } else {
                 self.start_transfer(st);
