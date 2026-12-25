@@ -18,7 +18,7 @@ use super::steps::{
 };
 use super::tr;
 use super::tree::*;
-use super::ui::{id, vk, Cursor, MenuItem, Ui, CTRL_RADIUS};
+use super::ui::{id, vk, MenuItem, Ui, CTRL_RADIUS};
 use crate::gesture::Dir;
 use crate::keys::InputKey;
 use crate::model::{ActionKind, ActionNode, ActionStep, AppConfig, ExceptionScope, MenuPosition};
@@ -84,8 +84,16 @@ impl Drag {
             }
         }
         let Drag::Moving(i) = *self else { return None };
-        ui.cursor = Cursor::Grab;
+        ui.dragging = true;
         Some(i)
+    }
+
+    /// 按住了还没移开的，以及按在哪一点；这时抄下它的样子。
+    pub fn held(&self) -> Option<(u64, Pos2)> {
+        match *self {
+            Drag::Pressed(i, from) => Some((i, from)),
+            _ => None,
+        }
     }
 }
 
@@ -98,6 +106,9 @@ impl ActionsState {
         }
     }
 }
+
+/// 被拖走的那一行在原处淡到几成。
+pub const LIFTED: f32 = 0.4;
 
 /// 触发键一行、名称一行；菜单里没有触发键的只有名称。
 fn two_lines(n: &ActionNode, depth: usize) -> bool {
@@ -295,6 +306,7 @@ impl App {
             can_paste: self.actions.clip.is_some(),
             zh,
         };
+        let held = self.actions.drag.held().filter(|_| !searching);
         let mut pressed = None;
         let mut drop = None;
         let mut menu = None;
@@ -318,7 +330,14 @@ impl App {
                 if !view.intersects(r) && !ui.acc.on {
                     continue;
                 }
+                if let Some((_, from)) = held.filter(|(i, _)| *i == node.id) {
+                    ui.grab = Some((r.intersect(view), from));
+                }
+                if dragging == Some(node.id) {
+                    ui.g.fade = LIFTED;
+                }
                 let out = cx.show(ui, node, *depth, r);
+                ui.g.fade = 1.0;
                 acts.extend(out.acts);
                 if out.pressed {
                     pressed = ui.input.mouse.map(|m| (node.id, m));

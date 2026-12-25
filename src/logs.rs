@@ -158,6 +158,15 @@ pub fn recent(problems_only: bool) -> Vec<Line> {
     s.recent.iter().filter(keep).cloned().collect()
 }
 
+/// 存下来的最近记录，新的在前；不在主进程里也能看。
+pub fn saved() -> Vec<Line> {
+    tail(&dir()).into()
+}
+
+pub fn crash_reports() -> Vec<(SystemTime, PathBuf)> {
+    reports(&dir())
+}
+
 /// 清掉界面里的记录和日志文件；崩溃报告留着。
 pub fn clear() {
     let mut s = state();

@@ -1,6 +1,6 @@
 //! 选项页。外观与窗口行为立即生效；`AppOptions` 的更改经底部保存栏提交。
 
-use emath::{pos2, vec2, Pos2, Rect};
+use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::app::{App, Tone};
 use super::gfx::font;
@@ -9,7 +9,8 @@ use super::material::MaterialKind;
 use super::state::Page;
 use super::theme::ThemeMode;
 use super::tr;
-use super::ui::{Look, Rows, Ui, CTRL_H};
+use super::text::TextOpt;
+use super::ui::{vk, Look, Rows, Ui, CTRL_H};
 use super::widgets::Note;
 use crate::keys::vk_name;
 use crate::model::{AppConfig, AppOptions, UiLanguage};
@@ -20,12 +21,31 @@ use crate::win_engine::apply_startup_registry;
 /// 每栏至少这么宽，窗口够宽时分几栏排。
 const COL_W: f32 = 510.0;
 const COL_GAP: f32 = 20.0;
+/// 分类标签和搜索框占的高度。
+const TABS_H: f32 = 48.0;
 pub(super) const SAVE_BAR_H: f32 = 56.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Capture {
     Start,
     Stop,
+}
+
+/// 选项的分类。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OptTab {
+    #[default]
+    General,
+    Actions,
+    Outside,
+    Upkeep,
+}
+
+/// 选项页正看着哪里；换页时只清掉搜索。
+#[derive(Default)]
+pub struct OptView {
+    pub tab: OptTab,
+    pub find: String,
 }
 
 pub struct OptionsState {
@@ -96,7 +116,7 @@ impl App {
             "外观立即生效，其余更改需要保存",
             "Appearance applies right away; other changes need saving",
         );
-        let top = ui.header(area, Page::Options.title(zh), desc, 0.0);
+        let top = ui.header(area, Page::Options.title(zh), desc, 0.0) + TABS_H;
 
         let prefs = self.prefs;
         let bar = self.save_bar_height();
@@ -106,43 +126,47 @@ impl App {
             pos2(area.max.x + 4.0, area.max.y - bar),
         );
         let full = area.width();
-        let cols = (((full + COL_GAP) / (COL_W + COL_GAP)) as usize).clamp(1, 3);
+        let cols = (((full + COL_GAP) / (COL_W + COL_GAP)) as usize).clamp(1, 2);
         let w = (full - COL_GAP * (cols - 1) as f32) / cols as f32;
         self.bar = bar;
+        self.options_tabs(ui, Rect::from_min_size(pos2(area.min.x, top - TABS_H), vec2(full, CTRL_H)));
+        ui.find = self.opt_view.find.split_whitespace().map(str::to_lowercase).collect();
+        let finding = !ui.find.is_empty();
         ui.scroll("options", view, |ui, top| {
             let mut at = top + vec2(4.0, 0.0);
             if let Some(e) = self.options.error.clone() {
                 at.y += ui.banner(at, full, Note::Error, &e) + 12.0;
             }
             type Group = fn(&mut App, &mut Ui, Pos2, f32, bool) -> f32;
-            let groups: [Group; 10] = [
-                Self::appearance,
-                Self::language,
-                Self::startup,
-                Self::recording,
-                Self::delays,
-                Self::remapping,
-                Self::external,
-                Self::assistants,
-                Self::backup,
-                Self::update_group,
+            // 每一类分左右两栏；展开某一项时别的组不会跳到另一栏
+            let tabs: [(OptTab, [&[Group]; 2]); 4] = [
+                (OptTab::General, [&[Self::appearance], &[Self::language, Self::startup]]),
+                (OptTab::Actions, [&[Self::remapping], &[Self::recording, Self::delays]]),
+                (OptTab::Outside, [&[Self::assistants], &[Self::external]]),
+                (OptTab::Upkeep, [&[Self::update_group], &[Self::backup]]),
             ];
-            // 按顺序切成几段，每段一栏；分法固定，展开某一项时别的组不会跳到另一栏
-            let cuts: &[usize] = match cols {
-                1 => &[10],
-                2 => &[4, 10],
-                _ => &[3, 6, 10],
-            };
-            let (mut from, mut bottom) = (0, at.y);
-            for (i, to) in cuts.iter().enumerate() {
-                let mut p = at + vec2((w + COL_GAP) * i as f32, 0.0);
-                for g in &groups[from..*to] {
-                    p.y = g(self, ui, p, w, zh);
+            let mut ends = [at.y; 2];
+            for (tab, sides) in tabs {
+                if !finding && tab != self.opt_view.tab {
+                    continue;
                 }
-                (from, bottom) = (*to, bottom.max(p.y));
+                for (i, side) in sides.iter().enumerate() {
+                    let i = i.min(cols - 1);
+                    for g in *side {
+                        let p = pos2(at.x + (w + COL_GAP) * i as f32, ends[i]);
+                        ends[i] = g(self, ui, p, w, zh);
+                    }
+                }
+            }
+            let bottom = ends[0].max(ends[1]);
+            if finding && bottom == at.y {
+                let c = pos2(view.center().x, top.y + view.height() / 2.0 - 24.0);
+                let t = tr(zh, "没有匹配的选项", "No matching options");
+                ui.empty(c, Icon::Search, t, tr(zh, "换个词试试", "Try another word"), None);
             }
             bottom - top.y
         });
+        ui.find.clear();
         if dirty {
             let r = Rect::from_min_max(pos2(area.min.x, area.max.y - bar), area.max);
             match ui.save_bar(r, tr(zh, "保存选项", "Save options")) {
@@ -161,11 +185,71 @@ impl App {
         }
     }
 
+    /// 左边是分类，右边是搜索；搜索时看的是全部分类。
+    fn options_tabs(&mut self, ui: &mut Ui, r: Rect) {
+        let zh = self.zh();
+        let v = &mut self.opt_view;
+        let tabs = [
+            (Some(OptTab::General), tr(zh, "通用", "General")),
+            (Some(OptTab::Actions), tr(zh, "按键与动作", "Keys and actions")),
+            (Some(OptTab::Outside), tr(zh, "AI 与外部", "AI and links")),
+            (Some(OptTab::Upkeep), tr(zh, "更新与备份", "Updates and backup")),
+        ];
+        let icons = [Icon::Sliders, Icon::Keyboard, Icon::Assistant, Icon::Refresh];
+        let mut tab = v.find.trim().is_empty().then_some(v.tab);
+        ui.name_next(tr(zh, "分类", "Section"));
+        let left = pos2(r.min.x, r.center().y);
+        if ui.segmented_left("tabs", left, &mut tab, &tabs, &icons) {
+            v.tab = tab.unwrap_or_default();
+            v.find.clear();
+            ui.blur();
+            ui.scroll_home("options");
+            ui.redo();
+        }
+        let used = ui.segments_width(&tabs, &icons) + 16.0;
+        let w = (r.width() - used).clamp(110.0, 260.0);
+        let b = Rect::from_min_max(pos2(r.max.x - w, r.min.y), r.max);
+        let filled = !v.find.is_empty();
+        let clear = Rect::from_center_size(pos2(b.max.x - 16.0, b.center().y), Vec2::splat(24.0));
+        if filled {
+            let tip = tr(zh, "清除搜索", "Clear search");
+            if ui.icon_button("clear", clear, Icon::Close, false, tip).clicked {
+                v.find.clear();
+                ui.redo();
+            }
+        }
+        if ui.shortcut(b'F' as u16, true, false, false) {
+            ui.focus_text("find");
+            ui.redo();
+        }
+        let opt = TextOpt {
+            hint: tr(zh, "搜索选项", "Search options"),
+            icon: Some(Icon::Search),
+            right: if filled { 20.0 } else { 40.0 },
+            ..Default::default()
+        };
+        let out = ui.text_box("find", b, &mut v.find, opt);
+        if !filled && !out.focused {
+            let c = ui.pal.text_hint;
+            ui.text_right(pos2(b.max.x - 12.0, b.center().y), "Ctrl F", font(11.0), c);
+        }
+        if out.changed {
+            ui.scroll_home("options");
+            ui.redo();
+        }
+        if out.focused && ui.input.take_if(|k| k.vk == vk::ESCAPE).is_some() {
+            v.find.clear();
+            ui.blur();
+            ui.redo();
+        }
+    }
+
     fn appearance(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
         let status = self.material_status.clone();
         let prefs = &mut self.prefs;
         ui.group(tr(zh, "外观", "Appearance"), at, w, |ui, rows| {
-            let right = ui.row(rows.icon(Icon::Theme), tr(zh, "主题", "Theme"), "", 232.0);
+            let words = tr(zh, "浅色 深色 跟随系统", "light dark system");
+            let right = ui.row(rows.icon(Icon::Theme).words(words), tr(zh, "主题", "Theme"), "", 232.0);
             ui.segmented(
                 "theme",
                 right,
@@ -181,7 +265,8 @@ impl App {
                 .map(|k| (*k, k.display_name(zh)))
                 .collect();
             let title = tr(zh, "窗口材质", "Window material");
-            let right = ui.row(rows.icon(Icon::Layers), title, &status, 200.0);
+            let words = kinds.iter().map(|k| k.1).collect::<Vec<_>>().join(" ");
+            let right = ui.row(rows.icon(Icon::Layers).words(&words), title, &status, 200.0);
             let m = &mut prefs.material;
             ui.dropdown("material", right, 192.0, &mut m.kind, &kinds);
 
@@ -250,7 +335,7 @@ impl App {
 
     fn language(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
         ui.group(tr(zh, "语言", "Language"), at, w, |ui, rows| {
-            let right = ui.row(rows.icon(Icon::Language), tr(zh, "界面语言", "Display language"), "", 200.0);
+            let right = ui.row(rows.icon(Icon::Language).words("中文 English"), tr(zh, "界面语言", "Display language"), "", 200.0);
             let mut lang = self.config.language;
             let langs = [
                 (UiLanguage::Chinese, "简体中文"),
@@ -415,12 +500,28 @@ impl App {
         let mut copied = false;
         let y = ui.group(tr(zh, "AI 助手", "AI assistants"), at, w, |ui, rows| {
             let t = tr(zh, "允许 AI 助手编排动作", "Let AI assistants build actions");
-            let d = tr(
-                zh,
-                "AI 能看到动作内容和窗口里的文字，看不到保密内容。它写的动作要你启用才会执行",
-                "They can see your actions and text in windows, but not secrets. What they build stays off until you turn it on",
-            );
+            let d = match o.ai_full {
+                true => tr(
+                    zh,
+                    "AI 能看到动作内容和窗口里的文字，看不到保密内容",
+                    "They can see your actions and text in windows, but not secrets",
+                ),
+                false => tr(
+                    zh,
+                    "AI 能看到动作内容和窗口里的文字，看不到保密内容。它写的动作要你启用才会执行",
+                    "They can see your actions and text in windows, but not secrets. What they build stays off until you turn it on",
+                ),
+            };
             ui.switch_row(rows.icon(Icon::Assistant), t, d, &mut o.allow_ai);
+            if o.allow_ai {
+                let t = tr(zh, "完全权限", "Full access");
+                let d = tr(
+                    zh,
+                    "AI 可以自己启用、执行和删除动作，包括运行脚本，也能查看其他程序的内存和系统崩溃记录",
+                    "They can turn on, run and delete actions themselves, scripts included, and look at other programs' memory and system crash records",
+                );
+                ui.switch_row(rows.icon(Icon::Lock), t, d, &mut o.ai_full);
+            }
             if !saved || !o.allow_ai {
                 return;
             }
@@ -487,7 +588,8 @@ impl App {
                     "New features earlier, possibly unstable; newer stable versions too",
                 ),
             };
-            let right = ui.row(rows.icon(Icon::Beta), tr(zh, "更新通道", "Update channel"), hint, 176.0);
+            let words = tr(zh, "稳定版 测试版", "stable beta");
+            let right = ui.row(rows.icon(Icon::Beta).words(words), tr(zh, "更新通道", "Update channel"), hint, 176.0);
             let channels = [
                 (UpdateChannel::Stable, tr(zh, "稳定版", "Stable")),
                 (UpdateChannel::Beta, tr(zh, "测试版", "Beta")),
@@ -525,7 +627,7 @@ impl App {
                     }
                 }
             }
-            if let Some(p) = &self.updates.progress {
+            if let Some(p) = self.updates.progress.as_ref().filter(|_| !ui.hidden()) {
                 let f = match p.total {
                     Some(t) if t > 0 => p.downloaded as f32 / t as f32,
                     _ => 0.0,
@@ -536,7 +638,7 @@ impl App {
                 );
                 rows.y += 16.0;
             }
-            if let Some((_, notes)) = found.filter(|(_, n)| !n.is_empty()) {
+            if let Some((_, notes)) = found.filter(|(_, n)| !n.is_empty() && !ui.hidden()) {
                 let short: String = notes.chars().take(240).collect();
                 let c = ui.pal.text_hint;
                 rows.y += ui.paragraph(pos2(rows.x, rows.y), &short, font(12.0), c, rows.w) + 12.0;

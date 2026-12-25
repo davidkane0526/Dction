@@ -2415,6 +2415,8 @@ pub struct AppOptions {
     pub allow_links: bool,
     /// 允许 AI 助手经 `--mcp` 查看和编排动作
     pub allow_ai: bool,
+    /// AI 助手能自己启用、执行和删除动作，也能查看其他程序和系统的状态；`allow_ai` 关着时不算
+    pub ai_full: bool,
     /// 动作没做成而停下时，在屏幕右下角提示
     pub tell_failures: bool,
 }
@@ -2437,6 +2439,7 @@ impl Default for AppOptions {
             snap: SnapOptions::default(),
             allow_links: false,
             allow_ai: false,
+            ai_full: false,
             tell_failures: true,
         }
     }

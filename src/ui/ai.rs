@@ -1,6 +1,6 @@
 //! AI 助手经 MCP 提的要求，在主窗口这边执行。
 //!
-//! AI 写的动作一律停用，标成待确认；只有用户能打开。
+//! AI 写的动作一律停用，标成待确认，由用户打开；用户给了完全权限时它能自己启用、执行和删除。
 
 use serde_json::{json, Value};
 
@@ -18,6 +18,8 @@ use crate::vault;
 
 const MAX_NAME: usize = 100;
 const MAX_COOLDOWN_S: u64 = 86_400;
+const NEED_FULL: &str = "this needs full access. Only the user can grant it: \"Full access\" (完全权限) in Dction under Options, AI and links.";
+const BUSY: &str = "the user has a dialog open in Dction; try again in a moment";
 
 /// 这个程序专用的例外规则，没有就建一条。
 fn rule_for(cfg: &mut AppConfig, app: &str) -> u64 {
@@ -76,6 +78,8 @@ fn fill(n: &mut ActionNode, cfg: &mut AppConfig, v: &Value) -> Result<(), String
                     ExceptionScope::Exception(rule_for(cfg, app))
                 };
             }
+            // 由调用的一方处理
+            "enabled" => {}
             _ => return Err(format!("unknown field \"{k}\"")),
         }
     }
@@ -117,13 +121,32 @@ impl App {
             return Err("AI access is off. Ask the user to turn on \"Let AI assistants build actions\" (允许 AI 助手编排动作) in Dction under Options.".into());
         }
         match call {
-            AiCall::Hello => Ok(json!({})),
+            AiCall::Hello => Ok(json!({ "full": self.ai_full() })),
             AiCall::List => Ok(self.ai_list()),
             AiCall::Get(i) => self.ai_node(i).map(|n| self.ai_show(n)),
             AiCall::Create(v) => self.ai_write(None, &v),
             AiCall::Update(i, v) => self.ai_write(Some(i), &v),
             AiCall::Run(i) => self.ai_run(i),
+            AiCall::Enable(..) | AiCall::Delete(_) if !self.ai_full() => Err(NEED_FULL.into()),
+            AiCall::Enable(i, on) => self.ai_write(Some(i), &json!({ "enabled": on })),
+            AiCall::Delete(i) => self.ai_delete(i),
         }
+    }
+
+    fn ai_full(&self) -> bool {
+        self.config.options.allow_ai && self.config.options.ai_full
+    }
+
+    fn ai_delete(&mut self, i: u64) -> Result<Value, String> {
+        if self.modal() || self.capturing() {
+            return Err(BUSY.into());
+        }
+        let n = self.ai_node(i)?;
+        let (name, inside) = (n.name.clone(), n.children.len());
+        self.flush_edits();
+        logs::info("AI", format!("删除“{name}”"));
+        self.delete_node(i);
+        Ok(json!({ "deleted": name, "menu_items_deleted": inside, "next": "The user can undo this in Dction." }))
     }
 
     fn ai_node(&self, i: u64) -> Result<&ActionNode, String> {
@@ -198,8 +221,14 @@ impl App {
 
     fn ai_write(&mut self, target: Option<u64>, v: &Value) -> Result<Value, String> {
         if self.modal() || self.capturing() {
-            return Err("the user has a dialog open in Dction; try again in a moment".into());
+            return Err(BUSY.into());
         }
+        let full = self.ai_full();
+        let wanted = match v.get("enabled") {
+            None => None,
+            Some(_) if !full => return Err(NEED_FULL.into()),
+            Some(on) => Some(on.as_bool().ok_or("enabled must be true or false")?),
+        };
         self.flush_edits();
         let zh = self.zh();
         let mut next = self.config.clone();
@@ -228,10 +257,11 @@ impl App {
             }
         };
         fill(&mut n, &mut next, v)?;
-        n.enabled = false;
-        n.draft = true;
+        // 有完全权限时，改动开着的触发器不会把它关掉
+        n.enabled = wanted.unwrap_or(full && target.is_some() && n.enabled);
+        n.draft = !n.enabled && (wanted.is_none() || n.draft);
         let notes = check(&n, &next, in_menu)?;
-        let (i, name) = (n.id, n.name.clone());
+        let (i, name, on) = (n.id, n.name.clone(), n.enabled);
         let items = &mut next.active_profile_mut().items;
         match target {
             Some(i) => *find_node_mut(items, i).ok_or("the trigger is gone")? = n,
@@ -241,6 +271,10 @@ impl App {
         next.validate_and_clamp();
 
         let (cn, en) = match target {
+            Some(_) if v.as_object().is_some_and(|o| o.len() == 1) && wanted.is_some() => match on {
+                true => ("AI 启用了", "AI turned on"),
+                false => ("AI 停用了", "AI turned off"),
+            },
             Some(_) => ("AI 改了", "AI changed"),
             None => ("AI 新建了", "AI added"),
         };
@@ -262,27 +296,40 @@ impl App {
         if !self.persist_and_sync() {
             return Err("Dction could not save the change to disk".into());
         }
-        self.toast_undo(format!(
-            "{what}{}",
-            tr(zh, "，看过后再启用", ". Review it, then turn it on")
-        ));
+        let draft = self.ai_node(i).is_ok_and(|n| n.draft);
+        let more = match draft {
+            true => tr(zh, "，看过后再启用", ". Review it, then turn it on"),
+            false => "",
+        };
+        self.toast_undo(format!("{what}{more}"));
         let saved = self.ai_show(self.ai_node(i)?);
         Ok(json!({
             "saved": saved,
             "notes": notes,
-            "next": "It is off. Ask the user to review it in Dction and turn it on.",
+            "next": match (on, full) {
+                (true, _) => "It is on.",
+                (_, true) => "It is off. Turn it on with set_trigger_enabled when it is ready.",
+                _ => "It is off. Ask the user to review it in Dction and turn it on.",
+            },
         }))
     }
 
     fn ai_run(&mut self, i: u64) -> Result<Value, String> {
         let n = self.ai_node(i)?;
-        if !n.enabled {
-            return Err("this trigger is off; only the user can turn it on in Dction".into());
-        }
         if n.kind.is_folder() {
             return Err("this is a menu; run one of its items".into());
         }
+        if !n.enabled && !self.ai_full() {
+            return Err("this trigger is off; only the user can turn it on in Dction".into());
+        }
         logs::info("AI", format!("执行“{}”", n.name));
+        if !n.enabled {
+            // 和用户自己点“试一下”一样，不必先启用
+            return match self.engine.run_by_hand(n.clone()) {
+                true => Ok(json!({ "started": true })),
+                false => Err("it is already running".into()),
+            };
+        }
         let r = Request {
             call: Call::Run(format!("#{i}")),
             web: false,

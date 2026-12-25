@@ -177,6 +177,8 @@ pub struct Gfx {
     round: ID2D1StrokeStyle,
     dib: Option<Dib>,
     pub scale: f32,
+    /// 之后画的东西整体淡到几成。
+    pub fade: f32,
     formats: HashMap<(u16, bool, bool), IDWriteTextFormat>,
     layouts: HashMap<Key, Rc<Text>>,
     icons: HashMap<Icon, ID2D1PathGeometry>,
@@ -253,6 +255,7 @@ impl Gfx {
                 round,
                 dib: None,
                 scale: 1.0,
+                fade: 1.0,
                 formats: HashMap::new(),
                 layouts: HashMap::new(),
                 icons: HashMap::new(),
@@ -347,7 +350,9 @@ impl Gfx {
         if c.a() == 0 {
             return false;
         }
-        unsafe { self.brush.SetColor(&color(c)) };
+        let mut c = color(c);
+        c.a *= self.fade;
+        unsafe { self.brush.SetColor(&c) };
         true
     }
 
@@ -483,7 +488,7 @@ impl Gfx {
             self.rt.DrawBitmap(
                 b,
                 Some(&rect(r)),
-                1.0,
+                self.fade,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             )

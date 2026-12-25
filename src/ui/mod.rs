@@ -25,6 +25,7 @@ mod board;
 mod dialogs;
 mod editor;
 mod gfx;
+mod ghost;
 mod ime;
 mod kind_picker;
 mod kinds;

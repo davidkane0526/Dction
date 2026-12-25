@@ -18,7 +18,7 @@ use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
 use super::kind_picker::KindPicker;
-use super::options::OptionsState;
+use super::options::{OptTab, OptView, OptionsState};
 use super::pages::Mods;
 use super::snap_page::SnapEdit;
 use super::state::{ui_state_path, Page, UiPrefs, UiStateFile};
@@ -153,6 +153,7 @@ pub struct App {
     pub prefs: UiPrefs,
     pub updates: Updates,
     pub options: OptionsState,
+    pub opt_view: OptView,
     pub page: Page,
     pub material_status: String,
     pub maximized: bool,
@@ -230,6 +231,7 @@ impl App {
         }
         let mut app = Self {
             options: OptionsState::new(&config),
+            opt_view: OptView::default(),
             updates: Updates {
                 status: if zh {
                     format!("当前版本 v{}", updater::CURRENT_VERSION)
@@ -364,6 +366,15 @@ impl App {
             }
             "action" => self.show_action_tab(),
             "options" => self.page = Page::Options,
+            "options-actions" | "options-ai" | "options-updates" | "options-search" => {
+                self.page = Page::Options;
+                match name {
+                    "options-actions" => self.opt_view.tab = OptTab::Actions,
+                    "options-ai" => self.opt_view.tab = OptTab::Outside,
+                    "options-updates" => self.opt_view.tab = OptTab::Upkeep,
+                    _ => self.opt_view.find = tr(self.zh(), "粘贴", "paste").into(),
+                }
+            }
             "modifiers" => self.page = Page::Modifiers,
             "exception" => {
                 let i = self.config.alloc_id();
@@ -463,6 +474,7 @@ impl App {
             self.flush_clipboard();
             self.cancel_capture();
             self.secret.clear();
+            self.opt_view.find.clear();
             self.param = ParamDraft::default();
             self.page = page;
             self.mark_state_dirty();
@@ -1825,6 +1837,141 @@ mod tests {
         assert_eq!(a.config.exceptions.len(), rules, "同一个程序不重复建规则");
         a.undo();
         assert!(find_node(&a.config.active_profile().items, i).unwrap().enabled, "能撤销");
+    }
+
+    #[test]
+    fn full_access_lets_ai_turn_things_on() {
+        use crate::remote::AiCall;
+        use serde_json::json;
+        let v = json!({ "name": "x", "steps": [{ "type": "TypeText", "text": "a" }], "enabled": true });
+        let mut a = ai_app();
+        for c in [AiCall::Create(v.clone()), AiCall::Enable(13, false), AiCall::Delete(13)] {
+            assert!(a.ai(c).unwrap_err().contains("full access"));
+        }
+        assert_eq!(a.ai(AiCall::Hello).unwrap()["full"], false);
+        a.config.options.ai_full = true;
+        a.config.options.allow_ai = false;
+        assert!(a.ai(AiCall::Delete(13)).unwrap_err().contains("AI access is off"), "总开关说了算");
+        a.config.options.allow_ai = true;
+        assert_eq!(a.ai(AiCall::Hello).unwrap()["full"], true);
+        let out = a.ai(AiCall::Create(v)).unwrap();
+        let i = out["saved"]["id"].as_u64().unwrap();
+        let get = |a: &App| find_node(&a.config.active_profile().items, i).map(|n| (n.enabled, n.draft));
+        assert_eq!(get(&a), Some((true, false)));
+        // 改名不会把开着的关掉
+        a.ai(AiCall::Update(i, json!({ "name": "y" }))).unwrap();
+        assert_eq!(get(&a), Some((true, false)));
+        a.ai(AiCall::Enable(i, false)).unwrap();
+        assert_eq!(get(&a), Some((false, false)));
+        a.ai(AiCall::Delete(i)).unwrap();
+        assert_eq!(get(&a), None);
+        a.undo();
+        assert_eq!(get(&a), Some((false, false)), "能撤销");
+        // 没写启用的新动作仍然等人看
+        let v = json!({ "name": "z", "steps": [{ "type": "TypeText", "text": "a" }] });
+        let i = a.ai(AiCall::Create(v)).unwrap()["saved"]["id"].as_u64().unwrap();
+        let n = find_node(&a.config.active_profile().items, i).unwrap();
+        assert!(!n.enabled && n.draft);
+    }
+
+    #[test]
+    fn options_can_be_searched_across_sections() {
+        let (mut a, mut u) = (app("options"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        let has = |t: &super::super::access::Tree, s: &str| t.nodes.iter().any(|n| n.name == s);
+        let t = tree(&mut a, &mut u);
+        assert!(has(&t, "主题") && !has(&t, "粘贴后恢复原剪贴板"));
+        remote(&mut a, &mut u, Role::Radio, "按键与动作", Remote::Press);
+        let t = tree(&mut a, &mut u);
+        assert!(!has(&t, "主题") && has(&t, "粘贴后恢复原剪贴板"));
+        for (find, yes, no) in [
+            ("剪贴板", "粘贴后恢复原剪贴板", "停止录制"),
+            ("深色", "主题", "窗口材质"),
+            ("更新 启动", "启动时检查更新", "更新通道"),
+            ("录制热键", "停止录制", "主题"),
+        ] {
+            remote(&mut a, &mut u, Role::Edit, "搜索选项", Remote::Text(find.into()));
+            draw(&mut a, &mut u);
+            let t = tree(&mut a, &mut u);
+            assert!(has(&t, yes) && !has(&t, no), "{find}");
+        }
+        // 搜到的开关照样能用
+        remote(&mut a, &mut u, Role::Edit, "搜索选项", Remote::Text("托盘图标".into()));
+        let was = a.prefs.show_tray_icon;
+        remote(&mut a, &mut u, Role::CheckBox, "显示托盘图标", Remote::Press);
+        assert_ne!(a.prefs.show_tray_icon, was);
+        remote(&mut a, &mut u, Role::Edit, "搜索选项", Remote::Text("没有这个".into()));
+        let t = tree(&mut a, &mut u);
+        assert!(has(&t, "没有匹配的选项") && !t.nodes.iter().any(|n| n.role == Role::CheckBox && n.full.min.x > 220.0));
+        assert!(!has(&t, "启动与窗口"), "空的组不留在控件树里");
+        a.go(Page::Logs);
+        a.go(Page::Options);
+        assert!(has(&tree(&mut a, &mut u), "粘贴后恢复原剪贴板"), "回来还在原来那一类");
+    }
+
+    /// 按住拖一段，中途原来的那一条要跟着，松手后放下。
+    #[test]
+    fn dragged_items_follow_the_mouse() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        let t = tree(&mut a, &mut u);
+        let rows: Vec<_> = t.nodes.iter().filter(|n| n.role == Role::TreeItem).map(|n| n.full).collect();
+        let before = ids(&a);
+        let (from, to) = (rows[rows.len() - 1].center(), rows[0].min + emath::vec2(40.0, 4.0));
+        let mut go = |a: &mut App, at: Pos2, down: bool, edge: bool| {
+            u.input.mouse = Some(at);
+            u.input.down = down;
+            (u.input.pressed, u.input.released, u.input.clicks) = (down && edge, !down && edge, 1);
+            draw(a, &mut u);
+            u.lifted().is_some()
+        };
+        assert!(!go(&mut a, from, true, true));
+        assert!(!go(&mut a, from + emath::vec2(2.0, 0.0), true, false), "手抖不算拖动");
+        assert!(go(&mut a, to, true, false), "拖起来了");
+        // 拖出窗口也不丢
+        assert!(go(&mut a, pos2(-300.0, -300.0), true, false));
+        assert!(go(&mut a, to, true, false));
+        go(&mut a, to, false, true);
+        assert!(!go(&mut a, to, false, false));
+        assert_eq!(ids(&a).first(), before.last());
+    }
+
+    /// 把拖动途中的样子存成图片，目录由 `DCTION_SHOTS` 指定。
+    #[test]
+    #[ignore = "只用来看样子"]
+    fn drag_shots() {
+        let dir = std::env::var("DCTION_SHOTS").unwrap();
+        for (name, role, k, by) in [("step", Role::ListItem, 1, 95.0), ("trigger", Role::TreeItem, 2, -70.0)] {
+            for dark in [true, false] {
+                let (mut a, mut u) = (app("actions"), testing::ui());
+                a.prefs.theme_mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+                u.pal = Palette::resolve_with_opacity(dark, false, 100);
+                a.config.language = UiLanguage::Chinese;
+                let n = &mut a.config.active_profile_mut().items[1];
+                n.extra = [3, 4, 5].map(|i| crate::model::ActionStep { kind: node(0, i).kind, ..Default::default() }).to_vec();
+                let i = n.id;
+                a.act(Act::Select(i));
+                u.acc.on = true;
+                let mut go = |a: &mut App, at: Option<Pos2>, down: bool, edge: bool| {
+                    u.input.mouse = at;
+                    u.input.down = down;
+                    (u.input.pressed, u.input.clicks) = (down && edge, 1);
+                    u.frame((1860, 1000), 1.5, |ui| a.render(ui)).unwrap();
+                    u.tree().nodes.iter().filter(|n| n.role == role && n.full.min.x > 200.0).nth(k).map(|n| n.full.center())
+                };
+                go(&mut a, None, false, false);
+                let at = go(&mut a, None, false, false).unwrap();
+                let to = at + emath::vec2(60.0, by);
+                go(&mut a, Some(at), true, true);
+                go(&mut a, Some(to), true, false);
+                go(&mut a, Some(to), true, false);
+                let mut px = u.g.pixels().to_vec();
+                let at = ((to.x * 1.5) as i32, (to.y * 1.5) as i32);
+                u.lifted().expect("正在拖").show_on(&mut px, 1860, at);
+                let raw = px.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+                let path = format!("{dir}/drag-{name}-{dark}.png");
+                image::RgbaImage::from_raw(1860, 1000, raw).unwrap().save(path).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ compile_error!("Dction 只支持 Windows");
 
 mod ai;
 mod ask;
+mod diag;
 mod element;
 mod flow;
 mod gesture;
@@ -49,6 +50,10 @@ const OPEN_DIALOGS: &[&str] = &[
     "editor",
     "action",
     "options",
+    "options-actions",
+    "options-ai",
+    "options-updates",
+    "options-search",
     "modifiers",
     "exception",
     "import",

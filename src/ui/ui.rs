@@ -17,6 +17,7 @@ use emath::{pos2, vec2, Pos2, Rect, Vec2};
 use super::access::{Builder, Remote, Role, Tree};
 use super::apps::{Icons, Pic};
 use super::gfx::{font, strong, Font, Gfx, Text};
+use super::ghost::Lift;
 use super::icons::Icon;
 use super::text::Field;
 use super::theme::{mix, motion, Palette};
@@ -260,6 +261,10 @@ pub struct Ui {
     last: Instant,
     /// 本遍只处理输入，不画。
     pub(super) mute: bool,
+    /// 正在排的这一行被搜索筛掉了：不画，也不响应。里面是原来的 `mute`。
+    hidden: Option<bool>,
+    /// 搜索词，小写；不为空时 `group` 里只留对得上的行。
+    pub find: Vec<String>,
     /// 状态刚变，需要再画一遍。
     again: bool,
     animating: bool,
@@ -307,6 +312,12 @@ pub struct Ui {
     tip: Option<(Id, Instant)>,
     tip_draw: Option<(Rect, String)>,
     tip_seen: bool,
+    /// 按住了可以拖的东西：它在哪里，按在哪一点。
+    pub grab: Option<(Rect, Pos2)>,
+    /// 这一帧正在拖。
+    pub dragging: bool,
+    /// 被拖的东西原来的样子。
+    lift: Option<Lift>,
     pub icons: Icons,
     pub(super) acc: Builder,
     /// 最近一个行标题或字段标题，作为后面控件的名字。
@@ -332,6 +343,8 @@ impl Ui {
             now,
             last: now,
             mute: false,
+            hidden: None,
+            find: Vec::new(),
             again: false,
             animating: false,
             wake: None,
@@ -369,6 +382,9 @@ impl Ui {
             tip: None,
             tip_draw: None,
             tip_seen: false,
+            grab: None,
+            dragging: false,
+            lift: None,
             icons: Icons::default(),
             acc: Builder::default(),
             label: String::new(),
@@ -403,6 +419,11 @@ impl Ui {
                 break;
             }
         }
+        match self.grab {
+            Some((r, from)) => self.lift = Lift::copy(&mut self.g, r, from, self.pal.elevated, CTRL_RADIUS),
+            None if !self.dragging => self.lift = None,
+            None => {}
+        }
         Ok(match (self.animating, self.wake) {
             (true, _) => Next::Animate,
             (_, Some(d)) => Next::After(d),
@@ -419,6 +440,8 @@ impl Ui {
         self.cursor = Cursor::Arrow;
         self.tip_seen = false;
         self.tip_draw = None;
+        self.grab = None;
+        self.dragging = false;
         self.acc.reset();
         self.label.clear();
         if self.input.remote.iter().any(|(_, r)| *r == Remote::Close) {
@@ -526,6 +549,11 @@ impl Ui {
     }
 
     /// 当前作用域下的控件标识。
+    /// 正在拖的东西，拖起来以后才有。
+    pub fn lifted(&self) -> Option<&Lift> {
+        self.lift.as_ref().filter(|_| self.dragging)
+    }
+
     pub(super) fn key(&self, v: impl Hash) -> Id {
         id((self.scope, v))
     }
@@ -795,7 +823,7 @@ impl Ui {
     // ------------------------------------------------------------ 交互
 
     pub(super) fn pointer_in(&self, r: Rect) -> bool {
-        let Some(m) = self.input.mouse else {
+        let Some(m) = self.input.mouse.filter(|_| self.hidden.is_none()) else {
             return false;
         };
         let behind = match self.layer {
@@ -812,6 +840,9 @@ impl Ui {
 
     /// 可点击区域。`focusable` 决定能否用 Tab 到达。
     pub fn interact(&mut self, key: Id, r: Rect, focusable: bool) -> Resp {
+        if self.hidden.is_some() {
+            return Resp { id: key, ..Default::default() };
+        }
         let over = self.pointer_in(r);
         let live = self.layer >= self.modals;
         let pressed = over && self.input.pressed && self.active.is_none();
@@ -1805,34 +1836,74 @@ impl Ui {
         w: f32,
         f: impl FnOnce(&mut Self, &mut Rows),
     ) -> f32 {
+        let key = self.key(("group", title));
+        let known = self.heights.get(&key).copied().unwrap_or(0.0);
         let h = self
             .g
             .layout(title, font(13.0), w, false)
             .map_or(17.0, |t| t.h);
-        self.text(
-            pos2(at.x, at.y + h / 2.0),
-            title,
-            font(13.0),
-            self.pal.text_muted,
-            w,
-        );
+        // 一行都没留下的组整个不显示
+        if known > 0.0 {
+            self.text(
+                pos2(at.x, at.y + h / 2.0),
+                title,
+                font(13.0),
+                self.pal.text_muted,
+                w,
+            );
+        }
         let top = at.y + h + 8.0;
-        let key = self.key(("group", title));
-        let known = self.heights.get(&key).copied().unwrap_or(0.0);
         let card = Rect::from_min_size(pos2(at.x, top), vec2(w, known));
-        self.fill(card, 12.0, self.pal.card);
-        self.stroke(card, 12.0, 1.0, self.pal.border);
-        let outer = self.region(key, Role::Group, title, card);
+        if known > 0.0 {
+            self.fill(card, 12.0, self.pal.card);
+            self.stroke(card, 12.0, 1.0, self.pal.border);
+        }
+        let outer = match known > 0.0 || self.find.is_empty() {
+            true => self.region(key, Role::Group, title, card),
+            false => self.acc.current(),
+        };
         let mut rows = Rows::new(pos2(at.x + 18.0, top + 4.0), w - 36.0);
+        if !self.find.is_empty() {
+            rows.group = Some(title.to_lowercase());
+        }
         f(self, &mut rows);
+        self.hide(false);
         self.acc.leave(outer);
-        let real = rows.y + 4.0 - top;
+        let real = if rows.first { 0.0 } else { rows.y + 4.0 - top };
         self.remember(key, real);
+        if rows.first {
+            return at.y;
+        }
         top + real + 24.0
+    }
+
+    /// 后面的内容不画也不响应，或者恢复原样。
+    fn hide(&mut self, on: bool) {
+        if let Some(m) = self.hidden.take() {
+            self.mute = m;
+        }
+        if on {
+            self.hidden = Some(std::mem::replace(&mut self.mute, true));
+        }
+    }
+
+    /// 刚排的这一行被搜索筛掉了。
+    pub fn hidden(&self) -> bool {
+        self.hidden.is_some()
     }
 
     /// 标题与说明在左、控件在右的一行；返回控件区右端中点。
     pub fn row(&mut self, rows: &mut Rows, title: &str, desc: &str, reserve: f32) -> Pos2 {
+        let words = std::mem::take(&mut rows.words);
+        if let Some(g) = &rows.group {
+            let all = format!("{g} {title} {desc} {words}").to_lowercase();
+            let miss = !self.find.iter().all(|w| all.contains(w.as_str()));
+            self.hide(miss);
+            if miss {
+                rows.icon = None;
+                return pos2(rows.x + rows.w, rows.y);
+            }
+        }
         self.name_next(title);
         let indent = if rows.icon.is_some() { 32.0 } else { 0.0 };
         if !std::mem::take(&mut rows.first) {
@@ -1936,6 +2007,10 @@ pub struct Rows {
     first: bool,
     /// 下一行标题前的图标。
     icon: Option<Icon>,
+    /// 正在搜索时是这一组的名字，小写。
+    group: Option<String>,
+    /// 下一行还能用这些词搜到。
+    words: String,
 }
 
 impl Rows {
@@ -1946,11 +2021,18 @@ impl Rows {
             w,
             first: true,
             icon: None,
+            group: None,
+            words: String::new(),
         }
     }
     /// 给下一行配图标。
     pub fn icon(&mut self, i: Icon) -> &mut Self {
         self.icon = Some(i);
+        self
+    }
+    /// 下一行里可选的内容，搜索时也算。
+    pub fn words(&mut self, w: &str) -> &mut Self {
+        w.clone_into(&mut self.words);
         self
     }
     pub fn at(&self) -> Pos2 {

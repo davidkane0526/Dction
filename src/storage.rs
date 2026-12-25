@@ -1060,7 +1060,9 @@ pub fn import_from_folder(
     if clipboard_applied {
         candidate.extended_clipboard = backup.extended_clipboard;
     }
-    if let Some(options) = imported_options {
+    if let Some(mut options) = imported_options {
+        // 给 AI 的完全权限只能在这台电脑上亲手打开，不能随文件带进来
+        options.ai_full &= cfg.options.ai_full;
         candidate.options = options;
     }
     candidate

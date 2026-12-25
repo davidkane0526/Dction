@@ -8,7 +8,7 @@ use ecolor::Color32;
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::access::Role;
-use super::actions::{Act, Drag, Many, New};
+use super::actions::{Act, Drag, Many, New, LIFTED};
 use super::apps::Pic;
 use super::app::{App, Confirm, Dialog, Tone};
 use super::dialogs::{ProfileState, RuleState};
@@ -754,6 +754,7 @@ impl App {
                 acts.push(Act::FoldAll(open));
             }
         }
+        let held = self.actions.step_drag.held().map(|(k, from)| (unit(&node, k as usize), from));
         // 停用了的块，里面的也不会执行
         let asleep = |k: usize| {
             let off = |b: &Block| b.start > 0 && node.extra[b.start - 1].disabled;
@@ -813,6 +814,14 @@ impl App {
                     open = Some((k, ui.input.mouse.unwrap_or(r.center())));
                 }
                 let lifted = taken.as_ref().is_some_and(|t| t.contains(&k));
+                if let Some((_, from)) = held.as_ref().filter(|(t, _)| t.contains(&k)) {
+                    // 整块一起拖的，连成一片
+                    let r = r.intersect(col.body);
+                    ui.grab = Some((ui.grab.map_or(r, |(all, _)| all.union(r)), *from));
+                }
+                if lifted {
+                    ui.g.fade = LIFTED;
+                }
                 let chosen = if several { picked.contains(&k) } else { k == now };
                 if lifted || chosen && on_action && taken.is_none() {
                     ui.fill(r, CTRL_RADIUS, pal.selected);
@@ -942,6 +951,7 @@ impl App {
                         acts.push(Act::StepOn(k, v));
                     }
                 }
+                ui.g.fade = 1.0;
             }
             let count = rows.len();
             // 接在最后的“再加一个”

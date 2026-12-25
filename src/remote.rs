@@ -42,7 +42,7 @@ pub enum Call {
     Ai(AiCall, String),
 }
 
-/// AI 助手能让正在运行的 Dction 做的事。没有“启用”：只有用户能打开动作。
+/// AI 助手能让正在运行的 Dction 做的事。启用和删除要用户给了完全权限才行。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiCall {
     /// 只问开关打开了没有
@@ -52,6 +52,8 @@ pub enum AiCall {
     Create(serde_json::Value),
     Update(u64, serde_json::Value),
     Run(u64),
+    Enable(u64, bool),
+    Delete(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

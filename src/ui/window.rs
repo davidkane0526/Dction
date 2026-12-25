@@ -41,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::access::{self, Host};
 use super::app::{App, Cmd, Pick, Wake, CAPTION_H, CAPTION_W, TITLEBAR_H};
 use super::gfx::Gfx;
+use super::ghost::Ghost;
 use super::material::{native_host, native_trim, MaterialKind, MaterialSession};
 use super::platform::{round_window_corners, trim_working_set, MAIN_WINDOW_TITLE};
 use super::state::UiStateFile;
@@ -95,6 +96,8 @@ struct Win {
     /// 有辅助工具来问过之后才有。
     host: Option<Arc<Host>>,
     changes: Option<access::Changes>,
+    /// 拖动列表里的东西时跟着鼠标的半透明条目。
+    ghost: Ghost,
 }
 
 thread_local! {
@@ -164,6 +167,7 @@ pub fn run(config: AppConfig, state: UiStateFile, launch: LaunchOptions) -> Resu
             reattached: None,
             host: None,
             changes: None,
+            ghost: Ghost::default(),
         })
     });
     // 显示之前先挂好材质并画完一帧
@@ -517,6 +521,7 @@ impl Win {
                 // 绘制目标失效：下一帧重建
                 crate::logs::warn("界面", format!("绘制失败，重建后再试：{e}"));
                 self.ui = None;
+        self.ghost.close();
                 return self.schedule(Some(Duration::from_millis(100)));
             }
         }
@@ -524,6 +529,7 @@ impl Win {
             ui.g.round_corners(RADIUS * scale);
         }
         present(self.hwnd, &ui.g, self.layered);
+        self.ghost.set(ui.lifted());
         if let Some(h) = &self.host {
             self.changes = Some(h.publish(ui.tree()));
         }
@@ -906,6 +912,7 @@ impl Win {
     /// 窗口已隐藏：释放绘制层、材质与排版缓存，只留引擎和托盘。
     fn release(&mut self) {
         self.ui = None;
+        self.ghost.close();
         if let Some(h) = &self.host {
             h.publish(access::Tree::default());
         }
@@ -1204,6 +1211,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     };
                     TrackMouseEvent(&mut t);
                 }
+                w.ghost.follow();
                 w.input(|i| i.mouse = Some(pos2(x as f32 / s, y as f32 / s)));
             });
             return 0;
