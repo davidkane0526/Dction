@@ -315,7 +315,7 @@ pub struct Blocks {
     pub blocks: Vec<Block>,
     /// 每一步缩进几层。
     pub depth: Vec<usize>,
-    /// 没配上对的“如果”“重复”“否则”“结束”有几个。
+    /// 没配上对的“如果”“重复”“编组”“否则”“结束”有几个。
     pub loose: usize,
 }
 
@@ -326,7 +326,7 @@ impl Blocks {
         for (i, k) in kinds.iter().enumerate() {
             let mut depth = open.len();
             match k {
-                ActionKind::If { .. } | ActionKind::Repeat { .. } => {
+                k if k.is_opener() => {
                     open.push(out.blocks.len());
                     out.blocks.push(Block {
                         start: i,
@@ -371,6 +371,12 @@ impl Blocks {
     fn split_at(&self, i: usize) -> Option<Block> {
         self.blocks.iter().copied().find(|b| b.other == Some(i))
     }
+}
+
+/// 第 `i` 个在用户看来是第几步，一共几步；“否则”“结束”和编组不算。
+pub fn step_number(kinds: &[&ActionKind], i: usize) -> (usize, usize) {
+    let count = |k: &[&ActionKind]| k.iter().filter(|k| !k.is_mark()).count();
+    (count(&kinds[..(i + 1).min(kinds.len())]).max(1), count(kinds).max(1))
 }
 
 /// 走到哪一步。没有配对的“否则”和“结束”直接跳过。
@@ -427,7 +433,7 @@ impl<'a> Walk<'a> {
             };
             self.at += 1;
             match kind {
-                ActionKind::If { .. } | ActionKind::Repeat { .. } if off(i) => self.skip(i),
+                k if k.is_opener() && off(i) => self.skip(i),
                 ActionKind::If { .. } => return Next::Ask(i),
                 ActionKind::Repeat { times: 0 } => self.skip(i),
                 ActionKind::Repeat { times } => {
@@ -441,7 +447,7 @@ impl<'a> Walk<'a> {
                         self.at = b.end;
                     }
                 }
-                ActionKind::End => {}
+                ActionKind::End | ActionKind::Group { .. } => {}
                 _ if off(i) => {}
                 _ => return Next::Run(i),
             }

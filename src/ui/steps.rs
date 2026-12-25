@@ -16,10 +16,6 @@ pub fn blocks(n: &ActionNode) -> Blocks {
     Blocks::new(&step_kinds(n))
 }
 
-fn is_opener(k: &ActionKind) -> bool {
-    matches!(k, ActionKind::If { .. } | ActionKind::Repeat { .. })
-}
-
 /// 菜单带着子项、屏蔽按键只对触发键有意义，这两种只能排在最前。
 pub fn first_is_fixed(n: &ActionNode) -> bool {
     n.kind.is_folder() || matches!(n.kind, ActionKind::KeyBlocking { .. })
@@ -191,9 +187,9 @@ pub fn fold_mut(n: &mut ActionNode, k: usize) -> &mut bool {
     }
 }
 
-/// 断点能不能设在这一步：“重复”“否则”“结束”只管走向，不会停在上面。
+/// 断点能不能设在这一步：“重复”“编组”“否则”“结束”只管走向，不会停在上面。
 pub fn can_pause(k: &ActionKind) -> bool {
-    !matches!(k, ActionKind::Repeat { .. } | ActionKind::Else | ActionKind::End) && !k.is_folder()
+    !k.is_mark() && !matches!(k, ActionKind::Repeat { .. }) && !k.is_folder()
 }
 
 pub fn paused(n: &ActionNode, k: usize) -> bool {
@@ -228,6 +224,54 @@ pub fn unfold_to(n: &mut ActionNode, k: usize) {
     }
 }
 
+/// 选中的这些能不能编成一组：要连在一起，也还放得下。
+pub fn groupable(n: &ActionNode, picked: &[usize]) -> Option<Range<usize>> {
+    let all = whole(n, &picked.iter().copied().collect());
+    let part = *all.first()?..all.last()? + 1;
+    let fits = n.extra.len() + 2 <= MAX_EXTRA_STEPS;
+    (part.len() == all.len() && !stays(n, part.start) && fits).then_some(part)
+}
+
+/// 编成一组，返回编组所在的位置。
+pub fn group_steps(n: &mut ActionNode, picked: &[usize], name: String) -> Option<usize> {
+    let part = groupable(n, picked)?;
+    let mut v = unpack(n);
+    v.insert(part.end, end());
+    let kind = ActionKind::Group { name };
+    v.insert(part.start, ActionStep { kind, ..Default::default() });
+    pack(n, v);
+    Some(part.start)
+}
+
+/// 这些步是不是正好一个编组。
+pub fn is_group(n: &ActionNode, picked: &[usize]) -> bool {
+    let Some(&k) = picked.first() else { return false };
+    matches!(step_kinds(n).get(k), Some(ActionKind::Group { .. })) && picked.iter().copied().eq(unit(n, k))
+}
+
+/// 取消第 `k` 步的编组，里面的动作留着。
+/// 排第一的动作不能停用也不能先等待，遇到这种返回假，什么也不改。
+pub fn ungroup(n: &mut ActionNode, k: usize) -> bool {
+    let Some(b) = blocks(n).starting(k) else { return false };
+    let mut v = unpack(n);
+    if k == 0 && v.get(1).is_some_and(|s| b.end > 1 && (s.disabled || s.delay_ms > 0)) {
+        return false;
+    }
+    if b.end < v.len() {
+        v.remove(b.end);
+    }
+    v.remove(k);
+    pack(n, v);
+    true
+}
+
+/// 所有块都收起或展开。
+pub fn fold_all(n: &mut ActionNode, on: bool) {
+    for b in blocks(n).blocks {
+        *fold_mut(n, b.start) = on;
+    }
+}
+
 fn end() -> ActionStep {
     ActionStep {
         kind: ActionKind::End,
@@ -238,7 +282,7 @@ fn end() -> ActionStep {
 /// 把新动作放在第 `at` 步；“如果”和“重复”连同“结束”一起加。
 pub fn insert_step(n: &mut ActionNode, at: usize, kind: ActionKind) {
     let at = at.clamp(1, n.extra.len() + 1) - 1;
-    let opener = is_opener(&kind);
+    let opener = kind.is_opener();
     n.extra.insert(
         at,
         ActionStep {
@@ -255,6 +299,11 @@ pub fn insert_step(n: &mut ActionNode, at: usize, kind: ActionKind) {
 pub fn place_after(n: &ActionNode, k: usize) -> usize {
     let blocks = blocks(n);
     let k = k.min(n.extra.len());
+    // 收着的块看不见里面，接在整块后面
+    let hidden = hidden(n, k);
+    if !hidden.is_empty() {
+        return if blocks.depth[k] > 0 { hidden.end } else { n.extra.len() + 1 };
+    }
     if blocks.starting(k).is_some() || blocks.depth[k] > 0 || blocks.is_else(k) {
         k + 1
     } else {
@@ -276,13 +325,13 @@ pub fn else_fits(n: &ActionNode, at: usize) -> bool {
 pub fn after_retype(n: &mut ActionNode, k: usize, old: Option<Block>) {
     let now = step_kinds(n)[k].clone();
     let Some(b) = old else {
-        if is_opener(&now) && n.extra.len() < MAX_EXTRA_STEPS {
+        if now.is_opener() && n.extra.len() < MAX_EXTRA_STEPS {
             n.extra.insert(k, end());
         }
         return;
     };
     let mut gone = Vec::new();
-    if !is_opener(&now) && b.end <= n.extra.len() {
+    if !now.is_opener() && b.end <= n.extra.len() {
         gone.push(b.end);
     }
     if !matches!(now, ActionKind::If { .. }) {
@@ -379,6 +428,28 @@ mod tests {
         assert_eq!((delete_steps(&mut menu, &[0, 1]), list(&menu)), (1, vec![2]));
         let many = vec![two[0].clone(); MAX_EXTRA_STEPS + 2];
         assert_eq!(paste_steps(&mut menu, 0, &many), None);
+    }
+
+    #[test]
+    fn groups_need_neighbours_and_keep_blocks_whole() {
+        let kinds = |n: &ActionNode| step_kinds(n).iter().map(|k| k.type_index()).collect::<Vec<_>>();
+        let mut n = node(&[4, 15, 5, 18, 7]);
+        assert_eq!(groupable(&n, &[0, 4]), None, "不连着的不能编");
+        assert_eq!(groupable(&n, &[0, 1]), Some(0..4), "“如果”整块进来");
+        assert_eq!(group_steps(&mut n, &[0, 1], "甲".into()), Some(0));
+        assert_eq!(kinds(&n), [26, 4, 15, 5, 18, 18, 7]);
+        assert!(is_group(&n, &[0, 1, 2, 3, 4, 5]) && !is_group(&n, &[0, 1]));
+        // 收着时新动作接在外面
+        *fold_mut(&mut n, 0) = true;
+        assert_eq!(place_after(&n, 0), 7);
+        n.extra[0].delay_ms = 5;
+        assert!(!ungroup(&mut n, 0), "会丢掉等待时间");
+        n.extra[0].delay_ms = 0;
+        assert!(ungroup(&mut n, 0));
+        assert_eq!(kinds(&n), [4, 15, 5, 18, 7]);
+        // 菜单只能排第一，不能编进去
+        let menu = node(&[0, 4]);
+        assert_eq!((groupable(&menu, &[0, 1]), groupable(&menu, &[1])), (None, Some(1..2)));
     }
 
     #[test]

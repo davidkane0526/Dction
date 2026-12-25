@@ -288,7 +288,7 @@ impl Telling {
         let pal = ui.pal;
         let w = ui.size.x - PAD * 2.0;
         let mut done = head(ui, Icon::Warning, pal.warning, &self.f.title, zh);
-        let n = self.f.step + 1;
+        let n = self.f.number;
         let title = match (self.f.began, self.f.steps, zh) {
             (false, _, true) => "没有执行".to_owned(),
             (false, _, false) => "Did not run".to_owned(),
@@ -986,6 +986,7 @@ mod tests {
             node: 7,
             title: "表单".into(),
             step: 1,
+            number: 2,
             steps: 2,
             began: true,
             name: "核对".into(),
@@ -1024,6 +1025,7 @@ mod tests {
             node: 1,
             title: "填写表单".into(),
             step: 3,
+            number: 2,
             steps: 6,
             began: true,
             name: "核对 “合计”文字 等于 10000".into(),

@@ -32,6 +32,8 @@ pub struct Hit {
     node: u64,
     /// 第几个动作里的第几段文字
     step: usize,
+    /// 给用户看的第几步
+    number: usize,
     field: usize,
     title: String,
     kind: ActionKind,
@@ -104,13 +106,15 @@ fn find(cfg: &AppConfig, what: &str, case: bool, reach: Reach, selected: Option<
     }
     for root in roots(cfg, reach, selected) {
         root.each(&mut |n| {
-            for (step, k) in super::steps::step_kinds(n).into_iter().enumerate() {
+            let kinds = super::steps::step_kinds(n);
+            for (step, k) in kinds.iter().copied().enumerate() {
                 for (field, t) in k.clone().texts_mut().into_iter().enumerate() {
                     let spans = spans(t, what, case);
                     if !spans.is_empty() && out.len() < MAX_HITS {
                         out.push(Hit {
                             node: n.id,
                             step,
+                            number: crate::flow::step_number(&kinds, step).0,
                             field,
                             title: n.name.clone(),
                             kind: k.clone(),
@@ -280,8 +284,8 @@ impl App {
                         let (before, hit, after) = around(h);
                         let kind = ActionKind::type_name_by_index(h.kind.type_index(), zh);
                         let mut place = match zh {
-                            true => format!("{} · 第 {} 步 {kind}", h.title, h.step + 1),
-                            false => format!("{} · Step {} {kind}", h.title, h.step + 1),
+                            true => format!("{} · 第 {} 步 {kind}", h.title, h.number),
+                            false => format!("{} · Step {} {kind}", h.title, h.number),
                         };
                         if h.spans.len() > 1 {
                             place += &match zh {

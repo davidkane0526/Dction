@@ -18,7 +18,7 @@ pub const GROUPS: [(&str, &str, &[usize]); 6] = [
     ("按键与文字", "Keys and text", &[1, 3, 4, 5, 12, 2]),
     ("打开", "Open", &[6, 7, 8, 0]),
     ("操作窗口", "Work in windows", &[19, 20, 21, 22, 23]),
-    ("判断与脚本", "Logic and scripts", &[24, 25, 15, 16, 17, 14, 13]),
+    ("判断与脚本", "Logic and scripts", &[24, 25, 15, 16, 17, 26, 14, 13]),
     ("系统", "System", &[10, 9, 11]),
     ("收尾", "End", &[18]),
 ];
@@ -51,6 +51,7 @@ fn about(i: usize, zh: bool) -> (&'static str, &'static str) {
         23 => (tr(zh, "把某个程序的窗口切到前面", "Bring an app's window to the front"), "activate focus 激活 前台"),
         24 => (tr(zh, "执行到这里停下来，让你填写、选择或确认", "Pause and let you type, choose or confirm"), "ask input prompt password 输入 密码 安全码 验证码 确认 弹窗"),
         25 => (tr(zh, "不符合就停下，后面的不执行", "Stop here unless a condition holds"), "check verify assert 校对 检查 金额 确认"),
+        26 => (tr(zh, "给几个动作起个名字，方便收起和整理", "Name some steps so they are easy to fold and move"), "group folder section 分组 整理 归类"),
         _ => ("", ""),
     }
 }

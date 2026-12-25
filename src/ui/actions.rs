@@ -12,8 +12,9 @@ use super::gfx::font;
 use super::icons::Icon;
 use super::state::Page;
 use super::steps::{
-    can_pause, copy_steps, delete_step, delete_steps, fold_mut, hidden, insert_step, move_step,
-    neighbor, paste_steps, pause_mut, paused, step_kinds, unit, whole,
+    can_pause, copy_steps, delete_step, delete_steps, fold_all, fold_mut, group_steps, hidden,
+    insert_step, is_group, move_step, neighbor, paste_steps, pause_mut, paused, shown, step_kinds,
+    ungroup, unit, whole,
 };
 use super::tr;
 use super::tree::*;
@@ -45,6 +46,8 @@ pub struct ActionsState {
     pub app_menu: Option<u64>,
     drag: Drag,
     /// 正在拖动的步骤，编号是第几步。
+    /// 拖动栏宽时，按下的地方离栏边多远
+    pub grip: f32,
     pub step_drag: Drag,
     /// 一起选中的几步属于哪个触发器、是哪些；只选一步时不用它。
     pub step_marks: (u64, BTreeSet<usize>),
@@ -134,6 +137,7 @@ pub enum Act {
     Steps(Vec<usize>, Many),
     /// 收起或展开第几步的“如果”“重复”。
     Fold(usize, bool),
+    FoldAll(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,6 +149,9 @@ pub enum Many {
     Walk,
     /// 设断点
     Pause(bool),
+    /// 编成一组
+    Group,
+    Ungroup,
     Copy,
     Cut,
     /// 粘贴在它们后面
@@ -476,6 +483,12 @@ impl App {
             let on = !part.iter().any(|k| paused(&n, *k));
             acts.push(Act::Steps(self.picked_steps(), Many::Pause(on)));
         }
+        if ui.shortcut(b'G' as u16, true, false, false) {
+            acts.push(Act::Steps(self.picked_steps(), Many::Group));
+        }
+        if ui.shortcut(b'G' as u16, true, true, false) && is_group(&n, &self.picked_steps()) {
+            acts.push(Act::Steps(self.picked_steps(), Many::Ungroup));
+        }
         for (vk, up) in [(vk::UP, true), (vk::DOWN, false)] {
             if ui.shortcut(vk, true, false, false) {
                 acts.extend(neighbor(&n, now, up).map(|g| Act::MoveStep(now, g)));
@@ -499,6 +512,14 @@ impl App {
                 }
             }
             Act::Step(k) => self.change_step(k),
+            Act::FoldAll(on) => {
+                let Some(ins) = &self.inspect else { return };
+                let (mut n, now) = (ins.result(), ins.step);
+                fold_all(&mut n, on);
+                let at = shown(&n).into_iter().rfind(|k| *k <= now).unwrap_or(0);
+                self.actions.step_marks.1.clear();
+                self.change_steps(at, |old| *old = n);
+            }
             Act::StepOn(k, on) => {
                 let now = self.inspect.as_ref().map_or(0, |i| i.step);
                 self.change_steps(now, |n| {
@@ -799,6 +820,43 @@ impl App {
                     }
                 });
                 return;
+            }
+            Many::Group => {
+                let kinds = step_kinds(&n);
+                let count = kinds
+                    .iter()
+                    .filter(|k| matches!(k, ActionKind::Group { .. }))
+                    .count()
+                    + 1;
+                let name = match zh {
+                    true => format!("第 {count} 组"),
+                    false => format!("Group {count}"),
+                };
+                let mut to = n.clone();
+                let Some(at) = group_steps(&mut to, &part, name) else {
+                    let t = tr(
+                        zh,
+                        "只能把连在一起的动作编成一组",
+                        "Only steps next to each other can be grouped",
+                    );
+                    return self.toast(Tone::Info, t.into());
+                };
+                self.change_steps(at, |n| *n = to);
+                self.note_apart();
+            }
+            Many::Ungroup => {
+                let mut to = n.clone();
+                if !ungroup(&mut to, first) {
+                    let t = tr(
+                        zh,
+                        "组里第一个动作停用了或要先等待，不能排在最前面。请先启用它并去掉等待。",
+                        "The first step in this group is disabled or waits first, so it cannot lead. Enable it and clear its wait.",
+                    );
+                    return self.toast(Tone::Warning, t.into());
+                }
+                let at = first.min(to.extra.len());
+                self.change_steps(at, |n| *n = to);
+                self.note_apart();
             }
             Many::On(on) => {
                 let now = self.inspect.as_ref().map_or(0, |i| i.step);
@@ -1184,7 +1242,11 @@ impl Rows<'_> {
             node.name.clone()
         };
         if !node.extra.is_empty() {
-            sub += &format!(" +{}", node.extra.len());
+            let (_, n) = crate::flow::step_number(&step_kinds(node), 0);
+            sub = match zh {
+                true => format!("{n} 步 · {sub}"),
+                false => format!("{n} steps · {sub}"),
+            };
         }
         let missing = matches!(node.condition.scope, ExceptionScope::Exception(_))
             && self.cfg.app_of(node).is_none();

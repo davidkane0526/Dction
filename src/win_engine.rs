@@ -135,8 +135,10 @@ pub struct Failure {
     pub node: u64,
     /// 触发器的名称
     pub title: String,
-    /// 从 0 数起
+    /// 从 0 数起，连“结束”这类也算
     pub step: usize,
+    /// 给用户看的第几步
+    pub number: usize,
     /// 假表示动手之前就发现缺东西，一步也没做
     pub began: bool,
     pub steps: usize,
@@ -1932,9 +1934,21 @@ fn execute_part(
             st.notify_ui();
         }
     };
+    let picked = |i: usize| part.as_ref().is_none_or(|p| p.steps.contains(&i));
+    let disabled = |i: usize| i.checked_sub(1).is_some_and(|i| node.extra[i].disabled);
+    // 停用了的块，里面的也都不执行
+    let mut asleep = vec![false; kinds.len()];
+    for b in flow::Blocks::new(&kinds).blocks {
+        if disabled(b.start) && picked(b.start) {
+            asleep[b.start..b.end].fill(true);
+        }
+    }
     let off = |i: usize| {
-        part.as_ref().is_some_and(|p| !p.steps.contains(&i))
-            || i.checked_sub(1).is_some_and(|i| node.extra[i].disabled && part.as_ref().is_none_or(|p| p.steps.len() > 1))
+        // 只执行编组里的几步时，编组本身不必选上
+        let left_out = !picked(i) && !matches!(kinds[i], ActionKind::Group { .. });
+        left_out
+            || asleep[i]
+            || disabled(i) && picked(i) && part.as_ref().is_none_or(|p| p.steps.len() > 1)
     };
     let preflight = preflight(&kinds, &off);
     // 点名只执行一步时不必再停下来问
@@ -1954,7 +1968,8 @@ fn execute_part(
         return;
     };
     if let Ok(mut st) = state.lock() {
-        let at = format!("第 {}/{} 步", step + 1, kinds.len());
+        let (number, steps) = flow::step_number(&kinds, step);
+        let at = format!("第 {number}/{steps} 步");
         let msg = format!("“{}”{at} {name}: {why}，后面的动作不再执行", log_title(node));
         st.push_line(logs::Level::Error, msg);
         let zh = st.config.language == UiLanguage::Chinese;
@@ -1962,7 +1977,8 @@ fn execute_part(
             node: node.id,
             title: node.name.clone(),
             step,
-            steps: kinds.len(),
+            number,
+            steps,
             began: preflight.is_ok(),
             name: kinds[step].auto_name(&[], zh),
             why,
@@ -2059,7 +2075,8 @@ fn run_steps(
         }
         if kinds[i].is_step() || kinds.len() > 1 {
             let ms = began.elapsed().as_millis();
-            log_to_state(state, format!("第 {}/{} 步做完，用时 {ms} 毫秒", i + 1, kinds.len()));
+            let (n, all) = flow::step_number(kinds, i);
+            log_to_state(state, format!("第 {n}/{all} 步做完，用时 {ms} 毫秒"));
         }
     }
 }
@@ -2084,7 +2101,8 @@ fn pause_at(
 ) -> Result<Hold, Halt> {
     let zh = state.lock().map(|s| s.config.language == UiLanguage::Chinese).unwrap_or(true);
     let name = kinds[i].auto_name(&[], zh);
-    let at = format!("{}/{}", i + 1, kinds.len());
+    let (n, all) = flow::step_number(kinds, i);
+    let at = format!("{n}/{all}");
     let text = match zh {
         true => format!("接下来是第 {at} 步：{name}"),
         false => format!("Next is step {at}: {name}"),
@@ -2456,7 +2474,11 @@ fn execute_single(node: &ActionNode, state: &Arc<Mutex<EngineState>>, stop: &Arc
         }
         ActionKind::MenuSeparator | ActionKind::KeyBlocking { .. } => {}
         // 走向由 execute_action_node 决定，操作窗口的也在那里执行
-        ActionKind::If { .. } | ActionKind::Else | ActionKind::Repeat { .. } | ActionKind::End => {}
+        ActionKind::If { .. }
+        | ActionKind::Else
+        | ActionKind::Repeat { .. }
+        | ActionKind::Group { .. }
+        | ActionKind::End => {}
         ActionKind::ClickElement { .. }
         | ActionKind::FillElement { .. }
         | ActionKind::ReadElement { .. }
@@ -8004,6 +8026,35 @@ mod tests {
         assert_eq!(run(part(&[0, 3])), 20);
         // 单独点名执行一个停用的步骤，就执行它
         assert_eq!(run(part(&[2])), 12);
+    }
+
+    /// 编组照常依次执行；停用编组整组不做；只点名里面一步也能执行。
+    #[test]
+    fn groups_run_through_or_not_at_all() {
+        use crate::model::ActionStep;
+        let kind = |kind| ActionStep { kind, ..Default::default() };
+        let group = || kind(ActionKind::Group { name: "填表".into() });
+        let mut node = ActionNode {
+            kind: set_step("gr_a", "1").kind,
+            extra: vec![group(), set_step("gr_b", "1"), set_step("gr_c", "1"), kind(ActionKind::End), set_step("gr_d", "1")],
+            ..Default::default()
+        };
+        let vars = ["gr_a", "gr_b", "gr_c", "gr_d"];
+        let run = |node: &ActionNode, steps: Option<Vec<usize>>| {
+            vars.iter().for_each(|v| assert!(flow::set_var(v, "")));
+            let state = Arc::new(Mutex::new(EngineState::new(AppConfig::default())));
+            let part = steps.map(|steps| Part { steps, walk: false });
+            execute_part(node, part, &state, &Arc::new(AtomicBool::new(false)));
+            vars.map(|v| if flow::var(v).is_empty() { '-' } else { '1' }).iter().collect::<String>()
+        };
+        assert_eq!(run(&node, None), "1111");
+        assert_eq!(run(&node, Some(vec![2])), "-1--");
+        assert_eq!(run(&node, Some(vec![3, 4, 5])), "--11");
+        node.extra[0].disabled = true;
+        // 停用的编组里有没填完的，也不妨碍别的
+        node.extra[2].kind = ActionKind::default_for_index(19);
+        assert_eq!(run(&node, None), "1--1");
+        assert_eq!(run(&node, Some(vec![2])), "-1--");
     }
 
     /// 断点处停下来：只走一步、继续、停止各是什么结果。

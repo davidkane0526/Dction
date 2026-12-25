@@ -573,6 +573,16 @@ impl Ctx<'_> {
                 self.target(ui, rows, ed, target, Want::Window);
                 self.patience(ui, rows, None, go_on);
             }
+            ActionKind::Group { name } => {
+                let hint = tr(zh, "例如 填写收件人", "e.g. Fill in the recipient");
+                field(ui, rows, tr(zh, "编组名称", "Group name"), name, hint);
+                let t = tr(
+                    zh,
+                    "把相关的动作放在一起，方便收起、整组移动或停用。不影响执行顺序：还是从上到下，做完一个再做下一个。",
+                    "Keeps related steps together so you can fold, move or disable them at once. The order does not change: steps still run top to bottom.",
+                );
+                rows.y += ui.hint(rows.at(), rows.w, t);
+            }
             ActionKind::Else => {
                 let t = tr(
                     zh,
@@ -584,8 +594,8 @@ impl Ctx<'_> {
             ActionKind::End => {
                 let t = tr(
                     zh,
-                    "“如果”或“重复”到这里为止，后面的动作照常执行。",
-                    "The If or Repeat block ends here. Later steps run as usual.",
+                    "“如果”“重复”或编组到这里为止，后面的动作照常执行。",
+                    "The If, Repeat or group ends here. Later steps run as usual.",
                 );
                 rows.y += ui.hint(rows.at(), rows.w, t);
             }

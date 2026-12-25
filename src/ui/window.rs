@@ -697,6 +697,7 @@ fn set_cursor(c: Cursor) {
         Cursor::Arrow => IDC_ARROW,
         Cursor::Text => IDC_IBEAM,
         Cursor::Grab => IDC_SIZEALL,
+        Cursor::Sides => IDC_SIZEWE,
     };
     unsafe { SetCursor(LoadCursorW(null_mut(), name)) };
 }

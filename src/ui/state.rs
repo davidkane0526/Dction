@@ -140,6 +140,9 @@ pub struct UiStateFile {
     pub window_pos: Option<[f32; 2]>,
     #[serde(default)]
     pub window_size: Option<[f32; 2]>,
+    /// 主界面四栏各占多宽（比例），没拖动过时自动安排
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<[f32; 4]>,
 }
 
 fn default_true() -> bool {
@@ -182,6 +185,7 @@ impl Default for UiStateFile {
             selected_node_id: None,
             window_pos: None,
             window_size: None,
+            columns: None,
         }
     }
 }

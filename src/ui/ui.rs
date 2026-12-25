@@ -231,6 +231,8 @@ pub enum Cursor {
     Arrow,
     Text,
     Grab,
+    /// 左右拖动改宽度
+    Sides,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -861,6 +863,11 @@ impl Ui {
             double,
             right: over && self.input.right && self.active.is_none(),
         }
+    }
+
+    /// 按下以后还没松开，指针移到外面也算。
+    pub fn holding(&self, r: &Resp) -> bool {
+        self.active == Some(r.id)
     }
 
     /// 指针落在里面另一个控件上时，这一块仍算存在，只是不响应鼠标。

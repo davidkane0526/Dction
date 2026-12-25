@@ -1147,7 +1147,9 @@ pub struct ActionStep {
 }
 
 /// 一个触发器最多追加几步
-pub const MAX_EXTRA_STEPS: usize = 32;
+pub const MAX_EXTRA_STEPS: usize = 255;
+/// 编组名称的长度上限。
+pub const MAX_GROUP_NAME: usize = 60;
 /// 步与步之间最长等待
 pub const MAX_STEP_DELAY_MS: u32 = 600_000;
 
@@ -1413,6 +1415,8 @@ pub enum ActionKind {
         times: u32,
     },
     End,
+    /// 起了名字的一组动作，到配对的 `End` 为止；只为了好整理，照常依次执行。
+    Group { name: String },
     // 操作别的程序的窗口。`go_on`：没做成时照样执行后面的动作
     ClickElement {
         #[serde(default)]
@@ -1547,7 +1551,7 @@ fn store_name(id: &str) -> &str {
 
 impl ActionKind {
     /// 种类总数，编号从 0 到这里（不含）。
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 27;
 
     fn is_new(&self) -> bool {
         (13..Self::COUNT).contains(&self.type_index())
@@ -1557,8 +1561,22 @@ impl ActionKind {
     pub fn is_flow(&self) -> bool {
         matches!(
             self,
-            ActionKind::If { .. } | ActionKind::Else | ActionKind::Repeat { .. } | ActionKind::End
+            ActionKind::If { .. }
+                | ActionKind::Else
+                | ActionKind::Repeat { .. }
+                | ActionKind::End
+                | ActionKind::Group { .. }
         )
+    }
+
+    /// 后面跟着一段，到配对的“结束”为止。
+    pub fn is_opener(&self) -> bool {
+        matches!(self, ActionKind::If { .. } | ActionKind::Repeat { .. } | ActionKind::Group { .. })
+    }
+
+    /// 只为了分段，不算一步。
+    pub fn is_mark(&self) -> bool {
+        matches!(self, ActionKind::Else | ActionKind::End | ActionKind::Group { .. })
     }
 
     /// 操作别的程序的窗口和控件。
@@ -1627,6 +1645,7 @@ impl ActionKind {
             ActionKind::ActivateWindow { .. } => 23,
             ActionKind::Ask { .. } => 24,
             ActionKind::Check { .. } => 25,
+            ActionKind::Group { .. } => 26,
             ActionKind::MenuSeparator => 99,
         }
     }
@@ -1804,6 +1823,7 @@ impl ActionKind {
                 },
                 limit_s: 10,
             },
+            26 => ActionKind::Group { name: String::new() },
             _ => ActionKind::KeyCombination {
                 key: None,
                 modifiers: ModifierFlags::default(),
@@ -1842,6 +1862,7 @@ impl ActionKind {
                 23 => "切换到窗口",
                 24 => "询问",
                 25 => "核对",
+                26 => "编组",
                 _ => "动作",
             }
         } else {
@@ -1872,6 +1893,7 @@ impl ActionKind {
                 23 => "Switch to window",
                 24 => "Ask me",
                 25 => "Check",
+                26 => "Group",
                 _ => "Action",
             }
         }
@@ -1914,6 +1936,7 @@ impl ActionKind {
             ActionKind::ActivateWindow { .. } => "WIN",
             ActionKind::Ask { .. } => "ASK",
             ActionKind::Check { .. } => "CHECK",
+            ActionKind::Group { .. } => "GROUP",
         }
     }
 
@@ -2230,7 +2253,8 @@ impl ActionKind {
             }
             ActionKind::Repeat { times } if zh => format!("重复 {times} 次"),
             ActionKind::Repeat { times } => format!("Repeat {times} times"),
-            ActionKind::Else | ActionKind::End => {
+            ActionKind::Group { name } if !name.trim().is_empty() => name.trim().to_owned(),
+            ActionKind::Else | ActionKind::End | ActionKind::Group { .. } => {
                 Self::type_name_by_index(self.type_index(), zh).into()
             }
         }
@@ -2509,6 +2533,7 @@ impl ActionKind {
             ActionKind::CreateEmail { to, cc, bcc, subject, body } => vec![to, cc, bcc, subject, body],
             ActionKind::MakeScreenshot { folder, prefix, suffix, .. } => vec![folder, prefix, suffix],
             ActionKind::RunScript { code, .. } => vec![code],
+            ActionKind::Group { name } => vec![name],
             ActionKind::SetVariable { value, .. } => vec![value],
             ActionKind::If { test } | ActionKind::Check { test, .. } => {
                 let mut v = vec![&mut test.value];
@@ -2650,6 +2675,11 @@ fn clamp_action_kind(kind: &mut ActionKind) {
             *slot = (*slot).min(EXTENDED_CLIPBOARD_SLOTS - 1);
         }
         ActionKind::Repeat { times } => *times = (*times).min(MAX_REPEAT),
+        ActionKind::Group { name } => {
+            if let Some((cut, _)) = name.char_indices().nth(MAX_GROUP_NAME) {
+                name.truncate(cut);
+            }
+        }
         ActionKind::RunScript { limit_s, .. } => *limit_s = (*limit_s).min(MAX_SCRIPT_S),
         ActionKind::ClickElement { wait_s, .. }
         | ActionKind::FillElement { wait_s, .. }

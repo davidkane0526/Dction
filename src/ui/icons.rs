@@ -115,6 +115,9 @@ pub enum Icon {
     Ask,
     Verify,
     Lock,
+    Group,
+    FoldAll,
+    UnfoldAll,
     History,
     Replace,
     Eye,
@@ -162,6 +165,7 @@ impl Icon {
             ActionKind::ActivateWindow { .. } => Icon::Window,
             ActionKind::Ask { .. } => Icon::Ask,
             ActionKind::Check { .. } => Icon::Verify,
+            ActionKind::Group { .. } => Icon::Group,
         }
     }
 }
@@ -217,10 +221,18 @@ fn path_data(icon: Icon) -> &'static str {
         Icon::Terminal => {
             "M12 19h8 M4 17l6-6-6-6"
         }
-        // lucide: variable
+        // lucide: tag
         Icon::Variable => {
-            "M8 21s-4-3-4-9 4-9 4-9 M16 3s4 3 4 9-4 9-4 9 M15 9L9 15 M9 9L15 15"
+            "M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z M7.5 7.5h.01"
         }
+        // lucide: group
+        Icon::Group => {
+            "M3 7V5c0-1.1.9-2 2-2h2 M17 3h2c1.1 0 2 .9 2 2v2 M21 17v2c0 1.1-.9 2-2 2h-2 M7 21H5c-1.1 0-2-.9-2-2v-2 M8 7h5a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z M11 12h5a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z"
+        }
+        // lucide: chevrons-down-up
+        Icon::FoldAll => "M7 20l5-5 5 5 M7 4l5 5 5-5",
+        // lucide: chevrons-up-down
+        Icon::UnfoldAll => "M7 15l5 5 5-5 M7 9l5-5 5 5",
         // lucide: git-branch
         Icon::Branch => {
             "M15 6a9 9 0 0 0-9 9V3 M15 6a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z M3 18a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z"

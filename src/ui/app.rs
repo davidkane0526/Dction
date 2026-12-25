@@ -1798,6 +1798,7 @@ mod tests {
             node,
             title: "表单".into(),
             step: 2,
+            number: 2,
             steps: 3,
             began: true,
             name: "核对".into(),
@@ -2094,7 +2095,7 @@ mod tests {
         }
         let row = |a: &mut App, u: &mut Ui, name: &str| {
             let t = tree(a, u);
-            let n = t.nodes.iter().find(|n| n.role == Role::ListItem && n.name.starts_with(name));
+            let n = t.nodes.iter().find(|n| n.role == Role::ListItem && n.rect.min.x > 400.0 && n.name.contains(name));
             let r = n.unwrap_or_else(|| panic!("没有 {name}")).rect;
             pos2(r.min.x + 40.0, r.center().y)
         };
@@ -2117,6 +2118,75 @@ mod tests {
         draw(&mut a, &mut u);
         let left: Vec<_> = root(&a, 1).extra.iter().map(|s| s.kind.type_index()).collect();
         assert_eq!(left, [6]);
+    }
+
+    /// 选几步编成一组，改名，再取消；都能撤销。
+    #[test]
+    fn steps_can_be_grouped_and_released() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.actions.selected = Some(13);
+        draw(&mut a, &mut u);
+        for i in [7, 4, 7] {
+            a.act(Act::AddStep(ActionKind::default_for_index(i)));
+            draw(&mut a, &mut u);
+        }
+        let kinds = |a: &App| root(a, 1).extra.iter().map(|s| s.kind.type_index()).collect::<Vec<_>>();
+        a.act(Act::Step(1));
+        let step = a.click_step(2, false, true).unwrap();
+        a.act(Act::Step(step));
+        press(&mut a, &mut u, b'G' as u16, true);
+        draw(&mut a, &mut u);
+        assert_eq!(kinds(&a), [26, 7, 4, 18, 7]);
+        assert_eq!(a.inspect.as_ref().unwrap().step, 1, "停在编组上，好起名字");
+        remote(&mut a, &mut u, Role::Edit, "编组名称", Remote::Text("填地址".into()));
+        a.flush_edits();
+        assert_eq!(root(&a, 1).extra[0].kind.auto_name(&[], true), "填地址");
+        // 全部收起，再全部展开
+        remote(&mut a, &mut u, Role::Button, "全部收起", Remote::Press);
+        draw(&mut a, &mut u);
+        assert!(root(&a, 1).extra[0].folded);
+        remote(&mut a, &mut u, Role::Button, "全部展开", Remote::Press);
+        draw(&mut a, &mut u);
+        assert!(!root(&a, 1).extra[0].folded);
+        a.act(Act::Steps(vec![1, 2, 3, 4], super::super::actions::Many::Ungroup));
+        draw(&mut a, &mut u);
+        assert_eq!(kinds(&a), [7, 4, 7]);
+        a.undo();
+        assert_eq!(kinds(&a), [26, 7, 4, 18, 7]);
+    }
+
+    /// 拖动两栏之间：只有这两栏变，窗口变大后比例不变，双击还原。
+    #[test]
+    fn columns_can_be_resized() {
+        let (mut a, mut u) = (app("actions"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        draw(&mut a, &mut u);
+        let cols = |a: &mut App, u: &mut Ui| {
+            let t = tree(a, u);
+            ["应用", "触发器", "依次执行的动作", "配置"]
+                .map(|n| t.nodes.iter().find(|x| x.role == Role::Group && x.name == n).unwrap().rect)
+        };
+        let was = cols(&mut a, &mut u);
+        let grip = pos2(was[1].max.x + 4.0, was[1].center().y);
+        u.input.mouse = Some(grip);
+        (u.input.down, u.input.pressed, u.input.clicks) = (true, true, 1);
+        draw(&mut a, &mut u);
+        u.input.mouse = Some(grip - vec2(30.0, 0.0));
+        u.input.down = true;
+        draw(&mut a, &mut u);
+        u.input.mouse = Some(grip - vec2(30.0, 0.0));
+        u.input.released = true;
+        draw(&mut a, &mut u);
+        let now = cols(&mut a, &mut u);
+        assert!((now[1].width() - was[1].width() + 30.0).abs() < 1.0, "{was:?} {now:?}");
+        assert!((now[2].width() - was[2].width() - 30.0).abs() < 1.0);
+        assert_eq!((now[0], now[3]), (was[0], was[3]));
+        a.state.columns = Some([0.0, 0.0, 0.0, 1.0]);
+        let tight = cols(&mut a, &mut u);
+        assert!(tight.iter().all(|r| r.width() >= 139.0), "再怎么拖也留得下");
+        a.state.columns = None;
+        assert_eq!(cols(&mut a, &mut u), was);
     }
 
     /// “如果”收起来以后里面的看不见；要看里面的某一步会自己展开。

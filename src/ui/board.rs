@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use ecolor::Color32;
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
 use super::access::Role;
@@ -13,7 +14,7 @@ use super::app::{App, Confirm, Dialog, Tone};
 use super::dialogs::{ProfileState, RuleState};
 use super::kind_picker::{Choice, KindPicker};
 use super::steps::{
-    after_retype, blocks, can_move, can_pause, copy_steps, else_fits, first_is_fixed, hidden, neighbor, paused, place_after,
+    after_retype, blocks, can_move, can_pause, copy_steps, groupable, is_group, else_fits, first_is_fixed, hidden, neighbor, paused, place_after,
     removal, shown, step_kinds, unfold_to, unit,
 };
 use super::editor::{new_special, way_name, Ctx, Editor, WAYS};
@@ -23,9 +24,10 @@ use super::state::Page;
 use super::text::TextOpt;
 use super::tr;
 use super::tree::{find_node, node_has_parent, replace_node};
-use super::ui::{id, vk, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
+use super::ui::{id, vk, Cursor, MenuItem, Rows, Ui, CTRL_H, CTRL_RADIUS};
 use super::validate::{takes_left_click, validate_action};
 use super::widgets::Note;
+use crate::flow::{step_number, Block};
 use crate::templates::secrets_in;
 use crate::model::{
     AskHow,
@@ -36,7 +38,38 @@ const GAP: f32 = 8.0;
 const HEAD: f32 = 44.0;
 const FOOT: f32 = 44.0;
 const STEP_H: f32 = 52.0;
+/// 步骤栏里序号占的宽度。
+const RAIL: f32 = 26.0;
 const EDIT_DELAY: Duration = Duration::from_millis(500);
+
+/// 应用、触发器、动作、配置四栏最窄能到多少；加起来放得进最小的窗口。
+const MIN_COLUMNS: [f32; 4] = [140.0, 180.0, 216.0, 300.0];
+
+/// 四栏的宽度，`saved` 是用户拖过的比例。
+fn columns(w: f32, saved: Option<[f32; 4]>) -> [f32; 4] {
+    let ok = saved.filter(|s| s.iter().all(|x| x.is_finite() && *x >= 0.0) && s.iter().sum::<f32>() > 0.0);
+    let want = match ok {
+        Some(s) => {
+            let sum: f32 = s.iter().sum();
+            s.map(|x| x / sum * w)
+        }
+        None => {
+            let apps = (w * 0.16).clamp(158.0, 320.0);
+            let steps = (w * 0.22).clamp(226.0, 480.0);
+            let config = (w * 0.33).clamp(330.0, 820.0);
+            [apps, w - apps - steps - config, steps, config]
+        }
+    };
+    // 太窄的补到最窄，从有富余的栏里匀出来
+    let gap = |i: usize| want[i] - MIN_COLUMNS[i];
+    let lack: f32 = (0..4).map(|i| (-gap(i)).max(0.0)).sum();
+    let spare: f32 = (0..4).map(|i| gap(i).max(0.0)).sum();
+    if lack <= 0.0 || spare <= 0.0 {
+        return want;
+    }
+    let keep = (1.0 - lack / spare).max(0.0);
+    std::array::from_fn(|i| MIN_COLUMNS[i] + gap(i).max(0.0) * keep)
+}
 
 /// 列表只看哪一种触发器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,10 +237,8 @@ impl App {
             pos2(full.max.x - 12.0, full.max.y - 12.0),
         );
         let w = area.width() - GAP * 3.0;
-        let apps = (w * 0.17).clamp(164.0, 320.0);
-        let steps = (w * 0.2).clamp(188.0, 460.0);
-        let config = (w * 0.34).clamp(340.0, 820.0);
-        let list = w - apps - steps - config;
+        let sizes = columns(w, self.state.columns);
+        let [apps, list, steps, config] = sizes;
         let mut x = area.min.x;
         let mut next = |w: f32| {
             let r = Rect::from_min_size(pos2(x, area.min.y), vec2(w, area.height()));
@@ -219,6 +250,7 @@ impl App {
         ui.scoped("list", |ui| self.triggers(ui, list, &mut acts));
         ui.scoped("steps", |ui| self.steps(ui, steps, &mut acts));
         ui.scoped("config", |ui| self.inspector(ui, config, &mut acts));
+        self.grips(ui, area, sizes);
         self.commit_inspect(ui);
         if !ui.modal_open() {
             let target = self.selected_folder();
@@ -227,6 +259,49 @@ impl App {
         for a in acts {
             self.act(a);
             ui.redo();
+        }
+    }
+
+    /// 两栏之间的空隙：拖动改宽度，双击恢复自动。平时不画线，指上去才显示手柄。
+    fn grips(&mut self, ui: &mut Ui, area: Rect, sizes: [f32; 4]) {
+        let zh = self.zh();
+        let total: f32 = sizes.iter().sum();
+        let mut x = area.min.x;
+        for i in 0..3 {
+            let left = x;
+            x += sizes[i] + GAP;
+            let r = Rect::from_min_max(pos2(x - GAP - 1.0, area.min.y), pos2(x + 1.0, area.max.y));
+            let resp = ui.interact(id(("grip", i)), r, false);
+            let tip = tr(zh, "拖动调整宽度，双击恢复自动", "Drag to resize; double-click to reset");
+            ui.acc.set(resp.id, |n| {
+                n.name = tr(zh, "调整栏宽", "Resize columns").to_owned();
+                n.help = tip.to_owned();
+            });
+            let held = ui.holding(&resp);
+            if resp.hovered || held {
+                ui.cursor = Cursor::Sides;
+                let bar = Rect::from_center_size(r.center(), vec2(4.0, 48.0));
+                ui.fill(bar, 2.0, if held { ui.pal.accent } else { ui.pal.text_hint });
+                ui.tooltip(&resp, bar, tip);
+            }
+            if resp.double {
+                self.state.columns = None;
+                self.mark_state_dirty();
+                ui.redo();
+            } else if let Some(m) = ui.input.mouse.filter(|_| held) {
+                if resp.pressed {
+                    self.actions.grip = m.x - (left + sizes[i]);
+                }
+                let both = sizes[i] + sizes[i + 1];
+                let w = (m.x - self.actions.grip - left).clamp(MIN_COLUMNS[i], both - MIN_COLUMNS[i + 1]);
+                if (w - sizes[i]).abs() >= 0.5 {
+                    let mut new = sizes;
+                    (new[i], new[i + 1]) = (w, both - w);
+                    self.state.columns = Some(new.map(|w| w / total));
+                    self.mark_state_dirty();
+                    ui.redo();
+                }
+            }
         }
     }
 
@@ -625,7 +700,7 @@ impl App {
 
     fn steps(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
         let zh = self.zh();
-        let n = self.inspect.as_ref().map_or(0, |i| i.base.extra.len() + 1);
+        let n = self.inspect.as_ref().map_or(0, |i| step_number(&step_kinds(&i.base), 0).1);
         let picked = self.picked_steps();
         let several = self.actions.step_marks.1.len() > 1
             && self.inspect.as_ref().is_some_and(|i| i.base.id == self.actions.step_marks.0);
@@ -633,7 +708,14 @@ impl App {
             true => tr(zh, "已选中的步骤", "Selected steps"),
             false => tr(zh, "依次执行的动作", "Actions, in order"),
         };
-        let n = if several { picked.len() } else { n };
+        let n = match &self.inspect {
+            Some(i) if several => {
+                let base = i.result();
+                let kinds = step_kinds(&base);
+                picked.iter().filter(|k| !kinds[**k].is_mark()).count()
+            }
+            _ => n,
+        };
         let col = column(ui, r, title, Some(Icon::Steps), n, 1);
         let mods = self.config.user_mod_names();
         let Some(ins) = &self.inspect else {
@@ -660,9 +742,32 @@ impl App {
         let mut clicked = None;
         let rows = shown(&node);
         let all = blocks(&node);
+        let kinds = step_kinds(&node);
+        if !all.blocks.is_empty() {
+            let open = all.blocks.iter().any(|b| hidden(&node, b.start).is_empty());
+            let (icon, tip) = match open {
+                true => (Icon::FoldAll, tr(zh, "全部收起", "Collapse all")),
+                false => (Icon::UnfoldAll, tr(zh, "全部展开", "Expand all")),
+            };
+            let b = Rect::from_center_size(pos2(r.max.x - 24.0, col.head.y), Vec2::splat(CTRL_H));
+            if ui.icon_button("fold-all", b, icon, false, tip).clicked {
+                acts.push(Act::FoldAll(open));
+            }
+        }
+        // 停用了的块，里面的也不会执行
+        let asleep = |k: usize| {
+            let off = |b: &Block| b.start > 0 && node.extra[b.start - 1].disabled;
+            all.blocks.iter().any(|b| b.start < k && k <= b.end && off(b))
+        };
         ui.scroll_box("list", col.body, |ui, top| {
             let w = col.body.width() - 8.0;
             let pal = ui.pal;
+            // 左边一条线串起所有步骤，从头到尾
+            let rail = top.x + 14.0;
+            let line = |ui: &Ui, from: f32, to: f32| {
+                ui.fill(Rect::from_min_max(pos2(rail - 0.75, from), pos2(rail + 0.75, to)), 0.0, pal.divider);
+            };
+            let start = top.y;
             for (row, &k) in rows.iter().enumerate() {
                 let r = Rect::from_min_size(
                     top + vec2(0.0, row as f32 * (STEP_H + 2.0)),
@@ -670,14 +775,17 @@ impl App {
                 );
                 let step = k.checked_sub(1).map(|k| &node.extra[k]);
                 let kind = step.map_or(&node.kind, |s| &s.kind);
-                let on = step.is_none_or(|s| !s.disabled || ActionKind::needs_opening(s.kind.type_index()));
+                if !col.body.expand(STEP_H).intersects(r) && !ui.acc.on {
+                    continue;
+                }
+                let on = !asleep(k) && step.is_none_or(|s| !s.disabled || ActionKind::needs_opening(s.kind.type_index()));
                 let sw =
                     Rect::from_center_size(pos2(r.max.x - 30.0, r.center().y), vec2(42.0, 24.0));
                 // “否则”和“结束”只是标记，停用没有意义
                 let step = step.filter(|s| !ActionKind::needs_opening(s.kind.type_index()));
                 let inside = hidden(&node, k);
                 // 列很窄，缩进到第三层为止
-                let mut indent = depth[k].min(3) as f32 * 14.0;
+                let mut indent = RAIL + depth[k].min(3) as f32 * 14.0;
                 let block = all.starting(k).is_some();
                 let arrow = Rect::from_center_size(pos2(r.min.x + 10.0 + indent, r.center().y), vec2(20.0, 28.0));
                 if block {
@@ -719,10 +827,28 @@ impl App {
                     _ => Pic::Glyph(glyph),
                 };
                 ui.pic(pic, pos2(r.min.x + 20.0 + indent, cy), 22.0, pal.text_muted);
-                if paused(&node, k) {
-                    let c = pos2(r.min.x + 11.0 + indent, cy - 11.0);
-                    ui.circle(c, 5.5, pal.canvas);
-                    ui.circle(c, 4.0, pal.danger);
+                let here = |i: usize| i == k || inside.contains(&i);
+                let active = running.is_some_and(here);
+                let brk = paused(&node, k);
+                if kind.is_mark() {
+                    let from = if row > 0 { r.min.y - 2.0 } else { cy };
+                    line(ui, from, r.max.y);
+                } else {
+                    if row > 0 {
+                        line(ui, r.min.y - 2.0, cy - 10.0);
+                    }
+                    line(ui, cy + 10.0, r.max.y);
+                    let (fill, c) = match (active, brk) {
+                        (true, _) => (pal.accent_fill, Color32::WHITE),
+                        (_, true) => (pal.danger, pal.canvas),
+                        _ => (pal.field, pal.text_muted),
+                    };
+                    let c = if on || active || brk { c } else { pal.text_hint };
+                    ui.circle(pos2(rail, cy), 10.0, fill);
+                    let n = step_number(&kinds, k).0.to_string();
+                    ui.text_center(pos2(rail, cy), &n, font(11.0), c);
+                }
+                if brk {
                     ui.acc.set(resp.id, |n| n.help = tr(zh, "断点", "Breakpoint").to_owned());
                 }
                 if block {
@@ -749,10 +875,8 @@ impl App {
                 } else {
                     r.max.x - 10.0
                 };
-                let here = |i: usize| i == k || inside.contains(&i);
                 let why = failed.filter(|f| here(f.step)).map(|f| f.why.as_str());
                 let lost = step.is_none_or(|s| !s.disabled).then(|| lost_secret(&node, k)).flatten();
-                let active = running.is_some_and(here);
                 let (name, sub, warn) = if active {
                     let t = tr(zh, "正在执行", "Running").to_owned();
                     (kind.auto_name(&mods, zh), t, false)
@@ -772,9 +896,8 @@ impl App {
                     let t = ActionKind::type_name_by_index(kind.type_index(), zh).to_owned();
                     (t, tr(zh, "还没填完", "Not set up yet").to_owned(), true)
                 } else if !inside.is_empty() {
-                    let kinds = step_kinds(&node);
                     let bad = inside.clone().any(|i| kinds[i].is_incomplete() || lost_secret(&node, i).is_some());
-                    let count = inside.clone().filter(|i| !ActionKind::needs_opening(kinds[*i].type_index())).count();
+                    let count = inside.clone().filter(|i| !kinds[*i].is_mark()).count();
                     let t = match (bad, zh) {
                         (true, true) => "里面有没填完的动作".to_owned(),
                         (true, false) => "Some steps inside are not set up".to_owned(),
@@ -785,9 +908,19 @@ impl App {
                 } else {
                     let wait = step.map_or(0, |s| s.delay_ms);
                     let sub = match (wait, zh) {
+                        (0, _) if matches!(kind, ActionKind::End) => {
+                            let start = all.blocks.iter().find(|b| b.end == k).map(|b| kinds[b.start]);
+                            match (start, zh) {
+                                (Some(g @ ActionKind::Group { .. }), true) => format!("“{}”到这里为止", g.auto_name(&mods, zh)),
+                                (Some(g @ ActionKind::Group { .. }), false) => format!("Ends \"{}\"", g.auto_name(&mods, zh)),
+                                _ => flow_note(kind, zh).to_owned(),
+                            }
+                        }
                         (0, _) if kind.is_flow() => flow_note(kind, zh).to_owned(),
                         (0, _) => ActionKind::type_name_by_index(kind.type_index(), zh).to_owned(),
-                        (ms, true) => format!("等 {ms} 毫秒后执行"),
+                        (ms, true) if ms % 100 == 0 && ms >= 1000 => format!("先等 {} 秒", ms as f32 / 1000.0),
+                        (ms, false) if ms % 100 == 0 && ms >= 1000 => format!("After {} s", ms as f32 / 1000.0),
+                        (ms, true) => format!("先等 {ms} 毫秒"),
                         (ms, false) => format!("After {ms} ms"),
                     };
                     (kind.auto_name(&mods, zh), sub, false)
@@ -811,6 +944,37 @@ impl App {
                 }
             }
             let count = rows.len();
+            // 接在最后的“再加一个”
+            let end = top.y + count as f32 * (STEP_H + 2.0);
+            let add = Rect::from_min_size(pos2(top.x, end), vec2(w, CTRL_H + 4.0));
+            let resp = ui.interact(id(("add-last", owner)), add, false);
+            let c = add.center().y;
+            let next = match (kinds.len(), zh) {
+                (1, true) => "接着再做一个动作",
+                (1, false) => "Then do another action",
+                (_, true) => "再加一个动作",
+                (_, false) => "Add another action",
+            };
+            ui.acc.set(resp.id, |n| n.name = next.to_owned());
+            let room = kinds.len() <= MAX_EXTRA_STEPS;
+            if room {
+                if resp.hovered {
+                    ui.fill(add, CTRL_RADIUS, pal.hover);
+                }
+                line(ui, end - 2.0, c - 9.0);
+                let fg = if resp.hovered { pal.accent } else { pal.text_hint };
+                ui.icon(Icon::Plus, pos2(rail, c), 14.0, fg);
+                ui.text(pos2(top.x + RAIL + 6.0, c), next, font(13.0), fg, w - RAIL - 10.0);
+                if resp.clicked {
+                    acts.push(Act::Step(rows[count - 1]));
+                    acts.push(Act::PickKind(None));
+                }
+            }
+            let mut foot = add.max.y;
+            if kinds.len() == 1 {
+                let t = tr(zh, "一个触发器可以做好几件事：前一个做完，才做下一个。", "One trigger can do several things. Each starts when the one before is done.");
+                foot += ui.hint(pos2(top.x + RAIL + 6.0, foot + 4.0), w - RAIL - 14.0, t) + 4.0;
+            }
             if let (Some(k), Some(m)) = (dragging, ui.input.mouse) {
                 let g = ((m.y - top.y) / (STEP_H + 2.0)).round().clamp(0.0, count as f32) as usize;
                 let row = g;
@@ -821,7 +985,7 @@ impl App {
                     gap = Some((k, g));
                     // 横线缩进到落下去以后的那一层
                     let level = depth.get(g).map_or(0, |d| *d + usize::from(ends(&node, g)));
-                    let x = top.x + 8.0 + level.min(3) as f32 * 14.0;
+                    let x = top.x + 8.0 + level.min(3) as f32 * 14.0 + RAIL;
                     let y = top.y + row as f32 * (STEP_H + 2.0) - 1.0;
                     let line = Rect::from_min_max(pos2(x, y - 1.0), pos2(top.x + w - 8.0, y + 1.0));
                     ui.fill(line, 1.0, pal.accent);
@@ -830,7 +994,7 @@ impl App {
                 // 拖到边缘时自动滚动
                 ui.reveal_in(Rect::from_center_size(m, Vec2::ZERO), 28.0);
             }
-            count as f32 * (STEP_H + 2.0)
+            foot - start + 6.0
         });
         if let Some((k, at)) = pressed {
             self.actions.step_drag = Drag::Pressed(k, at);
@@ -851,7 +1015,10 @@ impl App {
                 true => picked.clone(),
                 false => unit(&node, k).collect(),
             };
-            let items = self.step_menu(&node, &part, depth[part[0]] == 0);
+            // 编组不影响执行，里面的也能从半路开始
+            let inside = |b: &Block| b.start < part[0] && part[0] <= b.end && !matches!(kinds[b.start], ActionKind::Group { .. });
+            let outer = !all.blocks.iter().any(inside);
+            let items = self.step_menu(&node, &part, outer);
             ui.open_popup(menu, Rect::from_min_size(at, Vec2::ZERO), items, None, 220.0);
         }
         if let Some(i) = ui.take_pick(menu) {
@@ -864,9 +1031,11 @@ impl App {
                 4 => Some(Many::Copy),
                 5 => Some(Many::Cut),
                 6 => Some(Many::Paste),
-                8 => Some(Many::Pause(!picked.iter().any(|k| paused(&node, *k)))),
-                9 => Some(Many::On(!on)),
-                10 => Some(Many::Delete),
+                8 if is_group(&node, &picked) => Some(Many::Ungroup),
+                8 => Some(Many::Group),
+                9 => Some(Many::Pause(!picked.iter().any(|k| paused(&node, *k)))),
+                10 => Some(Many::On(!on)),
+                11 => Some(Many::Delete),
                 _ => None,
             };
             acts.extend(what.map(|w| Act::Steps(part, w)));
@@ -880,7 +1049,7 @@ impl App {
         let tip = if len < MAX_EXTRA_STEPS {
             tip
         } else {
-            tr(zh, "步骤已经加满了", "No more steps can be added")
+            tr(zh, "最多 256 个，已经加满了", "The limit of 256 steps is reached")
         };
         if ui.tool("add-step", plus, Icon::Plus, len < MAX_EXTRA_STEPS, tip) {
             acts.push(Act::PickKind(None));
@@ -900,7 +1069,7 @@ impl App {
             _ if several => tr(zh, "删除选中的步骤", "Delete selected steps"),
             Some(r) if r.len() > 1 => tr(zh, "删除这一整块", "Delete the whole block"),
             None if matches!(step_kinds(&node)[now], ActionKind::End) => {
-                tr(zh, "删除上面的“如果”或“重复”时会一起删", "Removed together with its If or Repeat")
+                tr(zh, "删除这一块的开头时会一起删", "Removed together with the start of its block")
             }
             _ => tr(zh, "删除这一步", "Delete step"),
         };
@@ -910,15 +1079,21 @@ impl App {
                 false => Act::DeleteStep(now),
             });
         }
+        if several {
+            let tip = tr(zh, "把选中的编成一组 (Ctrl+G)", "Group selected steps (Ctrl+G)");
+            if foot_tool(ui, &mut at, Icon::Group, groupable(&node, &picked).is_some(), tip) {
+                acts.push(Act::Steps(picked.clone(), Many::Group));
+            }
+        }
         for (icon, up, tip) in [
             (Icon::ArrowUp, true, tr(zh, "上移，也可以直接拖动", "Move up, or just drag it")),
             (Icon::ArrowDown, false, tr(zh, "下移，也可以直接拖动", "Move down, or just drag it")),
         ] {
             // 栏太窄放不下，可以拖动或用 Ctrl+方向键
-            if r.width() < 250.0 {
+            if several || r.width() < 250.0 {
                 break;
             }
-            let to = neighbor(&node, now, up).filter(|_| !several);
+            let to = neighbor(&node, now, up);
             if foot_tool(ui, &mut at, icon, to.is_some(), tip) {
                 acts.extend(to.map(|g| Act::MoveStep(now, g)));
             }
@@ -953,6 +1128,10 @@ impl App {
             item(Icon::Cut, "剪切", "Cut").note("Ctrl+X").enabled(movable),
             item(Icon::Paste, "粘贴到后面", "Paste after").note("Ctrl+V").enabled(!self.actions.step_clip.is_empty()),
             MenuItem::separator(),
+            match is_group(n, part) {
+                true => item(Icon::Group, "取消编组", "Ungroup").note("Ctrl+Shift+G"),
+                false => item(Icon::Group, "编成一组", "Group").note("Ctrl+G").enabled(groupable(n, part).is_some()),
+            },
             match part.iter().any(|k| paused(n, *k)) {
                 true => item(Icon::Record, "去掉断点", "Remove breakpoint"),
                 false => item(Icon::Record, "加断点", "Add breakpoint"),
@@ -1091,7 +1270,9 @@ impl App {
                         if cx.action_tab(ui, &mut rows, &mut ins.ed) {
                             acts.push(Act::PickKind(Some(step)));
                         }
-                        if let Some(s) = step.checked_sub(1).and_then(|k| ins.ed.node.extra.get_mut(k)) {
+                        // 只管分段和重复的不执行，等待对它们没有作用
+                        let runs = !ins.ed.node.kind.is_mark() && !matches!(ins.ed.node.kind, ActionKind::Repeat { .. });
+                        if let Some(s) = step.checked_sub(1).filter(|_| runs).and_then(|k| ins.ed.node.extra.get_mut(k)) {
                             cx.wait(ui, &mut rows, &mut s.delay_ms);
                         }
                     }
@@ -1242,6 +1423,7 @@ fn flow_note(kind: &ActionKind, zh: bool) -> &'static str {
     match kind {
         ActionKind::If { .. } => tr(zh, "成立时执行下面的动作", "Runs the steps below if true"),
         ActionKind::Else => tr(zh, "不成立时执行下面的动作", "Runs the steps below if not"),
+        ActionKind::Group { .. } => tr(zh, "编组", "Group"),
         ActionKind::Repeat { .. } => tr(zh, "反复执行下面的动作", "Repeats the steps below"),
         _ => tr(zh, "到这里为止", "The block ends here"),
     }
@@ -1271,8 +1453,15 @@ impl App {
         };
         let old = blocks(&ins.result()).starting(k);
         ins.ed.choose(c);
-        if old.is_some() || matches!(ins.ed.node.kind, ActionKind::If { .. } | ActionKind::Repeat { .. }) {
+        if old.is_some() || ins.ed.node.kind.is_opener() {
             self.change_steps(k, |n| after_retype(n, k, old));
+        }
+    }
+
+    /// 接下来的改动单独算一次撤销。
+    pub(super) fn note_apart(&mut self) {
+        if let Some(ins) = &mut self.inspect {
+            ins.noted = false;
         }
     }
 
