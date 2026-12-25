@@ -8173,7 +8173,8 @@ mod tests {
 
     #[test]
     fn a_rest_period_ignores_repeats_but_not_the_run_button() {
-        let engine = KeyManagerEngine::new(AppConfig::default(), false);
+        // 不登记成全局引擎：并行的界面测试会新建引擎，把这里排队的动作停掉
+        let shared = Shared::new(AppConfig::default());
         let mut n = ActionNode {
             id: 77,
             kind: ActionKind::SetVariable {
@@ -8186,10 +8187,10 @@ mod tests {
         };
         let mut go = |rest_s, by_hand| {
             n.rest_s = rest_s;
-            let ok = engine.shared.enqueue_action(Arc::new(n.clone()), by_hand);
+            let ok = shared.enqueue_action(Arc::new(n.clone()), by_hand);
             let end = Instant::now() + Duration::from_secs(5);
             let busy = || {
-                let d = engine.shared.dispatch.lock().unwrap();
+                let d = shared.dispatch.lock().unwrap();
                 !d.queue.is_empty() || !d.running.is_empty()
             };
             while busy() && Instant::now() < end {
