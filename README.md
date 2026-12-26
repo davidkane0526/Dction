@@ -1,6 +1,6 @@
 # Dction
 
-原生 Rust + Direct2D 编写的 Windows 键鼠重映射与自动化工具（支持宏录制、文本模板、弹出菜单、系统控制、例外规则、自定义修饰键、DPAPI 加密扩展剪贴板、DKMaterial v1.3.3 材质引擎与 GitHub Releases 自动更新）。
+原生 Rust + Direct2D 编写的 Windows 键鼠重映射与自动化工具（支持宏录制、文本模板、弹出菜单、系统控制、例外规则、自定义修饰键、DPAPI 加密扩展剪贴板、DKMaterial v1.3.4 材质引擎与 GitHub Releases 自动更新）。
 
 ![Dction 主界面](shots/din-main.png)
 
@@ -37,7 +37,7 @@
     ]
   }
   ```
-- **DKMaterial v1.3.3 材质引擎**：通过 Git 子模块静态接入 `davidkane0526/DKMaterial`（`v1.3.3`），支持桌面亚克力（推荐，支持 1.3 玻璃样式与厚度调节）、持久亚克力、光学液态玻璃、Mica、Mica Alt、Aero 毛玻璃与纯色模式；系统不支持时自动降级。
+- **DKMaterial v1.3.4 材质引擎**：通过 Git 子模块静态接入 `davidkane0526/DKMaterial`（`v1.3.4`），支持桌面亚克力（推荐，支持 1.3 玻璃样式与厚度调节）、持久亚克力、光学液态玻璃、Mica、Mica Alt、Aero 毛玻璃与纯色模式；系统不支持时自动降级。
 - **内置更新通道**：基于 WinHTTP 直连 GitHub Releases（`davidkane0526/Dction`），支持启动静默检查、手动检查、强制 SHA-256 校验、断点/异常回滚与一键替换重启。
 - **配置兼容与迁移**：
   - 首次启动自动从旧目录 `%APPDATA%\KeyManagerRust\keymanager_config.json` 迁移至 `%APPDATA%\Dction\dction_config.json`（保留原目录作为备份）。
@@ -75,7 +75,7 @@ cargo build --release
 
 两个分支都由 GitHub Actions（`CI & Release`）完成：
 1. 在 `windows-latest` 运行全部单元测试；
-2. 在 `windows-latest`（MSVC）编译 `DKMaterial v1.3.3` 静态库，构建单文件版 `dction.exe` 与安装版 `Dction-Setup.exe`（各带 `.sha256`），并实际安装、卸载一遍；
+2. 在 `windows-latest`（MSVC）编译 `DKMaterial v1.3.4` 静态库，构建单文件版 `dction.exe` 与安装版 `Dction-Setup.exe`（各带 `.sha256`），并实际安装、卸载一遍；
 3. 打 Tag、发布 GitHub Release。稳定版会把新版本号提交回 `main`；测试版的版本号只写进安装包，不改分支。
 
 更新日志标题写稳定版的版本号（如 `## [v0.2.0]`），测试版会用同一节。把 `beta` 合进 `main` 时不要用 squash，否则认不出测试过的版本，需要手动触发并选 `minor`。

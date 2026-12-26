@@ -41,7 +41,7 @@ jobs:
         run: cargo test --locked
 
   windows-release:
-    name: Windows Release (MSVC + DKMaterial v1.3.3)
+    name: Windows Release (MSVC + DKMaterial v1.3.4)
     needs: test
     if: >-
       github.event_name != 'pull_request'
@@ -74,7 +74,7 @@ jobs:
       - name: Run Windows unit tests
         run: cargo test --locked
 
-      - name: Build Windows release (static DKMaterial v1.3.3)
+      - name: Build Windows release (static DKMaterial v1.3.4)
         run: cargo build --release --locked
 
       - name: Package executable and SHA-256 checksum

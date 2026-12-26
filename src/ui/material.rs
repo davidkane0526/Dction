@@ -1,4 +1,4 @@
-//! DKMaterial v1.3.3 原生材质绑定：
+//! DKMaterial v1.3.4 原生材质绑定：
 //! - Windows MSVC 静态链接 `third_party/DKMaterial`（`cfg(has_dkmaterial_static)`）
 //! - 其它 Windows 目标（如 GNU）优先动态加载同目录 `DKMaterial.dll`，缺失或失败时回退 `DwmSetWindowAttribute`
 //! - 非 Windows 平台为空实现（纯色背景）
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DKM_ABI_VERSION_1: u32 = 1;
 /// 子模块固定的 DKMaterial 版本。
-pub const DKMATERIAL_VERSION: &str = "1.3.3";
+pub const DKMATERIAL_VERSION: &str = "1.3.4";
 
 /// 玻璃着色：与界面同一套中性灰，不偏蓝。
 const fn glass_rgb(dark: bool) -> u32 {
