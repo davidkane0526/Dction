@@ -214,6 +214,10 @@ fn main() {
     if std::env::args().skip(1).eq(["--mcp"]) {
         return mcp::serve();
     }
+    // 安装包覆盖安装后调用
+    if std::env::args().skip(1).eq(["--refresh-icon"]) {
+        return updater::reload_icons();
+    }
     let cli = match parse_cli_args() {
         Ok(cli) => cli,
         Err(e) => {
@@ -242,6 +246,7 @@ fn main() {
 
     if !standalone {
         updater::cleanup_stale_update_files();
+        updater::refresh_icon(cli.updated);
         script::clean_up();
     }
 

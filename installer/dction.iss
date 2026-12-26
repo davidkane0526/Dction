@@ -56,6 +56,8 @@ en.DesktopIcon=Create a desktop shortcut
 zh.DesktopIcon=创建桌面快捷方式
 en.RunApp=Start Dction
 zh.RunApp=启动 Dction
+en.RefreshIcon=Refreshing shortcuts...
+zh.RefreshIcon=正在刷新快捷方式图标...
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; Flags: unchecked
@@ -69,6 +71,8 @@ Name: "{autoprograms}\Dction"; Filename: "{app}\dction.exe"; IconFilename: "{app
 Name: "{autodesktop}\Dction"; Filename: "{app}\dction.exe"; IconFilename: "{app}\dction.ico"; Tasks: desktopicon
 
 [Run]
+; 覆盖安装后让系统重读图标，已有的快捷方式才会换成新图标
+Filename: "{app}\dction.exe"; Parameters: "--refresh-icon"; StatusMsg: "{cm:RefreshIcon}"; Check: Reinstalled
 Filename: "{app}\dction.exe"; Description: "{cm:RunApp}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
@@ -113,6 +117,11 @@ begin
     DeleteFile(Aside)
   else
     RenameFile(Aside, Exe);
+end;
+
+function Reinstalled(): Boolean;
+begin
+  Result := Aside <> '';
 end;
 
 // 开机启动项由程序自己写入；只在它指向本次安装目录时才清除，不影响单文件版。

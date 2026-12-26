@@ -739,6 +739,46 @@ mod win {
         let _ = std::fs::remove_file(dir.join("dction.update.ps1"));
     }
 
+    /// 软件内更新只换程序，安装目录里给快捷方式用的 `dction.ico` 在这里跟着换。
+    /// 没有这个文件的是免安装的，图标在程序里，刚更新完也要让系统重读。
+    pub fn refresh_icon(updated: bool) {
+        let new = crate::ui::mark::ICO;
+        let ico = std::env::current_exe().map(|p| p.with_file_name("dction.ico"));
+        let stale = ico.is_ok_and(|p| {
+            std::fs::read(&p).is_ok_and(|old| old != new) && std::fs::write(&p, new).is_ok()
+        });
+        if stale || updated {
+            std::thread::spawn(reload_icons);
+        }
+    }
+
+    /// 让系统重读图标。固定在任务栏的不理会总的通知，要等系统清掉旧图后对快捷方式逐个说。
+    pub fn reload_icons() {
+        use windows_sys::Win32::UI::Shell::{
+            SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST,
+            SHCNF_PATHW,
+        };
+        let none = std::ptr::null();
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST | SHCNF_FLUSH, none, none) };
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let Some(data) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) else {
+            return;
+        };
+        for dir in [
+            r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar",
+            r"Microsoft\Windows\Start Menu\Programs",
+        ] {
+            for f in std::fs::read_dir(data.join(dir)).into_iter().flatten().flatten() {
+                let path = f.path();
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                    let path = to_wide(&path.to_string_lossy());
+                    let (event, how) = (SHCNE_UPDATEITEM as i32, SHCNF_PATHW | SHCNF_FLUSH);
+                    unsafe { SHChangeNotify(event, how, path.as_ptr().cast(), none) };
+                }
+            }
+        }
+    }
+
     pub fn open_release_page(url: &str) {
         if !url.starts_with("https://") {
             return;
@@ -759,7 +799,10 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{check_for_updates, cleanup_stale_update_files, download_and_install, open_release_page};
+pub use win::{
+    check_for_updates, cleanup_stale_update_files, download_and_install, open_release_page,
+    refresh_icon, reload_icons,
+};
 
 #[cfg(not(windows))]
 pub fn check_for_updates(_channel: UpdateChannel) -> Result<CheckOutcome, String> {
@@ -776,6 +819,12 @@ pub fn download_and_install(
 
 #[cfg(not(windows))]
 pub fn cleanup_stale_update_files() {}
+
+#[cfg(not(windows))]
+pub fn refresh_icon(_updated: bool) {}
+
+#[cfg(not(windows))]
+pub fn reload_icons() {}
 
 #[cfg(not(windows))]
 pub fn open_release_page(_url: &str) {}

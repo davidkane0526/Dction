@@ -5,6 +5,7 @@
 
 pub mod first_frame;
 pub mod icons;
+pub mod mark;
 pub mod material;
 pub mod platform;
 pub mod state;
@@ -29,7 +30,6 @@ mod ghost;
 mod ime;
 mod kind_picker;
 mod kinds;
-mod mark;
 mod options;
 mod params;
 mod pages;

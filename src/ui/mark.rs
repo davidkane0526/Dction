@@ -1,38 +1,41 @@
 //! 应用图标：标题栏、关于、任务栏和托盘共用。
 //!
-//! 与 `installer/dction.ico` 是同一套图。小尺寸是逐个对齐像素画的，有原尺寸就直接用，
+//! 图都取自 `installer/dction.ico`。小尺寸是逐个对齐像素画的，有原尺寸就直接用，
 //! 没有时从大一号的缩小。
 
 use std::sync::OnceLock;
 
 use image::{imageops, RgbaImage};
 
-/// `mark.png` 里从左到右各图的边长，都靠上放。
-const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 128];
+/// 图标文件，各尺寸从小到大，都是 PNG。
+pub const ICO: &[u8] = include_bytes!("../../installer/dction.ico");
+
+fn frames() -> impl Iterator<Item = Option<RgbaImage>> {
+    let word = |at: usize| Some(u32::from_le_bytes(ICO.get(at..at + 4)?.try_into().ok()?) as usize);
+    (0..ICO[4] as usize).map(move |i| {
+        let (len, from) = (word(14 + i * 16)?, word(18 + i * 16)?);
+        Some(image::load_from_memory(ICO.get(from..from + len)?).ok()?.to_rgba8())
+    })
+}
 
 /// `n` 见方的图标，预乘 Alpha。
 fn draw(n: u32) -> RgbaImage {
-    static SHEET: OnceLock<RgbaImage> = OnceLock::new();
-    let sheet = SHEET.get_or_init(|| {
-        let mut sheet = image::load_from_memory(include_bytes!("mark.png"))
-            .map(|i| i.to_rgba8())
-            .unwrap_or_default();
+    static FRAMES: OnceLock<Vec<RgbaImage>> = OnceLock::new();
+    let frames = FRAMES.get_or_init(|| {
+        let mut all: Vec<_> = frames().flatten().collect();
         // 先预乘再缩小，边缘才不会发黑
-        for p in sheet.pixels_mut() {
+        for p in all.iter_mut().flat_map(|f| f.pixels_mut()) {
             let a = p[3] as u32;
             for c in &mut p.0[..3] {
                 *c = ((*c as u32 * a + 127) / 255) as u8;
             }
         }
-        sheet
+        all
     });
-    let i = SIZES.iter().position(|&s| s >= n).unwrap_or(SIZES.len() - 1);
-    let (x, s) = (SIZES[..i].iter().sum(), SIZES[i]);
-    let one = imageops::crop_imm(sheet, x, 0, s, s).to_image();
-    if s == n {
-        one
-    } else {
-        imageops::resize(&one, n, n, imageops::FilterType::Triangle)
+    match frames.iter().find(|f| f.width() >= n).or(frames.last()) {
+        Some(f) if f.width() == n => f.clone(),
+        Some(f) => imageops::resize(f, n, n, imageops::FilterType::Triangle),
+        None => RgbaImage::new(n, n),
     }
 }
 
@@ -69,6 +72,12 @@ pub fn system_size(small: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icon_file_reads_whole() {
+        let sizes: Vec<_> = frames().map(|f| f.map_or(0, |f| f.width())).collect();
+        assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 128, 256]);
+    }
 
     #[test]
     fn every_size_has_both_keys() {
