@@ -11,7 +11,7 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    link_icon(&manifest_dir.join("installer/dction.ico"));
+    link_resources(&manifest_dir.join("installer/dction.ico"));
     let dk_dir = manifest_dir.join("third_party/DKMaterial");
     if !dk_dir.join("CMakeLists.txt").is_file() {
         println!(
@@ -111,9 +111,10 @@ fn main() {
     }
 }
 
-/// 把图标做成资源放进 dction.exe，文件本身和指向它的快捷方式才有图标。
+/// 把图标和版本信息做成资源放进 dction.exe：文件本身和快捷方式才有图标，
+/// 任务管理器等处才按 “Dction” 显示，而不是用文件名。
 /// 直接写 `.res`（link.exe 能读），不用另外找 rc.exe。
-fn link_icon(ico: &Path) {
+fn link_resources(ico: &Path) {
     println!("cargo:rerun-if-changed={}", ico.display());
     let ico = std::fs::read(ico).expect("读取 dction.ico 失败");
     let word = |at: usize| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap()) as usize;
@@ -142,10 +143,65 @@ fn link_icon(ico: &Path) {
         group.extend((i + 1).to_le_bytes());
     }
     entry(&mut res, 14, 1, &group);
+    entry(&mut res, 16, 1, &version_info());
 
-    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.res");
-    std::fs::write(&path, res).expect("写入 icon.res 失败");
+    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("dction.res");
+    std::fs::write(&path, res).expect("写入 dction.res 失败");
     println!("cargo:rustc-link-arg-bins={}", path.display());
+}
+
+/// `VS_VERSIONINFO`。测试版 `0.2.0-beta.13` 的数字版本是 0.2.0.13，与安装包一致。
+fn version_info() -> Vec<u8> {
+    fn wide(s: &str) -> Vec<u8> {
+        s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    }
+    fn pad(v: &mut Vec<u8>) {
+        v.resize(v.len().next_multiple_of(4), 0);
+    }
+    /// 一个节点：长度、值长度、类型、名称、值、子节点，各部分按 4 字节对齐。
+    fn node(key: &str, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+        let len = if text { value.len() / 2 } else { value.len() } as u16;
+        let mut out = vec![0, 0];
+        out.extend(len.to_le_bytes());
+        out.extend((text as u16).to_le_bytes());
+        out.extend(wide(key));
+        pad(&mut out);
+        out.extend(value);
+        for c in children {
+            pad(&mut out);
+            out.extend(c);
+        }
+        let len = out.len() as u16;
+        out[..2].copy_from_slice(&len.to_le_bytes());
+        out
+    }
+
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let mut n = version.split(['.', '-']).filter_map(|p| p.parse::<u32>().ok());
+    let mut n = || n.next().unwrap_or(0);
+    let (high, low) = (n() << 16 | n(), n() << 16 | n());
+
+    // VS_FIXEDFILEINFO：Windows 程序，没有调试等标志
+    let fixed = [0xFEEF_04BD, 0x1_0000, high, low, high, low, 0x3F, 0, 0x4_0004, 1, 0, 0, 0];
+    let fixed: Vec<u8> = fixed.into_iter().flat_map(u32::to_le_bytes).collect();
+    let strings = [
+        ("FileDescription", "Dction"),
+        ("FileVersion", &version),
+        ("InternalName", "Dction"),
+        ("OriginalFilename", "dction.exe"),
+        ("ProductName", "Dction"),
+        ("ProductVersion", &version),
+    ];
+    let strings: Vec<_> = strings.iter().map(|(k, v)| node(k, true, &wide(v), &[])).collect();
+    // 0409 04B0：英语、Unicode
+    let table = node("040904B0", true, &[], &strings);
+    let lang = node("Translation", false, &[0x09, 0x04, 0xB0, 0x04], &[]);
+    let children = [
+        node("StringFileInfo", true, &[], &[table]),
+        node("VarFileInfo", true, &[], &[lang]),
+    ];
+    node("VS_VERSION_INFO", false, &fixed, &children)
 }
 
 fn emit_rerun_for_dir(dir: &Path) {
