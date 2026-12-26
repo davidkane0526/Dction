@@ -29,6 +29,7 @@ mod ghost;
 mod ime;
 mod kind_picker;
 mod kinds;
+mod mark;
 mod options;
 mod params;
 mod pages;

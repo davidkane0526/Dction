@@ -209,7 +209,9 @@ impl TrayHandle {
         use std::sync::atomic::AtomicBool;
         use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let icon = tray_icon::Icon::from_rgba(make_icon_rgba(32), 32, 32)?;
+        // 按托盘实际大小取图，系统就不用再缩放
+        let n = super::mark::system_size(true);
+        let icon = tray_icon::Icon::from_rgba(super::mark::rgba(n), n, n)?;
         let tray = Rc::new(
             TrayIconBuilder::new()
                 .with_tooltip(tooltip_text(zh, paused))
@@ -303,42 +305,4 @@ fn tooltip_text(zh: bool, paused: bool) -> &'static str {
         (false, true) => "Dction (paused)",
         _ => "Dction",
     }
-}
-
-/// 程序化生成托盘图标 RGBA（强调色圆角方块 + 白色 K），免外部资源文件。
-#[cfg(windows)]
-pub(super) fn make_icon_rgba(size: u32) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let s = size as f32;
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32 / s, y as f32 / s);
-            // 圆角矩形 SDF（边距 6%，圆角 22%）
-            let (cx, cy) = ((fx - 0.5).abs(), (fy - 0.5).abs());
-            let (bx, by, r) = (0.44f32, 0.44f32, 0.20f32);
-            let qx = (cx - (bx - r)).max(0.0);
-            let qy = (cy - (by - r)).max(0.0);
-            let dist = (qx * qx + qy * qy).sqrt() - r;
-            if dist > 0.0 {
-                continue;
-            }
-            // 白色 K：竖笔 + 两条斜笔（线段距离）
-            let seg = |ax: f32, ay: f32, bx2: f32, by2: f32| -> f32 {
-                let (dx, dy) = (bx2 - ax, by2 - ay);
-                let t = (((fx - ax) * dx + (fy - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                let (px, py) = (ax + t * dx - fx, ay + t * dy - fy);
-                (px * px + py * py).sqrt()
-            };
-            let k = seg(0.36, 0.28, 0.36, 0.72)
-                .min(seg(0.64, 0.28, 0.40, 0.50))
-                .min(seg(0.44, 0.52, 0.66, 0.72));
-            let idx = ((y * size + x) * 4) as usize;
-            if k < 0.055 {
-                rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
-            } else {
-                rgba[idx..idx + 4].copy_from_slice(&[0x25, 0x89, 0xFF, 255]);
-            }
-        }
-    }
-    rgba
 }

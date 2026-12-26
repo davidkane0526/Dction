@@ -22,7 +22,6 @@ use super::options::{OptTab, OptView, OptionsState};
 use super::pages::Mods;
 use super::snap_page::SnapEdit;
 use super::state::{ui_state_path, Page, UiPrefs, UiStateFile};
-use super::theme::{mix, Palette};
 use super::tray::{TrayCommand, TrayHandle};
 use super::tree::{find_node, node_has_parent};
 use super::ui::{MenuItem, Ui};
@@ -1347,21 +1346,18 @@ fn held_modifiers() -> ModifierFlags {
     }
 }
 
-/// 应用标志：蓝色键帽加键盘图标。
+/// 应用标志：灰蓝大键加橙色小键。
 pub(super) fn app_mark(ui: &mut Ui, c: Pos2, size: f32) {
-    let r = Rect::from_center_size(c, Vec2::splat(size));
-    let face = r.with_max_y(r.max.y - (size * 0.09).max(1.5));
-    let Palette { accent_fill, .. } = ui.pal;
-    ui.fill(r, size * 0.24, mix(accent_fill, Color32::BLACK, 0.38));
-    ui.fill(face, size * 0.24, accent_fill);
-    ui.icon(Icon::Keyboard, face.center(), size * 0.62, Color32::WHITE);
+    if ui.visible(Rect::from_center_size(c, Vec2::splat(size))) {
+        ui.g.mark(c, size);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::board::Tab;
     use super::super::steps::blocks;
-    use super::super::theme::ThemeMode;
+    use super::super::theme::{Palette, ThemeMode};
     use super::super::ui::{testing, vk, KeyPress};
     use super::super::access::{Remote, Role};
     use super::*;

@@ -46,7 +46,7 @@ use super::material::{native_host, native_trim, MaterialKind, MaterialSession};
 use super::platform::{round_window_corners, trim_working_set, MAIN_WINDOW_TITLE};
 use super::state::UiStateFile;
 use super::theme::{set_motion_enabled, system_animations_enabled, Palette};
-use super::{ask, ime, popup};
+use super::{ask, ime, mark, popup};
 use super::ui::{Cursor, KeyPress, Next, Ui};
 use super::{first_frame, tr, LaunchOptions};
 use crate::ask::Question;
@@ -212,13 +212,15 @@ fn create(app: &App, taskbar: bool) -> Result<HWND, String> {
         });
     unsafe {
         let inst = GetModuleHandleW(null());
-        let mut wc: WNDCLASSW = std::mem::zeroed();
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
         wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
         wc.lpszClassName = class.as_ptr();
-        wc.hIcon = app_icon();
-        RegisterClassW(&wc);
+        wc.hIcon = app_icon(false);
+        wc.hIconSm = app_icon(true);
+        RegisterClassExW(&wc);
         // 不在任务栏显示：交给一个从不显示的窗口拥有
         let owner = if taskbar {
             null_mut()
@@ -274,18 +276,19 @@ fn create(app: &App, taskbar: bool) -> Result<HWND, String> {
     }
 }
 
-fn app_icon() -> HICON {
-    const N: u32 = 32;
-    let mut px = super::tray::make_icon_rgba(N);
+fn app_icon(small: bool) -> HICON {
+    let n = mark::system_size(small);
+    let mut px = mark::rgba(n);
     for p in px.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    let mask = vec![0u8; (N * N / 8) as usize];
+    // 单色蒙版每行按 16 位对齐
+    let mask = vec![0u8; (n.div_ceil(16) * 2 * n) as usize];
     unsafe {
         CreateIcon(
             GetModuleHandleW(null()),
-            N as i32,
-            N as i32,
+            n as i32,
+            n as i32,
             1,
             32,
             mask.as_ptr(),

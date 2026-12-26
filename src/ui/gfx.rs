@@ -182,6 +182,8 @@ pub struct Gfx {
     formats: HashMap<(u16, bool, bool), IDWriteTextFormat>,
     layouts: HashMap<Key, Rc<Text>>,
     icons: HashMap<Icon, ID2D1PathGeometry>,
+    /// 应用标志，按物理像素边长。
+    marks: HashMap<u32, ID2D1Bitmap>,
 }
 
 fn color(c: Color32) -> D2D1_COLOR_F {
@@ -259,6 +261,7 @@ impl Gfx {
                 formats: HashMap::new(),
                 layouts: HashMap::new(),
                 icons: HashMap::new(),
+                marks: HashMap::new(),
             })
         }
     }
@@ -493,6 +496,18 @@ impl Gfx {
                 None,
             )
         };
+    }
+
+    /// 应用标志，按实际像素取图。
+    pub fn mark(&mut self, center: Pos2, size: f32) {
+        let n = (size * self.scale).round().max(1.0) as u32;
+        if !self.marks.contains_key(&n) {
+            let Some(b) = self.bitmap(n, &super::mark::bgra(n)) else {
+                return;
+            };
+            self.marks.insert(n, b);
+        }
+        self.image(&self.marks[&n], center, size);
     }
 
     fn icon_geometry(&mut self, icon: Icon) -> Option<ID2D1PathGeometry> {
