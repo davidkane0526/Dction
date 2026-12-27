@@ -1,1 +1,5 @@
-start
+dction.exe ffa62527441a1532cd279ca910f47641d6ae6c5224d747376947e802d336fa8f 0.2.0-beta.18 / 0.2.0-beta.18
+ffa62527441a1532cd279ca910f47641d6ae6c5224d747376947e802d336fa8f  dction.exe
+Dction-Setup.exe 6e39c3f9de7f804d90cc67d89f33f7ed89a8b9c47590c05a82a3ebf3452a08e5 0.2.0-beta.18                                      / 0.2.0.18            
+6e39c3f9de7f804d90cc67d89f33f7ed89a8b9c47590c05a82a3ebf3452a08e5  Dction-Setup.exe
+installed: Dction 0.2.0-beta.18 C:\Users\runneradmin\AppData\Local\Programs\Dction\
