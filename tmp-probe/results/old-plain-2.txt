@@ -1,0 +1,27 @@
+     0.0 W start
+     2.2 W none
+    20.3 P amp=255 rgb=127,127,127
+    22.0 W main v0c0 glass -
+    38.1 W main v0c0 glass v0c0AWAY
+    70.0 W main v0c1 glass v0c1AWAY
+    86.0 W main v1c1fg glass v1c1behind
+   166.0 W main v1c1fg glass v1c1ownedbehind
+   198.0 W main v1c0fg glass v1c0ownedbehind
+   276.1 P amp=3 rgb=48,52,58
+   277.7 W main v1c0fg glass v1c0behind
+  1914.2 E opened main v1c0fg glass v1c0behind amp=3 rgb=48,52,58
+  1914.6 W close
+  2715.4 W reopen
+  2717.6 W main v0c0 glass -
+  2735.0 P amp=255 rgb=127,127,127
+  2736.4 W main v0c1 glass v0c1AWAY
+  2755.2 W main v1c1 glass v1c1behind
+  2768.4 W main v1c1fg glass v1c1ownedbehind
+  2784.4 W main v1c0fg glass v1c0ownedbehind
+  2846.2 P amp=3 rgb=48,52,58
+  2847.4 W main v1c0fg glass v1c0behind
+  4517.7 E reopened main v1c0fg glass v1c0behind amp=3 rgb=48,52,58
+  4529.3 W click
+  4529.8 W main v1c0 glass v1c0behind
+  4575.2 P amp=3 rgb=48,52,58
+  5733.3 E clicked main v1c0 glass v1c0behind amp=3 rgb=48,52,58

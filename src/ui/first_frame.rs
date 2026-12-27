@@ -19,8 +19,9 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW, GWLP_HWNDPARENT,
-        WM_NCDESTROY, WM_SHOWWINDOW,
+        GetWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, GWLP_HWNDPARENT, GW_HWNDNEXT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, WM_NCDESTROY, WM_SHOWWINDOW,
     };
 
     use crate::ui::material::{native_host, native_ready};
@@ -30,8 +31,15 @@ mod imp {
     const POLL_MS: u32 = 10;
     /// 材质一直不就绪时也要显示窗口。从窗口可见后的第一次轮询算起。
     const LIMIT: Duration = Duration::from_millis(800);
+    /// 两次查看之间最多算这么久。主线程被占住时（第一次激活要加载输入法，可能几百毫秒）没机会
+    /// 查看，材质好了也收不到通知，整段算进去会在材质就绪之后反而按超时处理。
+    const STEP: Duration = Duration::from_millis(50);
     /// 取消隐去后最多等几帧。
     const MAX_FLUSHES: u32 = 6;
+    const SETTLE_TIMER_ID: usize = 0x4443_5447; // "DCTG"
+    const SETTLE_MS: u32 = 50;
+    /// 出现之后再核对玻璃这么多次（约 1 秒）。
+    const SETTLE_CHECKS: u32 = 20;
 
     /// 玻璃不见了，但窗口还在。
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,7 +59,11 @@ mod imp {
         attached: bool,
         /// 材质挂载之后宿主画过的帧数。
         frames: u32,
-        until: Option<Instant>,
+        /// 上次查看的时刻，以及累计等了多久。
+        checked: Option<Instant>,
+        waited: Duration,
+        /// 出现之后还要核对玻璃几次。
+        settle: u32,
     }
 
     thread_local! {
@@ -83,7 +95,9 @@ mod imp {
                 glass: 0,
                 attached: false,
                 frames: 0,
-                until: None,
+                checked: None,
+                waited: Duration::ZERO,
+                settle: 0,
             })
         });
     }
@@ -96,7 +110,8 @@ mod imp {
         let glass = with(window, |e| {
             e.waiting = true;
             e.frames = 0;
-            e.until = None;
+            e.checked = None;
+            e.waited = Duration::ZERO;
             e.glass
         });
         if let Some(g) = glass.filter(|&g| g != 0) {
@@ -185,13 +200,21 @@ mod imp {
                 return None;
             }
             if !visible {
-                e.until = None;
+                e.checked = None;
                 return Some(false);
             }
             let now = Instant::now();
-            let late = now >= *e.until.get_or_insert(now + LIMIT);
+            let last = e.checked.replace(now).unwrap_or(now);
+            e.waited += (now - last).min(STEP);
             // 第 2 帧开始时，挂上材质后的第 1 帧已经提交
-            Some(late || (e.attached && e.frames >= 2 && native_ready(window)))
+            if e.attached && e.frames >= 2 && native_ready(window) {
+                return Some(true);
+            }
+            let late = e.waited >= LIMIT;
+            if late {
+                crate::logs::info("界面", "玻璃材质迟迟没有就绪，先显示窗口");
+            }
+            Some(late)
         });
         match state.flatten() {
             Some(false) => {}
@@ -206,7 +229,6 @@ mod imp {
     fn reveal(window: usize) {
         let glass = with(window, |e| {
             e.waiting = false;
-            e.until = None;
             e.glass
         })
         .unwrap_or(0);
@@ -233,6 +255,52 @@ mod imp {
                     }
                 }
                 SetWindowLongPtrW(glass as HWND, GWLP_HWNDPARENT, null_mut::<u8>() as isize);
+                settle_later(window, glass);
+            }
+        }
+    }
+
+    /// 解除从属时如果窗口的隐去还没真正取消，玻璃会留在隐去状态，直到窗口下一次被激活才出现；
+    /// 从属期间次序也可能排乱。DWM 忙时要过一会儿才看得出来，所以出现后约 1 秒内反复核对。
+    fn settle_later(window: usize, glass: usize) {
+        settle(window, glass);
+        with(window, |e| e.settle = SETTLE_CHECKS);
+        unsafe { SetTimer(window as HWND, SETTLE_TIMER_ID, SETTLE_MS, Some(settle_tick)) };
+    }
+
+    unsafe extern "system" fn settle_tick(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+        let window = hwnd as usize;
+        // 又隐去等待时不能动玻璃，再次出现后会重新开始核对
+        let glass = with(window, |e| {
+            e.settle = e.settle.saturating_sub(1);
+            (e.settle > 0 && !e.waiting && e.attached).then_some(e.glass)
+        })
+        .flatten()
+        .filter(|&g| g != 0 && IsWindow(g as HWND) != 0);
+        match glass {
+            Some(glass) => settle(window, glass),
+            None => {
+                KillTimer(hwnd, SETTLE_TIMER_ID);
+            }
+        }
+    }
+
+    /// 玻璃还隐着就再取消一次，不在窗口正后面就排回去。系统自己的隐去（例如在别的虚拟桌面）不管。
+    fn settle(window: usize, glass: usize) {
+        let state = cloak_state(glass);
+        if state != 0 && state & DWM_CLOAKED_SHELL == 0 {
+            cloak(glass, false);
+            crate::logs::info("界面", "玻璃没有随窗口一起出现，已补上");
+        }
+        let (w, g) = (window as HWND, glass as HWND);
+        unsafe {
+            if IsWindowVisible(w) != 0
+                && IsIconic(w) == 0
+                && IsWindowVisible(g) != 0
+                && GetWindow(w, GW_HWNDNEXT) != g
+            {
+                const HOW: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                SetWindowPos(g, w, 0, 0, 0, 0, HOW);
             }
         }
     }
