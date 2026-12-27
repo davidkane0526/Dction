@@ -18,6 +18,7 @@ use super::editor::Editor;
 use super::gfx::font;
 use super::icons::Icon;
 use super::kind_picker::KindPicker;
+use super::material::{Look, MaterialPrefs};
 use super::options::{OptTab, OptView, OptionsState};
 use super::pages::Mods;
 use super::snap_page::SnapEdit;
@@ -55,6 +56,8 @@ pub enum Cmd {
     Quit,
     /// 打开系统的文件对话框，结果交给 `App::picked`。
     Pick(Pick),
+    /// 打开系统的颜色对话框，给深色或浅色选窗口背景。
+    PickColor { dark: bool, now: u32 },
     /// 选取控件时让开过，现在回来。
     Raise,
 }
@@ -109,7 +112,15 @@ pub enum Dialog {
     Replace(ReplaceState),
     /// 配置的历史版本
     Versions(Versions),
+    /// 亚克力参数
+    Glass(GlassEdit),
     About,
+}
+
+/// 正在调的亚克力参数：直接改在 `prefs` 上预览，取消时换回 `old`。
+pub struct GlassEdit {
+    pub dark: bool,
+    pub old: Look,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,6 +409,7 @@ impl App {
             "history" => self.open_versions(),
             "replace" => self.open_replace(),
             "about" => self.dialog = Some(Dialog::About),
+            "glass" => self.open_glass(self.prefs.theme_mode.resolve_dark()),
             _ => {}
         }
     }
@@ -676,23 +688,29 @@ impl App {
         self.dirty_since.get_or_insert(Instant::now());
     }
 
+    /// 要存的材质：参数窗口还没点“应用”时，仍是打开它之前的样子。
+    pub(super) fn settled_material(&self) -> MaterialPrefs {
+        let mut m = self.prefs.material;
+        if let Some(Dialog::Glass(g)) = &self.dialog {
+            *m.look_mut(g.dark) = g.old;
+        }
+        m
+    }
+
     pub fn save_state(&mut self) {
         self.dirty_since = None;
         if cfg!(test) {
             return;
         }
         let p = &self.prefs;
-        let m = &p.material;
+        let m = self.settled_material();
         let state = UiStateFile {
             theme_mode: p.theme_mode.as_key().to_string(),
             material: m.kind.is_translucent(),
             material_kind: m.kind.as_key().to_string(),
-            material_style_new: m.style_new,
-            material_thickness: m.thickness,
-            material_blur: m.blur,
-            material_opacity: m.opacity,
-            material_edge: m.edge,
-            material_tone: m.tone,
+            material_light: m.light,
+            material_dark: m.dark,
+            material_elevated: m.elevated,
             auto_check_updates: p.auto_check_updates,
             update_channel: p.update_channel.as_key().to_string(),
             close_to_tray: p.close_to_tray,
@@ -1519,6 +1537,58 @@ mod tests {
         assert_eq!(ids(&a), before);
         remote(&mut a, &mut u, Role::Button, "选项", Remote::Press);
         assert_eq!(a.page.as_key(), "options");
+    }
+
+    /// 参数窗口边调边生效；没点“应用”就不存，取消后恢复原样。
+    #[test]
+    fn glass_settings_preview_and_cancel() {
+        let (mut a, mut u) = (app("options"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.prefs.theme_mode = ThemeMode::Light;
+        let old = a.prefs.material;
+        for (button, thickness) in [("取消", 67), ("应用", 20)] {
+            a.open_glass(false);
+            draw(&mut a, &mut u);
+            let id = {
+                let t = tree(&mut a, &mut u);
+                let hit = |n: &&super::super::access::Node| n.role == Role::Slider && n.name == "材质厚度";
+                t.nodes.iter().find(hit).unwrap().id
+            };
+            u.input.remote.push((id, Remote::Number(20.0)));
+            draw(&mut a, &mut u);
+            assert_eq!(a.prefs.material.light.thickness, 20, "没有实时预览");
+            assert_eq!(a.prefs.material.dark, old.dark, "改到了另一种主题");
+            assert_eq!(a.settled_material(), old, "还没应用就会被存下来");
+            remote(&mut a, &mut u, Role::Button, button, Remote::Press);
+            assert!(a.dialog.is_none());
+            assert_eq!(a.prefs.material.light.thickness, thickness);
+            assert_eq!(a.settled_material(), a.prefs.material);
+        }
+    }
+
+    /// 只列出对当前材质起作用的参数，与 Daste 相同。
+    #[test]
+    fn options_list_what_the_material_uses() {
+        let (mut a, mut u) = (app("options"), testing::ui());
+        a.config.language = UiLanguage::Chinese;
+        a.prefs.theme_mode = ThemeMode::Light;
+        use super::super::material::MaterialKind;
+        for &kind in MaterialKind::ALL {
+            a.prefs.material.kind = kind;
+            draw(&mut a, &mut u);
+            let t = tree(&mut a, &mut u);
+            let has = |s: &str| t.nodes.iter().any(|n| n.name.contains(s));
+            let glass = matches!(kind as u32, 3 | 8);
+            let solid = kind == MaterialKind::Solid;
+            assert_eq!(has("底色浓度"), glass, "{kind:?}");
+            assert_eq!(has("调节…"), glass, "{kind:?}");
+            assert_eq!(has("背景不透明度"), !glass && !solid, "{kind:?}");
+            assert_eq!(has("选择…"), !glass, "{kind:?}");
+            assert_eq!(has("浮起效果"), !solid, "{kind:?}");
+            for gone in ["边缘高光", "模糊", "防发灰", "圆角"] {
+                assert!(!has(gone), "{gone}");
+            }
+        }
     }
 
     #[test]

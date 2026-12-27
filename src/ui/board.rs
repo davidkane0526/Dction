@@ -849,7 +849,7 @@ impl App {
                     line(ui, cy + 10.0, r.max.y);
                     let (fill, c) = match (active, brk) {
                         (true, _) => (pal.accent_fill, Color32::WHITE),
-                        (_, true) => (pal.danger, pal.canvas),
+                        (_, true) => (pal.danger, pal.elevated),
                         _ => (pal.field, pal.text_muted),
                     };
                     let c = if on || active || brk { c } else { pal.text_hint };

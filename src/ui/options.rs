@@ -2,12 +2,12 @@
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::{App, Tone};
+use super::app::{App, Cmd, Tone};
 use super::gfx::font;
 use super::icons::Icon;
 use super::material::MaterialKind;
 use super::state::Page;
-use super::theme::ThemeMode;
+use super::theme::{canvas_rgb, ThemeMode};
 use super::tr;
 use super::text::TextOpt;
 use super::ui::{vk, Look, Rows, Ui, CTRL_H};
@@ -79,6 +79,24 @@ impl OptionsState {
     pub fn cancel_capture(&mut self) {
         self.capture = None;
     }
+}
+
+/// 深浅色分开保存的参数，名称后注明是哪一份。
+fn themed(name: &str, dark: bool, zh: bool) -> String {
+    match (zh, dark) {
+        (true, true) => format!("{name}（深色模式）"),
+        (true, false) => format!("{name}（浅色模式）"),
+        (false, true) => format!("{name} (dark mode)"),
+        (false, false) => format!("{name} (light mode)"),
+    }
+}
+
+pub(super) fn glass_title(kind: MaterialKind, dark: bool, zh: bool) -> String {
+    let name = match kind {
+        MaterialKind::PersistentAcrylic => tr(zh, "常驻亚克力参数", "Persistent acrylic parameters"),
+        _ => tr(zh, "桌面亚克力参数", "Desktop acrylic parameters"),
+    };
+    themed(name, dark, zh)
 }
 
 fn slider_row(
@@ -247,7 +265,9 @@ impl App {
     fn appearance(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {
         let status = self.material_status.clone();
         let prefs = &mut self.prefs;
-        ui.group(tr(zh, "外观", "Appearance"), at, w, |ui, rows| {
+        let (mut tune, mut color) = (false, None);
+        let dark = ui.pal.dark;
+        let end = ui.group(tr(zh, "外观", "Appearance"), at, w, |ui, rows| {
             let words = tr(zh, "浅色 深色 跟随系统", "light dark system");
             let right = ui.row(rows.icon(Icon::Theme).words(words), tr(zh, "主题", "Theme"), "", 232.0);
             ui.segmented(
@@ -270,67 +290,68 @@ impl App {
             let m = &mut prefs.material;
             ui.dropdown("material", right, 192.0, &mut m.kind, &kinds);
 
-            if m.kind.is_translucent() {
-                let mut v = m.opacity as f32;
-                let text = (
-                    tr(zh, "表面不透明度", "Surface opacity"),
-                    tr(
-                        zh,
-                        "数值越低，窗口透出的材质越多",
-                        "Lower values let more of the material through",
-                    ),
+            let glass = m.kind.supports_glass_style_and_tone();
+            if glass {
+                let title = glass_title(m.kind, dark, zh);
+                let desc = tr(
+                    zh,
+                    "材质厚度、强调色浓度和底色浓度",
+                    "Thickness, accent color and surface color",
                 );
-                slider_row(ui, rows.icon(Icon::Droplet), text, &mut v, (30.0, 100.0, 1.0), |v| {
+                let mut right = ui.row(rows.icon(Icon::Sliders), &title, desc, 120.0);
+                tune = ui.button(&mut right, tr(zh, "调节…", "Adjust…"), Look::Secondary, None);
+            }
+            if glass || m.kind.is_translucent() {
+                let look = m.look_mut(dark);
+                let (name, v) = match glass {
+                    true => (tr(zh, "底色浓度", "Surface color strength"), &mut look.fill),
+                    false => (tr(zh, "背景不透明度", "Background opacity"), &mut look.opacity),
+                };
+                let mut f = *v as f32;
+                let title = themed(name, dark, zh);
+                slider_row(ui, rows.icon(Icon::Droplet), (&title, ""), &mut f, (0.0, 100.0, 1.0), |v| {
                     format!("{v:.0}%")
                 });
-                m.opacity = v as u8;
+                *v = f as u8;
             }
-            let pct = |v: f32| format!("{:.0}%", v * 100.0);
-            if m.kind.supports_glass_style_and_tone() {
-                let native = cfg!(has_dkmaterial_static);
-                ui.switch_row(
-                    rows.icon(Icon::Gem),
-                    tr(zh, "折射玻璃着色", "Refractive glass shading"),
-                    tr(
-                        zh,
-                        "关闭后改用模糊强度和防发灰参数",
-                        "Turn off to tune blur and tone instead",
-                    ),
-                    &mut m.style_new,
-                );
-                if m.style_new && native {
-                    let text = (tr(zh, "玻璃厚度", "Glass thickness"), "");
-                    slider_row(ui, rows.icon(Icon::Ruler), text, &mut m.thickness, (0.0, 1.0, 0.01), pct);
-                } else {
-                    let text = (tr(zh, "模糊强度", "Blur"), "");
-                    slider_row(ui, rows.icon(Icon::Blend), text, &mut m.blur, (0.0, 64.0, 1.0), |v| {
-                        format!("{v:.0}")
-                    });
-                    let text = (
-                        tr(zh, "防发灰", "Tone contrast"),
-                        tr(
-                            zh,
-                            "压低浅色和深色背景下的灰蒙感",
-                            "Reduces grey washout on light and dark backdrops",
-                        ),
-                    );
-                    slider_row(ui, rows.icon(Icon::Contrast), text, &mut m.tone, (0.0, 1.0, 0.01), pct);
+            if !glass {
+                let look = m.look_mut(dark);
+                let title = themed(tr(zh, "背景颜色", "Background color"), dark, zh);
+                let desc = match look.color {
+                    Some(c) => format!("#{c:06X}"),
+                    None => tr(zh, "跟随主题", "Follows the theme").to_string(),
+                };
+                let mut right = ui.row(rows.icon(Icon::Theme), &title, &desc, 220.0);
+                if ui.button(&mut right, tr(zh, "选择…", "Choose…"), Look::Secondary, None) {
+                    color = Some(look.color.unwrap_or(canvas_rgb(dark)));
+                }
+                if look.color.is_some()
+                    && ui.button(&mut right, tr(zh, "跟随主题", "Use theme"), Look::Ghost, None)
+                {
+                    look.color = None;
                 }
             }
-            if m.kind.supports_glass_edge() {
-                let text = (
-                    tr(zh, "边缘高光", "Edge highlight"),
+            if m.kind.is_translucent() {
+                ui.switch_row(
+                    rows.icon(Icon::Layers),
+                    tr(zh, "浮起效果", "Raised menus"),
                     tr(
                         zh,
-                        "玻璃内缘的高光强度，0% 为关闭",
-                        "Inner rim highlight, 0% turns it off",
+                        "菜单、对话框和提示像 Windows 菜单那样带细描边和阴影",
+                        "Menus, dialogs and tips get the outline and shadow of Windows menus",
                     ),
+                    &mut m.elevated,
                 );
-                slider_row(ui, rows.icon(Icon::Edge), text, &mut m.edge, (0.0, 200.0, 1.0), |v| {
-                    format!("{v:.0}%")
-                });
             }
-        })
+        });
+        if tune {
+            self.open_glass(dark);
+            ui.redo();
+        }
+        if let Some(now) = color {
+            self.cmds.push(Cmd::PickColor { dark, now });
+        }
+        end
     }
 
     fn language(&mut self, ui: &mut Ui, at: Pos2, w: f32, zh: bool) -> f32 {

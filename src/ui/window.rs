@@ -42,6 +42,7 @@ use super::access::{self, Host};
 use super::app::{App, Cmd, Pick, Wake, CAPTION_H, CAPTION_W, TITLEBAR_H};
 use super::gfx::Gfx;
 use super::ghost::Ghost;
+use super::panes::{Outcome, Panes};
 use super::material::{native_host, native_trim, MaterialKind, MaterialSession};
 use super::platform::{round_window_corners, trim_working_set, MAIN_WINDOW_TITLE};
 use super::state::UiStateFile;
@@ -66,6 +67,9 @@ const TIMER: usize = 1;
 const HEAL_TIMER: usize = 2;
 const TRIM_TIMER: usize = 102;
 const HEAL_DELAY: u32 = 10;
+/// 收起的浮层小窗留多久再用。
+const PANES_TIMER: usize = 3;
+const PANES_KEEP: u32 = 10_000;
 /// 重新挂载材质的最短间隔，一直失败时不至于反复闪。
 const REATTACH_GAP: Duration = Duration::from_secs(3);
 const DEFAULT_SIZE: [f32; 2] = [1200.0, 760.0];
@@ -98,6 +102,10 @@ struct Win {
     changes: Option<access::Changes>,
     /// 拖动列表里的东西时跟着鼠标的半透明条目。
     ghost: Ghost,
+    /// 菜单、对话框和提示各自的小窗。
+    panes: Panes,
+    /// 小窗挂不上材质，本次运行改回画在主窗口里。
+    flat: bool,
 }
 
 thread_local! {
@@ -168,6 +176,8 @@ pub fn run(config: AppConfig, state: UiStateFile, launch: LaunchOptions) -> Resu
             host: None,
             changes: None,
             ghost: Ghost::default(),
+            panes: Panes::default(),
+            flat: false,
         })
     });
     // 显示之前先挂好材质并画完一帧
@@ -364,7 +374,9 @@ impl Win {
             // 挂载前就要是分层窗口，玻璃才会放到背后
             self.set_layered(true);
         }
-        let active = self.session.apply(key, &prefs.material, dark, zoomed);
+        let active = self
+            .session
+            .apply(key, &prefs.material, dark, if zoomed { 0.0 } else { RADIUS });
         let retry = want && !active && self.session.wants_retry();
         if active {
             first_frame::attached(key);
@@ -394,7 +406,14 @@ impl Win {
         let ready = self.session.is_ready();
         let waiting = first_frame::is_waiting(key);
         let translucent = want && active && (ready || waiting);
-        self.pal = Palette::resolve_with_opacity(dark, translucent, prefs.material.opacity);
+        let look = prefs.material.look(dark);
+        self.pal = if kind.supports_glass_style_and_tone() {
+            // 底色已在玻璃里；玻璃样式没挂上时才由界面铺
+            let own = if self.session.styled() { 0 } else { look.opacity };
+            Palette::resolve(dark, translucent, own, None)
+        } else {
+            Palette::resolve(dark, translucent, look.opacity, look.color)
+        };
         self.app.material_status = self.session.status_text(self.app.zh());
         if retry {
             Some(Duration::from_millis(80))
@@ -425,6 +444,7 @@ impl Win {
         if !behind() {
             self.session.sync();
         }
+        self.panes.heal();
         match first_frame::lost(window, glass) {
             Some(first_frame::Lost::Own) => first_frame::show_glass(glass),
             Some(first_frame::Lost::Shell) => self.reattach(),
@@ -441,6 +461,7 @@ impl Win {
         }
         self.reattached = Some(now);
         self.session.detach();
+        self.panes.clear();
         invalidate(self.hwnd);
     }
 
@@ -506,6 +527,16 @@ impl Win {
         let rounded = self.layered && !self.app.maximized;
         let Some(ui) = &mut self.ui else { return };
         ui.pal = self.pal;
+        // 与桌面上弹出的菜单同一套材质；主窗口自己没挂上材质时不另挂
+        let key = self.hwnd as usize;
+        let m = self.app.prefs.material;
+        let float = !self.flat
+            && cfg!(has_dkmaterial_static)
+            && m.kind.is_translucent()
+            && self.session.is_translucent_active()
+            && self.session.is_ready()
+            && !first_frame::is_waiting(key);
+        ui.panes = float.then(|| m.rim(scale));
         ui.acc.on = self.host.is_some();
         let prefs = self.app.prefs;
         let app = &mut self.app;
@@ -532,6 +563,23 @@ impl Win {
             ui.g.round_corners(RADIUS * scale);
         }
         present(self.hwnd, &ui.g, self.layered);
+        let origin = unsafe { client_on_screen(self.hwnd) };
+        let origin = POINT { x: origin.left, y: origin.top };
+        match self.panes.update(self.hwnd, origin, &ui.g, &m, self.pal.dark) {
+            Outcome::Shown => {}
+            Outcome::Waiting => {
+                let d = Duration::from_millis(16);
+                again = Some(again.map_or(d, |a| a.min(d)));
+            }
+            Outcome::Failed => {
+                crate::logs::warn("界面", "浮层挂不上材质，改为画在主窗口里".to_string());
+                self.flat = true;
+                again = Some(Duration::ZERO);
+            }
+        }
+        if self.panes.has_idle() {
+            unsafe { SetTimer(self.hwnd, PANES_TIMER, PANES_KEEP, None) };
+        }
         self.ghost.set(ui.lifted());
         if let Some(h) = &self.host {
             self.changes = Some(h.publish(ui.tree()));
@@ -857,6 +905,7 @@ fn execute(cmd: Cmd) {
             Cmd::Close => close(hwnd),
             Cmd::Quit => quit(hwnd),
             Cmd::Pick(p) => pick(hwnd, p),
+            Cmd::PickColor { dark, now } => pick_color(hwnd, dark, now),
             Cmd::Raise => {
                 crate::element::raise(hwnd);
             }
@@ -896,6 +945,47 @@ fn pick(hwnd: HWND, p: Pick) {
     invalidate(hwnd);
 }
 
+/// 系统的颜色对话框，选好后作为窗口背景。很少用到，点开时才载入它的动态库。
+fn pick_color(hwnd: HWND, dark: bool, now: u32) {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+    thread_local! {
+        static CUSTOM: Cell<[u32; 16]> = const { Cell::new([0xFF_FF_FF; 16]) };
+    }
+    // COLORREF 的红蓝次序相反
+    let swap = |c: u32| (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF;
+    let mut custom = CUSTOM.get();
+    let chosen = unsafe {
+        let name: Vec<u16> = "comdlg32.dll\0".encode_utf16().collect();
+        let lib = LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if lib.is_null() {
+            return;
+        }
+        let Some(f) = GetProcAddress(lib, c"ChooseColorW".as_ptr().cast()) else {
+            return;
+        };
+        let choose: unsafe extern "system" fn(*mut CHOOSECOLORW) -> i32 = std::mem::transmute(f);
+        let mut c: CHOOSECOLORW = std::mem::zeroed();
+        c.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        c.hwndOwner = hwnd;
+        c.rgbResult = swap(now);
+        c.lpCustColors = custom.as_mut_ptr();
+        c.Flags = CC_FULLOPEN | CC_RGBINIT;
+        (choose(&mut c) != 0).then(|| swap(c.rgbResult))
+    };
+    CUSTOM.set(custom);
+    if let Some(c) = chosen {
+        with(|w| {
+            w.app.prefs.material.look_mut(dark).color = Some(c);
+            w.app.mark_state_dirty();
+        });
+    }
+    invalidate(hwnd);
+}
+
 fn close(hwnd: HWND) {
     let to_background = with(|w| {
         w.track_geometry();
@@ -917,6 +1007,7 @@ impl Win {
     fn release(&mut self) {
         self.ui = None;
         self.ghost.close();
+        self.panes.clear();
         if let Some(h) = &self.host {
             h.publish(access::Tree::default());
         }
@@ -936,6 +1027,7 @@ fn quit(hwnd: HWND) {
     // 材质解除后窗口若还在屏幕上会变成透明的，先隐藏
     unsafe { ShowWindow(hwnd, SW_HIDE) };
     with(|w| {
+        w.panes.clear();
         w.session.detach();
         w.app.shutdown();
     });
@@ -1119,6 +1211,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             KillTimer(hwnd, TRIM_TIMER);
             native_trim();
             return 0;
+        }
+        WM_TIMER if wp == PANES_TIMER => {
+            KillTimer(hwnd, PANES_TIMER);
+            with(|w| w.panes.drop_idle());
+            native_trim();
+            return 0;
+        }
+        WM_MOVE => {
+            let r = client_on_screen(hwnd);
+            with(|w| w.panes.follow(POINT { x: r.left, y: r.top }));
         }
         WM_TIMER if wp == HEAL_TIMER => {
             KillTimer(hwnd, HEAL_TIMER);
@@ -1353,6 +1455,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 h.close();
             }
             with(|w| {
+                w.panes.clear();
                 w.session.detach();
                 w.app.shutdown();
             });

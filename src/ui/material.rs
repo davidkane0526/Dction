@@ -1,4 +1,4 @@
-//! DKMaterial v1.3.4 原生材质绑定：
+//! DKMaterial v1.4.0 原生材质绑定：
 //! - Windows MSVC 静态链接 `third_party/DKMaterial`（`cfg(has_dkmaterial_static)`）
 //! - 其它 Windows 目标（如 GNU）优先动态加载同目录 `DKMaterial.dll`，缺失或失败时回退 `DwmSetWindowAttribute`
 //! - 非 Windows 平台为空实现（纯色背景）
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DKM_ABI_VERSION_1: u32 = 1;
 /// 子模块固定的 DKMaterial 版本。
-pub const DKMATERIAL_VERSION: &str = "1.3.4";
+pub const DKMATERIAL_VERSION: &str = "1.4.0";
 
 /// 玻璃着色：与界面同一套中性灰，不偏蓝。
 const fn glass_rgb(dark: bool) -> u32 {
@@ -29,7 +29,6 @@ pub enum MaterialKind {
     #[default]
     DesktopAcrylic = 3,
     Aero = 4,
-    GaussianBlur = 5,
     LiquidGlass = 6,
     AlphaTransparency = 7,
     PersistentAcrylic = 8,
@@ -42,7 +41,6 @@ impl MaterialKind {
         MaterialKind::MicaAlt,
         MaterialKind::DesktopAcrylic,
         MaterialKind::Aero,
-        MaterialKind::GaussianBlur,
         MaterialKind::LiquidGlass,
         MaterialKind::AlphaTransparency,
         MaterialKind::PersistentAcrylic,
@@ -55,7 +53,6 @@ impl MaterialKind {
             "mica_alt" => Self::MicaAlt,
             "acrylic" | "desktop_acrylic" => Self::DesktopAcrylic,
             "aero" => Self::Aero,
-            "gaussian_blur" => Self::GaussianBlur,
             "liquid_glass" => Self::LiquidGlass,
             "alpha" | "alpha_transparency" => Self::AlphaTransparency,
             "persistent_acrylic" => Self::PersistentAcrylic,
@@ -70,7 +67,6 @@ impl MaterialKind {
             Self::MicaAlt => "mica_alt",
             Self::DesktopAcrylic => "desktop_acrylic",
             Self::Aero => "aero",
-            Self::GaussianBlur => "gaussian_blur",
             Self::LiquidGlass => "liquid_glass",
             Self::AlphaTransparency => "alpha_transparency",
             Self::PersistentAcrylic => "persistent_acrylic",
@@ -89,8 +85,6 @@ impl MaterialKind {
             (Self::DesktopAcrylic, false) => "Desktop Acrylic",
             (Self::Aero, true) => "毛玻璃 Aero",
             (Self::Aero, false) => "Aero",
-            (Self::GaussianBlur, true) => "高斯模糊",
-            (Self::GaussianBlur, false) => "Gaussian Blur",
             (Self::LiquidGlass, true) => "液态玻璃",
             (Self::LiquidGlass, false) => "Liquid Glass",
             (Self::AlphaTransparency, true) => "透明混合",
@@ -176,6 +170,13 @@ pub enum SurfaceRole {
     Tooltip = 3,
     Preview = 4,
     Other = 5,
+}
+
+impl SurfaceRole {
+    /// 浮在桌面上的小窗口：DKMaterial 给它们默认的“浮起”外观。
+    pub fn is_popup(self) -> bool {
+        matches!(self, Self::Menu | Self::Dialog | Self::Tooltip)
+    }
 }
 
 #[repr(u32)]
@@ -308,6 +309,34 @@ pub struct DkmGlassToneV1 {
     pub exponent: f32,
 }
 
+/// 浮起（外描边和阴影）。这里只用来关掉它：打开时传 NULL，由 DKMaterial 选菜单预设。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DkmElevationV1 {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub outline_dip: f32,
+    pub outline_opacity: f32,
+    pub shadow_opacity: f32,
+    pub shadow_blur_dip: f32,
+    pub shadow_offset_dip: f32,
+    pub flags: u32,
+}
+
+impl DkmElevationV1 {
+    /// 等同 C++ 的 `ElevationV1{}`：没有描边，也没有阴影。
+    pub const NONE: Self = Self {
+        struct_size: std::mem::size_of::<Self>() as u32,
+        abi_version: DKM_ABI_VERSION_1,
+        outline_dip: 0.0,
+        outline_opacity: 0.0,
+        shadow_opacity: 0.0,
+        shadow_blur_dip: 0.0,
+        shadow_offset_dip: 0.0,
+        flags: 0,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassStyle {
     pub thickness: f32,
@@ -316,33 +345,67 @@ pub struct GlassStyle {
     pub fill: f32,
 }
 
+/// 模糊、边缘高光和防发灰是固定值，不给用户调。
+const BLUR: f32 = 26.0;
+const EDGE: f32 = 100.0;
+const TONE: f32 = 0.35;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaterialPrefs {
     pub kind: MaterialKind,
-    /// DKMaterial 1.3 玻璃样式（仅模式 3 / 8 生效）。
-    pub style_new: bool,
-    /// 玻璃厚度（0.0..=1.0）。
-    pub thickness: f32,
-    /// 模糊强度（0.0..=64.0）。
-    pub blur: f32,
-    /// UI 表面不透明度（30..=100%）。
+    /// 菜单和弹窗像 Windows 菜单那样浮起。
+    pub elevated: bool,
+    pub light: Look,
+    pub dark: Look,
+}
+
+/// 用户能调的材质参数，深浅色各一份。名称、范围和默认值与 Daste 相同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// 材质厚度 %：0 超薄，33 薄，67 标准，100 厚。
+    pub thickness: u8,
+    /// 强调色浓度 %。
+    pub accent: u8,
+    /// 底色浓度 %。
+    pub fill: u8,
+    /// 背景不透明度 %。以上三项只管两种亚克力，这一项和背景颜色管其余材质。
     pub opacity: u8,
-    /// 立体边缘高光强度（0..=200%）。
-    pub edge: f32,
-    /// 防发灰强度（0.0..=1.0）。
-    pub tone: f32,
+    /// 背景颜色 0xRRGGBB，`None` 跟随主题。
+    pub color: Option<u32>,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            thickness: 67,
+            accent: 0,
+            fill: 0,
+            opacity: 12,
+            color: None,
+        }
+    }
+}
+
+impl Look {
+    fn clamped(self) -> Self {
+        Self {
+            thickness: self.thickness.min(100),
+            accent: self.accent.min(100),
+            fill: self.fill.min(100),
+            opacity: self.opacity.min(100),
+            color: self.color.map(|c| c & 0xFF_FF_FF),
+        }
+    }
 }
 
 impl Default for MaterialPrefs {
     fn default() -> Self {
         Self {
             kind: MaterialKind::DesktopAcrylic,
-            style_new: true,
-            thickness: 0.45,
-            blur: 26.0,
-            opacity: 65,
-            edge: 100.0,
-            tone: 0.35,
+            elevated: true,
+            light: Look::default(),
+            dark: Look::default(),
         }
     }
 }
@@ -350,17 +413,58 @@ impl Default for MaterialPrefs {
 impl MaterialPrefs {
     pub fn clamped(self) -> Self {
         Self {
-            kind: self.kind,
-            style_new: self.style_new,
-            thickness: self.thickness.clamp(0.0, 1.0),
-            blur: self.blur.clamp(0.0, 64.0),
-            opacity: self.opacity.clamp(30, 100),
-            edge: self.edge.clamp(0.0, 200.0),
-            tone: self.tone.clamp(0.0, 1.0),
+            light: self.light.clamped(),
+            dark: self.dark.clamped(),
+            ..self
         }
     }
 
-    pub fn build_params(&self, dark: bool) -> DkmGlassParamsV1 {
+    pub fn look(&self, dark: bool) -> &Look {
+        if dark {
+            &self.dark
+        } else {
+            &self.light
+        }
+    }
+
+    pub fn look_mut(&mut self, dark: bool) -> &mut Look {
+        if dark {
+            &mut self.dark
+        } else {
+            &mut self.light
+        }
+    }
+
+    /// 菜单、对话框和提示不论主窗口选了哪种材质都用常驻亚克力，纯色除外。
+    fn for_role(self, role: SurfaceRole) -> Self {
+        let mut p = self.clamped();
+        if role.is_popup() && p.kind.is_translucent() {
+            p.kind = MaterialKind::PersistentAcrylic;
+        }
+        p
+    }
+
+    /// 浮起的面板四周要给描边让出多宽（dip），没有浮起时为 0。
+    pub fn rim(&self, scale: f32) -> f32 {
+        if self.lifts(SurfaceRole::Menu) {
+            outline_px(scale) / scale
+        } else {
+            0.0
+        }
+    }
+
+    /// 这个窗口是否该用浮起外观。
+    fn lifts(&self, role: SurfaceRole) -> bool {
+        self.elevated && role.is_popup() && self.kind.is_translucent()
+    }
+
+    /// 传给 `dkm_set_elevation_v1` 的值：`None` 即 NULL，用菜单预设并跟随深浅色。
+    fn elevation(&self) -> Option<DkmElevationV1> {
+        (!self.elevated).then_some(DkmElevationV1::NONE)
+    }
+
+    /// `radius` 是面板自己画的圆角，玻璃照它裁。
+    pub fn build_params(&self, dark: bool, radius: f32) -> DkmGlassParamsV1 {
         let p = self.clamped();
         let mut flags = GlassFlags::NONE;
         if dark {
@@ -375,14 +479,14 @@ impl MaterialPrefs {
         DkmGlassParamsV1 {
             struct_size: std::mem::size_of::<DkmGlassParamsV1>() as u32,
             abi_version: DKM_ABI_VERSION_1,
-            rgb: glass_rgb(dark),
-            blur: p.blur,
+            rgb: p.look(dark).color.unwrap_or(glass_rgb(dark)),
+            blur: BLUR,
             tint: if dark { 14.0 } else { 12.0 },
             overlay: if dark { 16.0 } else { 12.0 },
             saturation: 120.0,
             brightness: 100.0,
             system_luminosity: 65.0,
-            corner_radius_dip: 8.0,
+            corner_radius_dip: radius,
             shadow_strength: 0.0,
             flags,
             blend_policy: BlendPolicy::MultiLayerHost as u32,
@@ -390,35 +494,32 @@ impl MaterialPrefs {
     }
 
     pub fn build_glass_style(&self, dark: bool) -> GlassStyle {
-        let p = self.clamped();
+        let l = self.look(dark);
         GlassStyle {
-            thickness: p.thickness,
-            accent_rgb: glass_rgb(dark),
-            accent: 0.15,
-            fill: 0.35,
+            thickness: l.thickness as f32 / 100.0,
+            accent_rgb: super::theme::accent_rgb(dark),
+            accent: l.accent as f32 / 100.0,
+            fill: l.fill as f32 / 100.0,
         }
     }
 
-    pub fn build_glass_edge(&self) -> DkmGlassEdgeV1 {
-        let p = self.clamped();
+    /// `lifted`：窗口已浮起。内缘高光与外描边的立体感方向相反，不能叠在一起。
+    pub fn build_glass_edge(&self, lifted: bool) -> DkmGlassEdgeV1 {
         DkmGlassEdgeV1 {
             struct_size: std::mem::size_of::<DkmGlassEdgeV1>() as u32,
             abi_version: DKM_ABI_VERSION_1,
-            thickness_dip: if p.edge <= 0.5 { 0.0 } else { 2.65 },
+            thickness_dip: if lifted { 0.0 } else { 2.65 },
             layers: 2,
             light_angle_deg: 315.0,
-            intensity: p.edge,
+            intensity: EDGE,
         }
     }
 
     pub fn build_glass_tone(&self, dark: bool) -> DkmGlassToneV1 {
-        let t = self.clamped().tone;
-        let (floor, ceiling) = if t <= 0.01 {
-            (0.0, 0.0)
-        } else if dark {
-            (0.0, (1.0 - t * 0.60).clamp(0.15, 1.0))
+        let (floor, ceiling) = if dark {
+            (0.0, 1.0 - TONE * 0.60)
         } else {
-            ((t * 0.60).clamp(0.0, 0.85), 0.0)
+            (TONE * 0.60, 0.0)
         };
         DkmGlassToneV1 {
             struct_size: std::mem::size_of::<DkmGlassToneV1>() as u32,
@@ -457,6 +558,7 @@ mod native_static {
         pub fn dkm_query_result_v1(hwnd: usize, out_result: *mut DkmMaterialResult) -> i32;
         pub fn dkm_set_glass_edge_v1(hwnd: usize, edge: *const DkmGlassEdgeV1) -> i32;
         pub fn dkm_set_glass_tone_v1(hwnd: usize, tone: *const DkmGlassToneV1) -> i32;
+        pub fn dkm_set_elevation_v1(hwnd: usize, elevation: *const DkmElevationV1) -> i32;
         pub fn dction_set_glass_style(
             hwnd: usize,
             thickness: f32,
@@ -486,6 +588,7 @@ mod native_dll {
     type FnQueryResultV1 = unsafe extern "system" fn(usize, *mut DkmMaterialResult) -> i32;
     type FnSetEdgeV1 = unsafe extern "system" fn(usize, *const DkmGlassEdgeV1) -> i32;
     type FnSetToneV1 = unsafe extern "system" fn(usize, *const DkmGlassToneV1) -> i32;
+    type FnSetElevationV1 = unsafe extern "system" fn(usize, *const DkmElevationV1) -> i32;
 
     pub struct DkDll {
         module: *mut c_void,
@@ -496,6 +599,8 @@ mod native_dll {
         pub query_result: FnQueryResultV1,
         pub set_edge: Option<FnSetEdgeV1>,
         pub set_tone: Option<FnSetToneV1>,
+        /// 1.4.0 起才有。
+        pub set_elevation: Option<FnSetElevationV1>,
     }
 
     // DkDll 仅在 UI 主线程调用（与窗口线程一致）。
@@ -553,6 +658,7 @@ mod native_dll {
                 };
                 let set_edge = GetProcAddress(module, b"dkm_set_glass_edge_v1\0".as_ptr());
                 let set_tone = GetProcAddress(module, b"dkm_set_glass_tone_v1\0".as_ptr());
+                let set_elevation = GetProcAddress(module, b"dkm_set_elevation_v1\0".as_ptr());
 
                 Some(Self {
                     module,
@@ -563,6 +669,7 @@ mod native_dll {
                     query_result: std::mem::transmute(query_result),
                     set_edge: set_edge.map(|p| std::mem::transmute(p)),
                     set_tone: set_tone.map(|p| std::mem::transmute(p)),
+                    set_elevation: set_elevation.map(|p| std::mem::transmute(p)),
                 })
             }
         }
@@ -585,9 +692,13 @@ pub struct MaterialSession {
     attached_hwnd: usize,
     last_kind: Option<MaterialKind>,
     last_result: Option<DkmMaterialResult>,
-    /// (偏好, 深色, 直角)
-    last_applied: Option<(MaterialPrefs, bool, bool)>,
+    /// (偏好, 深色, 圆角)
+    last_applied: Option<(MaterialPrefs, bool, f32)>,
     retries: u8,
+    /// 浮起外观已生效。
+    lifted: bool,
+    /// 玻璃样式已生效：底色在玻璃里，前景不必再铺。
+    styled: bool,
     #[cfg(all(windows, not(has_dkmaterial_static)))]
     dll: Option<native_dll::DkDll>,
     #[cfg(all(windows, not(has_dkmaterial_static)))]
@@ -624,6 +735,11 @@ pub fn native_trim() {
     };
 }
 
+/// 1 dip 的描边占几个物理像素，取整方式与 DKMaterial 相同。
+fn outline_px(scale: f32) -> f32 {
+    (scale + 0.5).floor().max(1.0)
+}
+
 /// 挂载失败后先重试几次再回退：开机或系统繁忙时 DWM 可能暂时拒绝。
 const MAX_ATTACH_RETRIES: u8 = 8;
 
@@ -641,6 +757,8 @@ impl MaterialSession {
             last_result: None,
             last_applied: None,
             retries: 0,
+            lifted: false,
+            styled: false,
             #[cfg(all(windows, not(has_dkmaterial_static)))]
             dll: None,
             #[cfg(all(windows, not(has_dkmaterial_static)))]
@@ -666,28 +784,42 @@ impl MaterialSession {
         true
     }
 
+    pub fn styled(&self) -> bool {
+        self.styled
+    }
+
+    /// 前景四周要让出多宽（dip）。浮起时描边由 DKMaterial 画在窗口最外圈，盖住就看不见了；
+    /// 没有浮起时为 0，前景自己描边。
+    pub fn rim(&self, scale: f32) -> f32 {
+        if self.lifted {
+            outline_px(scale) / scale
+        } else {
+            0.0
+        }
+    }
+
     /// 上次 `apply` 挂载失败，稍后应再试。
     pub fn wants_retry(&self) -> bool {
         self.retries > 0 && self.provider == ActiveProvider::None
     }
 
-    /// 对主窗口应用材质偏好。返回当前窗口是否处于半透明材质状态。
-    /// `square`：窗口最大化时四角为直角，玻璃层同步取消圆角。
+    /// 对窗口应用材质偏好。返回当前窗口是否处于半透明材质状态。
+    /// `radius`：面板此刻的圆角（dip），0 为直角；由画面板的一方给出，玻璃随之变化。
     pub fn apply(
         &mut self,
         hwnd_raw: usize,
         prefs: &MaterialPrefs,
         dark: bool,
-        square: bool,
+        radius: f32,
     ) -> bool {
-        let p = prefs.clamped();
+        let p = prefs.for_role(self.role);
         if !cfg!(windows) || hwnd_raw == 0 {
             self.provider = ActiveProvider::None;
             self.attached_hwnd = 0;
-            self.last_applied = Some((p, dark, square));
+            self.last_applied = Some((p, dark, radius));
             return false;
         }
-        if self.attached_hwnd == hwnd_raw && self.last_applied == Some((p, dark, square)) {
+        if self.attached_hwnd == hwnd_raw && self.last_applied == Some((p, dark, radius)) {
             return self.is_translucent_active();
         }
 
@@ -695,7 +827,7 @@ impl MaterialSession {
             self.detach();
             super::platform::set_window_dark_mode(hwnd_raw, dark);
             super::platform::reset_dwm_backdrop(hwnd_raw);
-            self.last_applied = Some((p, dark, square));
+            self.last_applied = Some((p, dark, radius));
             return false;
         }
 
@@ -703,10 +835,7 @@ impl MaterialSession {
 
         #[cfg(all(windows, has_dkmaterial_static))]
         {
-            let mut params = p.build_params(dark);
-            if square {
-                params.corner_radius_dip = 0.0;
-            }
+            let params = p.build_params(dark, radius);
             let hr = unsafe {
                 if self.provider == ActiveProvider::DkStatic
                     && self.attached_hwnd == hwnd_raw
@@ -722,25 +851,28 @@ impl MaterialSession {
                 self.attached_hwnd = hwnd_raw;
                 self.last_kind = Some(p.kind);
                 unsafe {
+                    self.lifted = false;
+                    self.styled = false;
+                    if self.role.is_popup() && p.kind.supports_glass_style_and_tone() {
+                        let e = p.elevation();
+                        let e = e.as_ref().map_or(std::ptr::null(), |e| e as *const _);
+                        let hr = native_static::dkm_set_elevation_v1(hwnd_raw, e);
+                        self.lifted = hr == 0 && p.lifts(self.role);
+                    }
                     if p.kind.supports_glass_edge() {
-                        let edge = p.build_glass_edge();
+                        let edge = p.build_glass_edge(self.lifted);
                         let _ = native_static::dkm_set_glass_edge_v1(hwnd_raw, &edge);
                     }
                     if p.kind.supports_glass_style_and_tone() {
-                        if p.style_new {
-                            let st = p.build_glass_style(dark);
-                            let _ = native_static::dction_set_glass_style(
-                                hwnd_raw,
-                                st.thickness,
-                                st.accent_rgb,
-                                st.accent,
-                                st.fill,
-                            );
-                        } else {
-                            let _ = native_static::dction_clear_glass_style(hwnd_raw);
-                            let tone = p.build_glass_tone(dark);
-                            let _ = native_static::dkm_set_glass_tone_v1(hwnd_raw, &tone);
-                        }
+                        let st = p.build_glass_style(dark);
+                        let hr = native_static::dction_set_glass_style(
+                            hwnd_raw,
+                            st.thickness,
+                            st.accent_rgb,
+                            st.accent,
+                            st.fill,
+                        );
+                        self.styled = hr == 0;
                     } else {
                         let _ = native_static::dction_clear_glass_style(hwnd_raw);
                     }
@@ -757,7 +889,7 @@ impl MaterialSession {
                 let ok = !matches!(actual, MaterialBackend::Solid | MaterialBackend::SolidColor);
                 if ok {
                     self.retries = 0;
-                    self.last_applied = Some((p, dark, square));
+                    self.last_applied = Some((p, dark, radius));
                     return true;
                 }
                 self.detach();
@@ -776,10 +908,7 @@ impl MaterialSession {
                 self.dll = native_dll::DkDll::try_load();
             }
             if let Some(dll) = &self.dll {
-                let mut params = p.build_params(dark);
-                if square {
-                    params.corner_radius_dip = 0.0;
-                }
+                let params = p.build_params(dark, radius);
                 let hr = unsafe {
                     if self.provider == ActiveProvider::DkDll
                         && self.attached_hwnd == hwnd_raw
@@ -795,9 +924,18 @@ impl MaterialSession {
                     self.attached_hwnd = hwnd_raw;
                     self.last_kind = Some(p.kind);
                     unsafe {
+                        self.lifted = false;
+                        if let Some(set_elevation) = dll.set_elevation {
+                            if self.role.is_popup() && p.kind.supports_glass_style_and_tone() {
+                                let e = p.elevation();
+                                let e = e.as_ref().map_or(std::ptr::null(), |e| e as *const _);
+                                let hr = set_elevation(hwnd_raw, e);
+                                self.lifted = hr == 0 && p.lifts(self.role);
+                            }
+                        }
                         if let Some(set_edge) = dll.set_edge {
                             if p.kind.supports_glass_edge() {
-                                let edge = p.build_glass_edge();
+                                let edge = p.build_glass_edge(self.lifted);
                                 let _ = set_edge(hwnd_raw, &edge);
                             }
                         }
@@ -820,7 +958,7 @@ impl MaterialSession {
                     let ok =
                         !matches!(actual, MaterialBackend::Solid | MaterialBackend::SolidColor);
                     if ok {
-                        self.last_applied = Some((p, dark, square));
+                        self.last_applied = Some((p, dark, radius));
                         return true;
                     }
                     self.detach();
@@ -842,7 +980,7 @@ impl MaterialSession {
             self.attached_hwnd = hwnd_raw;
             self.last_kind = Some(p.kind);
             self.last_result = None;
-            self.last_applied = Some((p, dark, square));
+            self.last_applied = Some((p, dark, radius));
             if ok {
                 self.provider = ActiveProvider::DwmFallback;
                 return true;
@@ -874,6 +1012,7 @@ impl MaterialSession {
     }
 
     pub fn detach(&mut self) {
+        self.styled = false;
         #[cfg(all(windows, has_dkmaterial_static))]
         if self.provider == ActiveProvider::DkStatic && self.attached_hwnd != 0 {
             unsafe {
@@ -889,6 +1028,7 @@ impl MaterialSession {
             }
         }
         self.provider = ActiveProvider::None;
+        self.lifted = false;
         self.attached_hwnd = 0;
         self.last_kind = None;
         self.last_result = None;
@@ -962,6 +1102,8 @@ mod tests {
         assert_eq!(size_of::<DkmGlassEdgeV1>(), 24);
         assert_eq!(offset_of!(DkmGlassEdgeV1, intensity), 20);
         assert_eq!(size_of::<DkmGlassToneV1>(), 20);
+        assert_eq!(size_of::<DkmElevationV1>(), 32);
+        assert_eq!(offset_of!(DkmElevationV1, flags), 28);
     }
 
     #[test]
@@ -981,29 +1123,82 @@ mod tests {
     }
 
     #[test]
-    fn material_prefs_clamping_and_params() {
-        let p = MaterialPrefs {
-            kind: MaterialKind::DesktopAcrylic,
-            style_new: true,
-            thickness: 2.5,
-            blur: 120.0,
-            opacity: 10,
-            edge: 500.0,
-            tone: -1.0,
+    fn popups_lift_unless_switched_off() {
+        let on = MaterialPrefs::default();
+        assert!(on.elevated);
+        assert!(on.elevation().is_none(), "打开时应传 NULL，用 DKMaterial 的预设");
+        assert_eq!(on.build_glass_edge(true).thickness_dip, 0.0);
+        assert!(on.build_glass_edge(false).thickness_dip > 0.0);
+        for role in [SurfaceRole::Menu, SurfaceRole::Dialog, SurfaceRole::Tooltip] {
+            for &kind in MaterialKind::ALL {
+                let p = MaterialPrefs { kind, ..on };
+                assert_eq!(p.lifts(role), kind != MaterialKind::Solid, "{kind:?}");
+            }
+        }
+        assert!(!on.lifts(SurfaceRole::MainPanel));
+
+        let off = MaterialPrefs {
+            elevated: false,
+            ..on
         };
-        let params = p.build_params(true);
-        assert_eq!(params.struct_size, 52);
-        assert_eq!(params.abi_version, 1);
-        assert_eq!(params.blur, 64.0);
-        assert_ne!(params.flags & GlassFlags::DARK, 0);
-        assert_ne!(params.flags & GlassFlags::CLIENT_AREA_ONLY, 0);
-        assert_ne!(params.flags & GlassFlags::SOLID_FALLBACK, 0);
-        assert_ne!(params.flags & GlassFlags::INITIALLY_VISIBLE, 0);
-        assert_eq!(p.clamped().opacity, 30);
-        assert_eq!(p.build_glass_style(false).thickness, 1.0);
-        assert_eq!(p.build_glass_edge().intensity, 200.0);
-        let tone = p.build_glass_tone(false);
-        assert_eq!(tone.floor, 0.0);
-        assert_eq!(tone.ceiling, 0.0);
+        assert!(!off.lifts(SurfaceRole::Menu));
+        let e = off.elevation().unwrap();
+        assert_eq!((e.struct_size, e.abi_version), (32, 1));
+        assert_eq!((e.outline_opacity, e.shadow_opacity), (0.0, 0.0));
+
+        assert_eq!(outline_px(1.0), 1.0);
+        assert_eq!(outline_px(1.25), 1.0);
+        assert_eq!(outline_px(1.5), 2.0);
+    }
+
+    /// 参数与默认值照 Daste，深浅色互不影响。
+    #[test]
+    fn looks_are_kept_per_theme() {
+        let mut p = MaterialPrefs::default();
+        let s = p.build_glass_style(true);
+        assert_eq!((s.thickness, s.accent, s.fill), (0.67, 0.0, 0.0));
+        *p.look_mut(true) = Look {
+            thickness: 33,
+            accent: 50,
+            fill: 20,
+            color: Some(0x102030),
+            ..p.dark
+        };
+        let s = p.build_glass_style(true);
+        assert_eq!((s.thickness, s.accent, s.fill), (0.33, 0.5, 0.2));
+        assert_eq!(p.build_glass_style(false).thickness, 0.67);
+        assert_eq!(p.build_params(true, 0.0).rgb, 0x102030);
+        assert_eq!(p.build_params(false, 0.0).rgb, glass_rgb(false));
+    }
+
+    #[test]
+    fn popups_always_use_live_glass() {
+        for &kind in MaterialKind::ALL {
+            let p = MaterialPrefs { kind, ..Default::default() };
+            assert_eq!(p.for_role(SurfaceRole::MainPanel).kind, kind);
+            let menu = p.for_role(SurfaceRole::Menu).kind;
+            let solid = kind == MaterialKind::Solid;
+            assert_eq!(menu, if solid { kind } else { MaterialKind::PersistentAcrylic });
+        }
+        assert_eq!(MaterialKind::from_key("gaussian_blur"), MaterialKind::DesktopAcrylic);
+    }
+
+    #[test]
+    fn material_prefs_clamping_and_params() {
+        let mut p = MaterialPrefs::default();
+        p.look_mut(true).thickness = 200;
+        assert_eq!((p.clamped().dark.thickness, p.light.thickness), (100, 67));
+        for radius in [0.0, 6.0, 8.0, 12.0] {
+            let params = p.build_params(true, radius);
+            assert_eq!(params.corner_radius_dip, radius, "圆角由面板决定");
+            assert_eq!((params.struct_size, params.abi_version), (52, 1));
+            assert_ne!(params.flags & GlassFlags::DARK, 0);
+            assert_ne!(params.flags & GlassFlags::CLIENT_AREA_ONLY, 0);
+            assert_ne!(params.flags & GlassFlags::SOLID_FALLBACK, 0);
+            assert_ne!(params.flags & GlassFlags::INITIALLY_VISIBLE, 0);
+        }
+        let (dark, light) = (p.build_glass_tone(true), p.build_glass_tone(false));
+        assert!(dark.floor == 0.0 && dark.ceiling > 0.0);
+        assert!(light.floor > 0.0 && light.ceiling == 0.0);
     }
 }

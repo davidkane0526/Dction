@@ -79,11 +79,6 @@ pub enum Icon {
     Theme,
     Layers,
     Droplet,
-    Gem,
-    Ruler,
-    Blend,
-    Contrast,
-    Edge,
     Rocket,
     Taskbar,
     Tray,
@@ -287,25 +282,10 @@ fn path_data(icon: Icon) -> &'static str {
             "M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5S5 13 5 15a7 7 0 0 0 7 7"
         }
         // lucide: gem
-        Icon::Gem => {
-            "M10.5 3 8 9l4 13 4-13-2.5-6 M17 3a2 2 0 0 1 1.6.8l3 4a2 2 0 0 1 .013 2.382l-7.99 10.986a2 2 0 0 1-3.247 0l-7.99-10.986A2 2 0 0 1 2.4 7.8l2.998-3.997A2 2 0 0 1 7 3z M2 9h20"
-        }
         // lucide: ruler
-        Icon::Ruler => {
-            "M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0Z M14.5 12.5l2-2 M11.5 9.5l2-2 M8.5 6.5l2-2 M17.5 15.5l2-2"
-        }
         // lucide: blend
-        Icon::Blend => {
-            "M8 9a7 7 0 1 1 14 0a7 7 0 1 1 -14 0z M2 15a7 7 0 1 1 14 0a7 7 0 1 1 -14 0z"
-        }
         // lucide: contrast
-        Icon::Contrast => {
-            "M2 12a10 10 0 1 1 20 0a10 10 0 1 1 -20 0z M12 18a6 6 0 0 0 0-12z"
-        }
         // lucide: square-dashed
-        Icon::Edge => {
-            "M5 3a2 2 0 0 0-2 2 M19 3a2 2 0 0 1 2 2 M21 19a2 2 0 0 1-2 2 M5 21a2 2 0 0 1-2-2 M9 3h1 M9 21h1 M14 3h1 M14 21h1 M3 9v1 M21 9v1 M3 14v1 M21 14v1"
-        }
         // lucide: rocket
         Icon::Rocket => {
             "M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5 M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09 M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"
@@ -857,11 +837,6 @@ mod tests {
             Icon::Theme,
             Icon::Layers,
             Icon::Droplet,
-            Icon::Gem,
-            Icon::Ruler,
-            Icon::Blend,
-            Icon::Contrast,
-            Icon::Edge,
             Icon::Rocket,
             Icon::Taskbar,
             Icon::Tray,

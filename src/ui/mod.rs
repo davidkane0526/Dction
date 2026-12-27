@@ -7,6 +7,7 @@ pub mod first_frame;
 pub mod icons;
 pub mod mark;
 pub mod material;
+mod panes;
 pub mod platform;
 pub mod state;
 pub mod theme;

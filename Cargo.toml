@@ -50,6 +50,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinHttp",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_Ime",
+    "Win32_UI_Controls_Dialogs",
     "Win32_Globalization",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",

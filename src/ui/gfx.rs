@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 use super::icons::{outline, Icon};
+use super::material::SurfaceRole;
 
 const FAMILY: PCWSTR = w!("Microsoft YaHei UI");
 /// 排版缓存的条数上限；超过就清空重来。
@@ -169,6 +170,26 @@ impl Text {
     }
 }
 
+/// 单独画在一张位图里的浮层，由窗口放进自己的小窗。
+struct Pane {
+    dib: Dib,
+    /// 左上角在整个画面里的位置，物理像素。
+    at: (i32, i32),
+    /// 自己的圆角（dip），玻璃照它裁。
+    radius: f32,
+    role: SurfaceRole,
+    /// 底色占的矩形与圆角。
+    face: (Rect, f32),
+}
+
+pub struct PaneView {
+    pub dc: HDC,
+    pub at: (i32, i32),
+    pub size: (i32, i32),
+    pub radius: f32,
+    pub role: SurfaceRole,
+}
+
 pub struct Gfx {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -176,6 +197,12 @@ pub struct Gfx {
     brush: ID2D1SolidColorBrush,
     round: ID2D1StrokeStyle,
     dib: Option<Dib>,
+    /// 这一帧的浮层，从下到上。
+    panes: Vec<Pane>,
+    /// 正画着的浮层，最里面的在最后；空的时候画在主画面上。
+    open: Vec<usize>,
+    /// 换画布时遇到的错误，`end` 时报告。
+    lost: Option<windows::core::Error>,
     pub scale: f32,
     /// 之后画的东西整体淡到几成。
     pub fade: f32,
@@ -256,6 +283,9 @@ impl Gfx {
                 brush,
                 round,
                 dib: None,
+                panes: Vec::new(),
+                open: Vec::new(),
+                lost: None,
                 scale: 1.0,
                 fade: 1.0,
                 formats: HashMap::new(),
@@ -277,26 +307,124 @@ impl Gfx {
             self.dib = None;
             self.dib = Some(Dib::new(w, h)?);
         }
-        let Some(dib) = &self.dib else { return Ok(()) };
-        unsafe {
-            self.rt.BindDC(
-                dib.dc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: w,
-                    bottom: h,
-                },
-            )?;
-            self.rt.SetDpi(96.0 * scale, 96.0 * scale);
-            self.rt.BeginDraw();
-            self.rt.Clear(Some(&color(Color32::TRANSPARENT)));
-        }
+        self.panes.clear();
+        self.open.clear();
+        self.lost = None;
+        self.bind()?;
+        unsafe { self.rt.Clear(Some(&color(Color32::TRANSPARENT))) };
         Ok(())
     }
 
     pub fn end(&mut self) -> Result<()> {
-        unsafe { self.rt.EndDraw(None, None) }
+        unsafe { self.rt.EndDraw(None, None) }?;
+        self.lost.take().map_or(Ok(()), Err)
+    }
+
+    /// 接着往当前的画布上画，原有内容保留。
+    fn bind(&self) -> Result<()> {
+        let dib = match self.open.last() {
+            Some(&i) => &self.panes[i].dib,
+            None => match &self.dib {
+                Some(d) => d,
+                None => return Ok(()),
+            },
+        };
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: dib.w,
+            bottom: dib.h,
+        };
+        unsafe {
+            self.rt.BindDC(dib.dc, &all)?;
+            self.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
+            self.rt.BeginDraw();
+            self.rt.SetTransform(&self.shift(1.0, 0.0, 0.0));
+        }
+        Ok(())
+    }
+
+    /// 坐标一律相对整个画面；画浮层时整体挪到它的左上角。
+    fn shift(&self, s: f32, x: f32, y: f32) -> Matrix3x2 {
+        let at = self.open.last().map_or((0, 0), |&i| self.panes[i].at);
+        Matrix3x2 {
+            M11: s,
+            M12: 0.0,
+            M21: 0.0,
+            M22: s,
+            M31: x - at.0 as f32 / self.scale,
+            M32: y - at.1 as f32 / self.scale,
+        }
+    }
+
+    /// 换一张画布。
+    fn turn(&mut self, f: impl FnOnce(&mut Vec<usize>)) {
+        let done = unsafe { self.rt.EndDraw(None, None) };
+        f(&mut self.open);
+        if let Err(e) = done.and_then(|()| self.bind()) {
+            self.lost.get_or_insert(e);
+        }
+    }
+
+    /// 之后的内容画进 `r` 这块浮层，直到 `close_pane`。`rim` 是四周留给玻璃描边的宽度。
+    /// 有裁剪区时不能换画布，由调用方保证没有。
+    pub fn open_pane(&mut self, r: Rect, radius: f32, rim: f32, role: SurfaceRole) -> bool {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let at = (px(r.min.x), px(r.min.y));
+        let (w, h) = (px(r.max.x) - at.0, px(r.max.y) - at.1);
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let Ok(dib) = Dib::new(w, h) else {
+            return false;
+        };
+        let face = (self.snap(r).shrink(rim), (radius - rim).max(0.0));
+        let i = self.panes.len();
+        self.panes.push(Pane {
+            dib,
+            at,
+            radius,
+            role,
+            face,
+        });
+        self.turn(|open| open.push(i));
+        true
+    }
+
+    pub fn close_pane(&mut self) {
+        self.turn(|open| {
+            open.pop();
+        });
+    }
+
+    /// 已经画好的浮层一起压暗：新开的对话框要盖过它们。
+    pub fn dim_panes(&mut self, c: Color32) {
+        for i in 0..self.panes.len() {
+            if self.open.contains(&i) {
+                continue;
+            }
+            self.turn(|open| open.push(i));
+            let (r, radius) = self.panes[i].face;
+            self.fill_exact(r, radius, c);
+            self.close_pane();
+        }
+    }
+
+    /// 这一帧的浮层，从下到上。只能在 `end` 之后访问。
+    pub fn panes(&self) -> impl Iterator<Item = PaneView> + '_ {
+        self.panes.iter().map(|p| PaneView {
+            dc: p.dib.dc,
+            at: p.at,
+            size: (p.dib.w, p.dib.h),
+            radius: p.radius,
+            role: p.role,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn pane_pixels(&self, i: usize) -> &[[u8; 4]] {
+        let d = &self.panes[i].dib;
+        unsafe { std::slice::from_raw_parts(d.bits.cast(), (d.w * d.h) as usize) }
     }
 
     /// 位图所在的 DC 与尺寸。
@@ -547,23 +675,9 @@ impl Gfx {
         let (x, y) = (self.px(center.x - size / 2.0), self.px(center.y - size / 2.0));
         let width = (size * 0.082).clamp(1.2, 2.4) / s;
         unsafe {
-            self.rt.SetTransform(&Matrix3x2 {
-                M11: s,
-                M12: 0.0,
-                M21: 0.0,
-                M22: s,
-                M31: x,
-                M32: y,
-            });
+            self.rt.SetTransform(&self.shift(s, x, y));
             self.rt.DrawGeometry(&g, &self.brush, width, &self.round);
-            self.rt.SetTransform(&Matrix3x2 {
-                M11: 1.0,
-                M12: 0.0,
-                M21: 0.0,
-                M22: 1.0,
-                M31: 0.0,
-                M32: 0.0,
-            });
+            self.rt.SetTransform(&self.shift(1.0, 0.0, 0.0));
         }
     }
 

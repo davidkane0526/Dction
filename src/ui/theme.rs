@@ -152,6 +152,24 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// 主题自带的窗口底色。
+pub const fn canvas_rgb(dark: bool) -> u32 {
+    if dark {
+        0x1A_1A_1C
+    } else {
+        0xF3_F3_F4
+    }
+}
+
+/// 强调色，也用来给玻璃着色。
+pub const fn accent_rgb(dark: bool) -> u32 {
+    if dark {
+        0x26_70_D8
+    } else {
+        0x1B_6F_E0
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -200,6 +218,16 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// 背后有玻璃的浮层自己画的底色，留一点让玻璃透上来。
+    /// `styled`：玻璃样式已生效，字后面的明暗由它管住，只再加一层薄的（Daste 菜单的做法）。
+    pub fn glass_face(&self, styled: bool) -> Color32 {
+        match (styled, self.dark) {
+            (true, true) => alpha(canvas_rgb(true), 0.12),
+            (true, false) => alpha(0xFFFFFF, 0.12),
+            _ => self.elevated.gamma_multiply(0.72),
+        }
+    }
+
     /// 浮层的描边：深色下影子不明显，要靠它把面板和背景分开。
     pub fn edge(&self) -> Color32 {
         if self.dark {
@@ -211,10 +239,14 @@ impl Palette {
 
     /// `opacity_pct` 只影响材质之上的整窗着色（canvas），浮层与控件始终保持实底可读。
     pub fn resolve_with_opacity(dark: bool, translucent: bool, opacity_pct: u8) -> Self {
-        let o = opacity_pct.clamp(30, 100) as f32 / 100.0;
-        // 30% 到 100% 映射为 0.40 到 1.0，最低档仍保证正文可读
+        Self::resolve(dark, translucent, opacity_pct, None)
+    }
+
+    /// `color`：用户选的背景颜色，`None` 跟随主题。
+    pub fn resolve(dark: bool, translucent: bool, opacity_pct: u8, color: Option<u32>) -> Self {
+        // 分层窗口里全透明的像素不接鼠标，会点到后面的程序，至少留一级
         let canvas_a = if translucent {
-            0.40 + (o - 0.30) / 0.70 * 0.60
+            (opacity_pct.min(100) as f32 / 100.0).max(1.0 / 255.0)
         } else {
             1.0
         };
@@ -222,7 +254,7 @@ impl Palette {
             Self {
                 dark,
                 translucent,
-                canvas: alpha(0x1A1A1C, canvas_a),
+                canvas: alpha(color.unwrap_or(canvas_rgb(true)), canvas_a),
                 card: if translucent {
                     alpha(0xFFFFFF, 0.05)
                 } else {
@@ -249,7 +281,7 @@ impl Palette {
                 disabled: rgb(0x66666C),
                 key_side: rgb(0x141415),
                 accent: rgb(0x6CB0FF),
-                accent_fill: rgb(0x2670D8),
+                accent_fill: rgb(accent_rgb(true)),
                 accent_fill_hover: rgb(0x2164C4),
                 accent_soft: alpha(0x4C9BFF, 0.16),
                 danger: rgb(0xFF8A84),
@@ -264,7 +296,7 @@ impl Palette {
             Self {
                 dark,
                 translucent,
-                canvas: alpha(0xF3F3F4, canvas_a),
+                canvas: alpha(color.unwrap_or(canvas_rgb(false)), canvas_a),
                 card: if translucent {
                     alpha(0xFFFFFF, 0.44)
                 } else {
@@ -291,7 +323,7 @@ impl Palette {
                 disabled: rgb(0xA3A3A9),
                 key_side: rgb(0xC9C9CE),
                 accent: rgb(0x1458B8),
-                accent_fill: rgb(0x1B6FE0),
+                accent_fill: rgb(accent_rgb(false)),
                 accent_fill_hover: rgb(0x155FC4),
                 accent_soft: alpha(0x1B6FE0, 0.10),
                 danger: rgb(0xAE2A25),
@@ -346,6 +378,15 @@ mod tests {
             f(top.g(), under.g()),
             f(top.b(), under.b()),
         )
+    }
+
+    #[test]
+    fn a_clear_window_still_takes_the_mouse() {
+        for dark in [false, true] {
+            let p = Palette::resolve(dark, true, 0, None);
+            assert_eq!(p.canvas.a(), 1);
+            assert_eq!(Palette::resolve(dark, true, 100, Some(0x102030)).canvas, rgb(0x102030));
+        }
     }
 
     #[test]

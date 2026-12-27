@@ -253,7 +253,8 @@ fn draw(
     zh: bool,
     paused: bool,
     pal: &Palette,
-    glass: bool,
+    glass: Option<bool>,
+    rim: f32,
     hover: Option<usize>,
 ) -> Canvas {
     let items: Vec<_> = ROWS
@@ -275,13 +276,16 @@ fn draw(
         h: h as i32,
         px: vec![[0; 4]; (w * h) as usize],
     };
-    let fill = if glass {
-        pal.elevated.gamma_multiply(0.72)
+    let fill = if let Some(styled) = glass {
+        pal.glass_face(styled)
     } else {
         pal.elevated
     };
-    c.round_rect([0.0, 0.0, w, h], RADIUS * scale, fill, false);
-    c.round_rect([0.0, 0.0, w, h], RADIUS * scale, pal.edge(), true);
+    let o = rim * scale;
+    c.round_rect([o, o, w - o, h - o], RADIUS * scale - o, fill, false);
+    if rim == 0.0 {
+        c.round_rect([0.0, 0.0, w, h], RADIUS * scale, pal.edge(), true);
+    }
     for (i, item) in items.iter().enumerate() {
         let (top, bottom) = row_span(i);
         let (top, bottom) = (top * scale, bottom * scale);
@@ -337,11 +341,11 @@ pub fn open(zh: bool, paused: bool, on_pick: fn(Item)) {
     unsafe { GetCursorPos(&mut cursor) };
     let (scale, work) = super::platform::target_monitor((cursor.x, cursor.y))
         .unwrap_or((1.0, (0, 0, i32::MAX, i32::MAX)));
-    let (theme, prefs) = LOOK.with(|l| *l.borrow());
+    let (theme, _) = LOOK.with(|l| *l.borrow());
     let dark = theme.resolve_dark();
 
-    let pal = Palette::resolve_with_opacity(dark, true, prefs.opacity);
-    let size = draw(scale, zh, paused, &pal, false, None);
+    let pal = Palette::resolve_with_opacity(dark, true, 100);
+    let size = draw(scale, zh, paused, &pal, None, 0.0, None);
     let gap = (4.0 * scale) as i32;
     // 托盘多在屏幕底部：优先放在光标上方，放不下再往下
     let x = cursor.x.min(work.2 - size.w - gap).max(work.0 + gap);
@@ -381,7 +385,7 @@ fn open_at((x, y): (i32, i32), scale: f32, zh: bool, paused: bool, on_pick: fn(I
     }
     let mut session = MaterialSession::with_role(SurfaceRole::Menu);
     let key = hwnd as usize;
-    let glass = session.apply(key, &prefs, dark, false);
+    let glass = session.apply(key, &prefs, dark, RADIUS);
     first_frame::watch(key, glass);
     if glass {
         first_frame::attached(key);
@@ -435,8 +439,10 @@ fn paint() {
         let Some(m) = m.as_ref() else { return };
         let key = m.hwnd as usize;
         let glass = m.glass && (first_frame::is_waiting(key) || m.session.is_ready());
-        let pal = Palette::resolve_with_opacity(m.dark, true, m.prefs.opacity);
-        let c = draw(m.scale, m.zh, m.paused, &pal, glass, m.hover);
+        let pal = Palette::resolve_with_opacity(m.dark, true, 100);
+        let rim = if glass { m.session.rim(m.scale) } else { 0.0 };
+        let glass = glass.then(|| m.session.styled());
+        let c = draw(m.scale, m.zh, m.paused, &pal, glass, rim, m.hover);
         unsafe {
             let screen = GetDC(null_mut());
             let dc = CreateCompatibleDC(screen);
@@ -504,7 +510,7 @@ fn pick(row: Option<usize>) {
 /// 控件树：每行一个菜单项，编号是行号加一。
 fn tree(scale: f32, zh: bool, paused: bool) -> Tree {
     let pal = Palette::resolve_with_opacity(false, true, 100);
-    let w = draw(scale, zh, paused, &pal, false, None).w as f32 / scale;
+    let w = draw(scale, zh, paused, &pal, None, 0.0, None).w as f32 / scale;
     let mut b = Builder::default();
     b.reset();
     for (i, item) in ROWS.iter().enumerate() {
@@ -616,7 +622,7 @@ mod tests {
     fn menu_draws_text_icons_and_rounded_corners() {
         for (dark, zh) in [(true, true), (false, false)] {
             let pal = Palette::resolve_with_opacity(dark, true, 65);
-            let c = draw(1.5, zh, false, &pal, false, Some(1));
+            let c = draw(1.5, zh, false, &pal, None, 0.0, Some(1));
             assert_eq!(c.px.len(), (c.w * c.h) as usize);
             assert_eq!(c.px[0][3], 0, "圆角外应透明");
             assert_eq!(c.px[(c.h / 2 * c.w + c.w / 2) as usize][3], 255);

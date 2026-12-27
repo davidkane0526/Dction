@@ -334,16 +334,18 @@ impl What {
             What::Tell(_) => 380.0,
         }
     }
-    fn show(&mut self, ui: &mut Ui, glass: bool, zh: bool) -> (f32, Option<Done>) {
+    fn show(&mut self, ui: &mut Ui, glass: Option<bool>, rim: f32, zh: bool) -> (f32, Option<Done>) {
         let full = Rect::from_min_size(Pos2::ZERO, ui.size);
         let pal = ui.pal;
-        let fill = if glass {
-            pal.elevated.gamma_multiply(0.72)
+        let fill = if let Some(styled) = glass {
+            pal.glass_face(styled)
         } else {
             pal.elevated
         };
-        ui.fill(full, RADIUS, fill);
-        ui.stroke(full, RADIUS, 1.0, pal.edge());
+        ui.fill(full.shrink(rim), RADIUS - rim, fill);
+        if rim == 0.0 {
+            ui.stroke(full, RADIUS, 1.0, pal.edge());
+        }
         match self {
             What::Ask(a) => a.show(ui, zh),
             What::Tell(t) => t.show(ui, zh),
@@ -430,7 +432,7 @@ fn create(what: What, style: Style, near: HWND, on_look: fn(Failure)) -> Option<
         }
     }
     let (scale, work) = target_monitor((at.x, at.y)).unwrap_or((1.0, (0, 0, 1920, 1040)));
-    let pal = Palette::resolve_with_opacity(style.dark, true, style.material.opacity);
+    let pal = Palette::resolve_with_opacity(style.dark, true, 100);
     let gfx = match Gfx::new() {
         Ok(g) => g,
         Err(e) => {
@@ -463,7 +465,7 @@ fn create(what: What, style: Style, near: HWND, on_look: fn(Failure)) -> Option<
     }
     let mut session = MaterialSession::with_role(SurfaceRole::Dialog);
     let key = hwnd as usize;
-    let glass = session.apply(key, &style.material, style.dark, false);
+    let glass = session.apply(key, &style.material, style.dark, RADIUS);
     first_frame::watch(key, glass);
     if glass {
         first_frame::attached(key);
@@ -558,6 +560,8 @@ impl Win {
         let waiting = first_frame::is_waiting(key);
         let ready = self.session.is_ready();
         let glass = self.glass && (waiting || ready);
+        let rim = if glass { self.session.rim(self.scale) } else { 0.0 };
+        let face = glass.then(|| self.session.styled());
         let mut done = None;
         let mut next = Next::Idle;
         // 高度由内容决定，算出来不一样就按新高度再画一遍
@@ -567,7 +571,7 @@ impl Win {
             let (what, zh) = (&mut self.what, self.zh);
             let mut h = 0.0;
             let r = self.ui.frame(size, self.scale, |ui| {
-                let (need, d) = what.show(ui, glass, zh);
+                let (need, d) = what.show(ui, face, rim, zh);
                 h = need.ceil();
                 // 一帧可能要走好几遍，先出来的结果算数
                 if done.is_none() {
@@ -1057,7 +1061,7 @@ mod tests {
                 let mut h = 200.0;
                 for _ in 0..4 {
                     let size = ((what.width() * 2.0) as i32, (h * 2.0) as i32);
-                    u.frame(size, 2.0, |ui| h = what.show(ui, false, true).0.ceil())
+                    u.frame(size, 2.0, |ui| h = what.show(ui, None, 0.0, true).0.ceil())
                         .unwrap();
                     if name == "secret" && u.is_editing() && h < 1000.0 {
                         if let What::Ask(a) = &mut what {

@@ -64,6 +64,7 @@ const OPEN_DIALOGS: &[&str] = &[
     "kinds",
     "history",
     "replace",
+    "glass",
     "about",
 ];
 

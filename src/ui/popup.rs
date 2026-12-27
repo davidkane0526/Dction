@@ -176,20 +176,22 @@ impl Menu {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, glass: bool) -> Option<Done> {
+    fn show(&mut self, ui: &mut Ui, glass: Option<bool>, rim: f32) -> Option<Done> {
         let mut done = None;
         for k in std::mem::take(&mut ui.input.keys) {
             done = done.or(self.key(&k));
         }
         let pal = ui.pal;
         let full = Rect::from_min_size(emath::Pos2::ZERO, ui.size);
-        let fill = if glass {
-            pal.elevated.gamma_multiply(0.72)
+        let fill = if let Some(styled) = glass {
+            pal.glass_face(styled)
         } else {
             pal.elevated
         };
-        ui.fill(full, RADIUS, fill);
-        ui.stroke(full, RADIUS, 1.0, pal.edge());
+        ui.fill(full.shrink(rim), RADIUS - rim, fill);
+        if rim == 0.0 {
+            ui.stroke(full, RADIUS, 1.0, pal.edge());
+        }
         let top = PAD + self.header();
         if self.header() > 0.0 {
             let t = clean_menu_name(&self.menu.title);
@@ -391,7 +393,7 @@ fn create(menu: PendingPopupMenu, style: Style, on_pick: fn(ActionNode)) -> Opti
         (l(work.0), l(work.1), l(work.2), l(work.3)),
         8.0,
     );
-    let pal = Palette::resolve_with_opacity(style.dark, true, style.material.opacity);
+    let pal = Palette::resolve_with_opacity(style.dark, true, 100);
     let gfx = match Gfx::new() {
         Ok(g) => g,
         Err(e) => {
@@ -422,7 +424,7 @@ fn create(menu: PendingPopupMenu, style: Style, on_pick: fn(ActionNode)) -> Opti
     unsafe { ImmAssociateContextEx(hwnd, null_mut(), 0) };
     let mut session = MaterialSession::with_role(SurfaceRole::Menu);
     let key = hwnd as usize;
-    let glass = session.apply(key, &style.material, style.dark, false);
+    let glass = session.apply(key, &style.material, style.dark, RADIUS);
     first_frame::watch(key, glass);
     if glass {
         first_frame::attached(key);
@@ -542,6 +544,8 @@ impl Win {
         let waiting = first_frame::is_waiting(key);
         let ready = self.session.is_ready();
         let glass = self.glass && (waiting || ready);
+        let rim = if glass { self.session.rim(self.scale) } else { 0.0 };
+        let face = glass.then(|| self.session.styled());
         let mut done = None;
         let mut next = Next::Idle;
         // 展开子菜单会改变高度，按新高度再画一遍
@@ -551,7 +555,7 @@ impl Win {
             let size = (px(WIDTH), px(h));
             let menu = &mut self.menu;
             let r = self.ui.frame(size, self.scale, |ui| {
-                if let Some(d) = menu.show(ui, glass) {
+                if let Some(d) = menu.show(ui, face, rim) {
                     done = Some(d);
                 }
             });
@@ -866,7 +870,7 @@ mod tests {
         let mut u = testing::ui();
         let mut done = None;
         let mut f = |u: &mut Ui| {
-            if let Some(d) = m.show(u, false) {
+            if let Some(d) = m.show(u, None, 0.0) {
                 done = Some(d);
             }
         };
@@ -883,7 +887,7 @@ mod tests {
         u.acc.on = true;
         let mut done = None;
         let mut f = |u: &mut Ui| {
-            if let Some(d) = m.show(u, false) {
+            if let Some(d) = m.show(u, None, 0.0) {
                 done = Some(d);
             }
         };
@@ -899,12 +903,18 @@ mod tests {
     }
 
     /// 需要真实桌面会话；窗口会在左上角短暂出现，不抢焦点。
+    /// 环境变量 `DCTION_LIVE` 含 `light` 用浅色，含 `flat` 关掉浮起效果。
     #[test]
     #[ignore]
     fn popup_menu_live() {
+        let look = std::env::var("DCTION_LIVE").unwrap_or_default();
+        let elevated = !look.contains("flat");
         let style = Style {
-            dark: true,
-            material: MaterialPrefs::default(),
+            dark: !look.contains("light"),
+            material: MaterialPrefs {
+                elevated,
+                ..Default::default()
+            },
             zh: true,
         };
         let hwnd = create(sample(true).menu, style, |_| {}).expect("window");
@@ -920,6 +930,8 @@ mod tests {
         }
         assert!(!first_frame::is_waiting(hwnd as usize));
         assert_eq!(with(|w| w.size.0 > 0), Some(true));
+        let rim = if cfg!(has_dkmaterial_static) && elevated { 1.0 } else { 0.0 };
+        assert_eq!(with(|w| w.session.rim(1.0)), Some(rim), "浮起效果");
         close();
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         // 合成器绑定在测试线程上，线程退出时会卡在清理里；直接结束进程

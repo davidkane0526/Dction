@@ -5,13 +5,14 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use emath::{pos2, vec2, Pos2, Rect, Vec2};
 
-use super::app::{app_mark, App, AppSlot, Confirm, Dialog, Pick, Tone, Wake};
+use super::app::{app_mark, App, AppSlot, Confirm, Dialog, GlassEdit, Pick, Tone, Wake};
 use super::access::Role;
 use super::actions::Act;
 use super::apps::{self, AppInfo, Pic};
 use super::gfx::{font, strong};
 use super::icons::Icon;
-use super::options::OptionsState;
+use super::material::Look as GlassLook;
+use super::options::{glass_title, OptionsState};
 use super::text::TextOpt;
 use super::tr;
 use super::transfer::{ImportMode, IoDone, Job, StatusKind};
@@ -724,6 +725,7 @@ impl App {
             Dialog::Apps(p, slot) => self.apps_dialog(ui, p, *slot),
             Dialog::Replace(st) => self.replace_dialog(ui, st),
             Dialog::Versions(st) => self.versions_dialog(ui, st),
+            Dialog::Glass(st) => self.glass_dialog(ui, st),
             Dialog::About => self.about_dialog(ui),
         };
         if close {
@@ -1096,6 +1098,64 @@ impl App {
             ui.redo();
         }
         (close || done) && !busy
+    }
+
+    pub(super) fn open_glass(&mut self, dark: bool) {
+        let old = *self.prefs.material.look(dark);
+        self.dialog = Some(Dialog::Glass(GlassEdit { dark, old }));
+    }
+
+    /// 亚克力的三个参数，边调边看；取消时恢复原样。
+    fn glass_dialog(&mut self, ui: &mut Ui, st: &mut GlassEdit) -> bool {
+        let zh = self.zh();
+        let title = glass_title(self.prefs.material.kind, st.dark, zh);
+        let hint = tr(
+            zh,
+            "0 超薄，33 薄，67 标准，100 厚，实时预览",
+            "0 ultra thin, 33 thin, 67 regular, 100 thick; live preview",
+        );
+        let look = self.prefs.material.look_mut(st.dark);
+        let mut go = None;
+        let close = ui.dialog("glass", 440.0, (&title, hint), tr(zh, "关闭", "Close"), |ui, at, w| {
+            let mut y = at.y;
+            for (name, v) in [
+                (tr(zh, "材质厚度", "Material thickness"), &mut look.thickness),
+                (tr(zh, "强调色浓度", "Accent color strength"), &mut look.accent),
+                (tr(zh, "底色浓度", "Surface color strength"), &mut look.fill),
+            ] {
+                let mid = y + CTRL_H / 2.0;
+                ui.text(pos2(at.x, mid), name, font(14.0), ui.pal.text, w - 120.0);
+                let mut n = *v as u32;
+                ui.number(name, &mut pos2(at.x + w, mid), &mut n, 100, " %");
+                let r = Rect::from_min_size(pos2(at.x - 8.0, y + CTRL_H + 2.0), vec2(w + 16.0, 24.0));
+                let mut f = n as f32;
+                if ui.slider(name, r, &mut f, 0.0, 100.0, 1.0) {
+                    n = f.round() as u32;
+                }
+                *v = n.min(100) as u8;
+                y += CTRL_H + 40.0;
+            }
+            y += 4.0;
+            let mut left = pos2(at.x, y + CTRL_H / 2.0);
+            if ui.button_left(&mut left, tr(zh, "恢复默认", "Reset"), Look::Ghost, None) {
+                let d = GlassLook::default();
+                (look.thickness, look.accent, look.fill) = (d.thickness, d.accent, d.fill);
+                ui.redo();
+            }
+            go = ui.footer(pos2(at.x, y), w, tr(zh, "应用", "Apply"), Look::Primary);
+            y + CTRL_H - at.y
+        });
+        match go {
+            Some(true) => {
+                self.mark_state_dirty();
+                true
+            }
+            None if !close => false,
+            _ => {
+                *look = st.old;
+                true
+            }
+        }
     }
 
     fn about_dialog(&mut self, ui: &mut Ui) -> bool {

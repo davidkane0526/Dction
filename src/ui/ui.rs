@@ -18,6 +18,7 @@ use super::access::{Builder, Remote, Role, Tree};
 use super::apps::{Icons, Pic};
 use super::gfx::{font, strong, Font, Gfx, Text};
 use super::ghost::Lift;
+use super::material::SurfaceRole;
 use super::icons::Icon;
 use super::text::Field;
 use super::theme::{mix, motion, Palette};
@@ -255,6 +256,8 @@ pub struct Resp {
 pub struct Ui {
     pub g: Gfx,
     pub pal: Palette,
+    /// 浮层各放进一个挂了 DKMaterial 的小窗；值是四周留给描边的宽度。`None` 时画在同一张画面上。
+    pub panes: Option<f32>,
     pub input: Input,
     pub size: Vec2,
     pub now: Instant,
@@ -338,6 +341,7 @@ impl Ui {
         Self {
             g,
             pal,
+            panes: None,
             input: Input::default(),
             size: Vec2::ZERO,
             now,
@@ -809,6 +813,28 @@ impl Ui {
         }
     }
 
+    /// 从这里到 `land` 之间画的都属于浮层 `r`，底色已经铺好，影子和描边由玻璃负责。
+    /// 返回假时没有分出去，由调用方在原处画底。
+    fn float(&mut self, r: Rect, radius: f32, role: SurfaceRole) -> bool {
+        let Some(rim) = self.panes.filter(|_| !self.mute && self.clip.len() == 1) else {
+            return false;
+        };
+        if !self.g.open_pane(r, radius, rim, role) {
+            return false;
+        }
+        self.fill(r.shrink(rim), radius - rim, self.pal.glass_face(true));
+        if rim == 0.0 {
+            self.edge(r, radius);
+        }
+        true
+    }
+
+    fn land(&mut self, floated: bool) {
+        if floated {
+            self.g.close_pane();
+        }
+    }
+
     /// 浮在上面的面板的描边。
     pub(super) fn edge(&self, r: Rect, radius: f32) {
         self.stroke(r, radius, 1.0, self.pal.edge());
@@ -969,14 +995,15 @@ impl Ui {
             anchor.min.y - 6.0 - size.y
         };
         let r = Rect::from_min_size(pos2(x, y), size);
-        self.fill(
-            r.translate(vec2(0.0, 1.0)),
-            SMALL_RADIUS,
-            Color32::from_black_alpha(40),
-        );
-        self.fill(r, SMALL_RADIUS, self.pal.elevated);
-        self.stroke(r, SMALL_RADIUS, 1.0, self.pal.border);
+        let floated = self.float(r, SMALL_RADIUS, SurfaceRole::Tooltip);
+        if !floated {
+            let drop = r.translate(vec2(0.0, 1.0));
+            self.fill(drop, SMALL_RADIUS, Color32::from_black_alpha(40));
+            self.fill(r, SMALL_RADIUS, self.pal.elevated);
+            self.stroke(r, SMALL_RADIUS, 1.0, self.pal.border);
+        }
         self.draw(&t, r.min + vec2(8.0, 5.0), self.pal.text);
+        self.land(floated);
     }
 
     // ------------------------------------------------------------ 弹出菜单
@@ -1071,9 +1098,12 @@ impl Ui {
         }
         p.scroll = p.scroll.clamp(0.0, max);
 
-        self.shadow(r, 10.0);
-        self.fill(r, 10.0, self.pal.elevated);
-        self.edge(r, 10.0);
+        let floated = self.float(r, 10.0, SurfaceRole::Menu);
+        if !floated {
+            self.shadow(r, 10.0);
+            self.fill(r, 10.0, self.pal.elevated);
+            self.edge(r, 10.0);
+        }
         let start = view.min.y - self.g.px(p.scroll);
         let outer = self.region(id((p.owner, "menu")), Role::Menu, "", r);
         self.with_clip(view, |ui| {
@@ -1099,6 +1129,7 @@ impl Ui {
             let t = Rect::from_min_size(pos2(r.max.x - 5.0, y), vec2(3.0, bar));
             self.fill(t, 1.5, self.pal.text_hint.gamma_multiply(0.45));
         }
+        self.land(floated);
         self.layer = 0;
         match done {
             Some(pick) => {
@@ -1791,13 +1822,20 @@ impl Ui {
         let hkey = self.key("height");
         let known = self.heights.get(&hkey).copied().unwrap_or(120.0);
         let full = Rect::from_min_size(Pos2::ZERO, self.size);
-        self.fill(full, 0.0, Color32::from_black_alpha(if pal.dark { 120 } else { 72 }));
+        let shade = Color32::from_black_alpha(if pal.dark { 120 } else { 72 });
+        self.fill(full, 0.0, shade);
+        if !self.mute {
+            self.g.dim_panes(shade);
+        }
         let y = ((self.size.y - known) / 2.0).max(16.0);
         let r = Rect::from_min_size(pos2((self.size.x - w) / 2.0, y).round(), vec2(w, known));
         let outer = self.region(self.key("dialog"), Role::Window, title, r);
-        self.shadow(r, 12.0);
-        self.fill(r, 12.0, pal.elevated);
-        self.edge(r, 12.0);
+        let floated = self.float(r, 12.0, SurfaceRole::Dialog);
+        if !floated {
+            self.shadow(r, 12.0);
+            self.fill(r, 12.0, pal.elevated);
+            self.edge(r, 12.0);
+        }
         self.pal = pal.on_elevated();
 
         let x = r.min.x + PAD;
@@ -1816,6 +1854,7 @@ impl Ui {
         if top && self.popup.is_none() {
             close |= self.input.take(vk::ESCAPE);
         }
+        self.land(floated);
         self.acc.leave(outer);
         (self.layer, self.scope, self.pal) = (layer, scope, pal);
         close
@@ -1976,9 +2015,12 @@ impl Ui {
         self.layer = TOAST;
         self.covers_next.push(r);
         let outer = self.region(id(("toast", key)), Role::Group, "", r);
-        self.shadow(r, 10.0);
-        self.fill(r, 10.0, self.pal.elevated);
-        self.edge(r, 10.0);
+        let floated = self.float(r, 10.0, SurfaceRole::Tooltip);
+        if !floated {
+            self.shadow(r, 10.0);
+            self.fill(r, 10.0, self.pal.elevated);
+            self.edge(r, 10.0);
+        }
         let y = r.center().y - t.h / 2.0;
         self.icon(ic, pos2(r.min.x + 22.0, y + 9.0), 18.0, tint);
         self.draw(t, pos2(r.min.x + 40.0, y), self.pal.text);
@@ -1989,6 +2031,7 @@ impl Ui {
             let mut right = pos2(r.max.x - 44.0, r.center().y);
             acted = self.scoped(("toast", key), |ui| ui.button(&mut right, a, Look::Ghost, None));
         }
+        self.land(floated);
         self.acc.leave(outer);
         self.layer = 0;
         (hit.clicked, acted)
@@ -2184,6 +2227,85 @@ mod tests {
             assert!(drop(320, 145) * 2 < below[4], "{} {below:?}", drop(320, 145));
             assert!(drop(320, 141) <= if dark { 3 } else { 2 });
         }
+    }
+
+    /// 浮层分到自己的画布以后，主画面前后画的都要在，浮层的圆角也要照实传出去。
+    #[test]
+    fn overlays_go_to_their_own_panes() {
+        for scale in [1.0, 1.5] {
+            let mut u = ui();
+            u.panes = Some(1.0);
+            let bg = Color32::from_gray(200);
+            let t = u.g.layout("已保存", font(14.0), 200.0, true).unwrap();
+            let anchor = Rect::from_min_size(pos2(40.0, 40.0), vec2(120.0, 32.0));
+            u.open_popup(id("m"), anchor, vec![MenuItem::new("a"), MenuItem::new("b")], None, 160.0);
+            let last = Rect::from_min_size(pos2(0.0, 380.0), vec2(20.0, 20.0));
+            let size = ((800.0 * scale) as i32, (400.0 * scale) as i32);
+            u.frame(size, scale, |u| {
+                u.fill(Rect::from_min_size(Pos2::ZERO, u.size), 0.0, bg);
+                u.dialog("d", 300.0, ("标题", ""), "关闭", |_, _, _| 40.0);
+                let r = Rect::from_min_size(pos2(500.0, 300.0), vec2(240.0, 48.0));
+                u.toast(1, r, (Icon::Info, Color32::RED), &t, "关闭", None);
+                u.tip_draw = Some((anchor, "提示".into()));
+                u.fill(last, 0.0, Color32::BLACK);
+            })
+            .unwrap();
+            let all: Vec<_> = u.g.panes().map(|p| (p.role, p.radius)).collect();
+            assert_eq!(
+                all,
+                [
+                    (SurfaceRole::Dialog, 12.0),
+                    (SurfaceRole::Tooltip, 10.0),
+                    (SurfaceRole::Menu, 10.0),
+                    (SurfaceRole::Tooltip, SMALL_RADIUS),
+                ]
+            );
+            for (i, p) in u.g.panes().enumerate() {
+                let px = u.g.pane_pixels(i);
+                let at = |x: i32, y: i32| px[(y * p.size.0 + x) as usize][3];
+                assert_eq!(at(0, 0), 0, "圆角外透明");
+                assert_eq!(at(p.size.0 / 2, 0), 0, "给描边让出一圈");
+                assert!((29..=33).contains(&at(p.size.0 / 2, 4)), "只铺 12% 的底色");
+            }
+            let px = u.g.pixels();
+            let at = |x: f32, y: f32| px[((y * scale) as i32 * size.0 + (x * scale) as i32) as usize];
+            let shaded = (200.0 * (255.0 - 72.0) / 255.0_f32).round() as u8;
+            assert!(at(400.0, 200.0)[0].abs_diff(shaded) <= 1, "主画面里没有对话框，只有压暗");
+            assert_eq!(at(10.0, 390.0), [0, 0, 0, 255], "之后画的还在主画面上");
+        }
+    }
+
+    #[test]
+    fn a_second_dialog_shades_the_first() {
+        let mut u = ui();
+        u.panes = Some(1.0);
+        let mut both = false;
+        let mut face = |both: bool| {
+            u.frame((800, 600), 1.0, |u| {
+                u.dialog("one", 400.0, ("", ""), "关闭", |_, _, _| 200.0);
+                if both {
+                    u.dialog("two", 200.0, ("", ""), "关闭", |_, _, _| 40.0);
+                }
+            })
+            .unwrap();
+            let w = u.g.panes().next().unwrap().size.0;
+            u.g.pane_pixels(0)[(20 * w + 20) as usize]
+        };
+        let before = face(both);
+        both = true;
+        let after = face(both);
+        assert!(after[0] < before[0] && after[3] > before[3], "{before:?} {after:?}");
+    }
+
+    #[test]
+    fn overlays_stay_in_place_without_glass() {
+        let mut u = ui();
+        u.frame((800, 600), 1.0, |u| {
+            u.dialog("d", 300.0, ("", ""), "关闭", |_, _, _| 40.0);
+        })
+        .unwrap();
+        assert_eq!(u.g.panes().count(), 0);
+        assert_eq!(u.g.pixels()[300 * 800 + 400][3], 255);
     }
 
     #[test]

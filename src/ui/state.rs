@@ -1,6 +1,6 @@
 //! 界面偏好与 `ui_state.json`：与具体界面实现无关，两套界面共用。
 
-use super::material::{MaterialKind, MaterialPrefs};
+use super::material::{Look, MaterialKind, MaterialPrefs};
 use super::theme::ThemeMode;
 use crate::storage;
 use crate::updater::UpdateChannel;
@@ -112,18 +112,12 @@ pub struct UiStateFile {
     pub material: bool,
     #[serde(default)]
     pub material_kind: String,
+    #[serde(default)]
+    pub material_light: Look,
+    #[serde(default)]
+    pub material_dark: Look,
     #[serde(default = "default_true")]
-    pub material_style_new: bool,
-    #[serde(default = "default_material_thickness")]
-    pub material_thickness: f32,
-    #[serde(default = "default_material_blur")]
-    pub material_blur: f32,
-    #[serde(default = "default_material_opacity")]
-    pub material_opacity: u8,
-    #[serde(default = "default_material_edge")]
-    pub material_edge: f32,
-    #[serde(default = "default_material_tone")]
-    pub material_tone: f32,
+    pub material_elevated: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -148,21 +142,6 @@ pub struct UiStateFile {
 fn default_true() -> bool {
     true
 }
-fn default_material_thickness() -> f32 {
-    0.45
-}
-fn default_material_blur() -> f32 {
-    26.0
-}
-fn default_material_opacity() -> u8 {
-    65
-}
-fn default_material_edge() -> f32 {
-    100.0
-}
-fn default_material_tone() -> f32 {
-    0.35
-}
 
 impl Default for UiStateFile {
     fn default() -> Self {
@@ -171,12 +150,9 @@ impl Default for UiStateFile {
             theme_mode: "system".into(),
             material: true,
             material_kind: def_mat.kind.as_key().to_string(),
-            material_style_new: def_mat.style_new,
-            material_thickness: def_mat.thickness,
-            material_blur: def_mat.blur,
-            material_opacity: def_mat.opacity,
-            material_edge: def_mat.edge,
-            material_tone: def_mat.tone,
+            material_light: def_mat.light,
+            material_dark: def_mat.dark,
+            material_elevated: def_mat.elevated,
             auto_check_updates: true,
             update_channel: String::new(),
             close_to_tray: true,
@@ -205,12 +181,9 @@ impl UiStateFile {
             theme_mode: ThemeMode::from_key(&self.theme_mode),
             material: MaterialPrefs {
                 kind,
-                style_new: self.material_style_new,
-                thickness: self.material_thickness,
-                blur: self.material_blur,
-                opacity: self.material_opacity,
-                edge: self.material_edge,
-                tone: self.material_tone,
+                light: self.material_light,
+                dark: self.material_dark,
+                elevated: self.material_elevated,
             }
             .clamped(),
             close_to_tray: self.close_to_tray,
