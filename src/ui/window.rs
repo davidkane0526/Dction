@@ -456,9 +456,14 @@ impl Win {
     /// 玻璃已经没用了，拆掉重新挂。
     fn reattach(&mut self) {
         let now = Instant::now();
-        if self.reattached.is_some_and(|t| now - t < REATTACH_GAP) {
+        let gap = self.reattached.map_or(REATTACH_GAP, |t| now - t);
+        if gap < REATTACH_GAP {
+            // 间隔还没到：到时间自己再查一次，不能等到窗口次序下次变化（例如点一下桌面）
+            let ms = (REATTACH_GAP - gap).as_millis() as u32;
+            unsafe { SetTimer(self.hwnd, HEAL_TIMER, ms.max(HEAL_DELAY), None) };
             return;
         }
+        crate::logs::info("界面", "玻璃材质丢失，重新挂载");
         self.reattached = Some(now);
         self.session.detach();
         self.panes.clear();
