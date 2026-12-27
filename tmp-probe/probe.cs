@@ -17,6 +17,8 @@ static class P {
   [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, IntPtr e);
   [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int n);
   [DllImport("kernel32")] static extern void GetSystemTimePreciseAsFileTime(out long t);
+  [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
+  [DllImport("kernel32")] static extern IntPtr SetThreadAffinityMask(IntPtr h, IntPtr m);
   [DllImport("winmm")] static extern uint timeBeginPeriod(uint p);
   static long Now() { long t; GetSystemTimePreciseAsFileTime(out t); return t; }
   static string Class(IntPtr h) { var s = new StringBuilder(128); GetClassName(h, s, 128); return s.ToString(); }
@@ -78,7 +80,13 @@ static class P {
     using (var m = new Bitmap(b.Width, b.Height)) { using (var g = Graphics.FromImage(m)) g.CopyFromScreen(0,0,0,0,b.Size); m.Save(path, ImageFormat.Png); }
   }
   class Stripes : Form {
-    protected override bool ShowWithoutActivation { get { return false; } }
+    // 一直垫在最底下，点到也不激活，像桌面一样
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x08000000; return c; } }
+    protected override void WndProc(ref Message m) {
+      if (m.Msg == 0x46) Marshal.WriteIntPtr(m.LParam, IntPtr.Size, new IntPtr(1));
+      base.WndProc(ref m);
+    }
     protected override void OnPaintBackground(PaintEventArgs e) {
       for (int x = 0; x < Width; x += 16) { e.Graphics.FillRectangle(Brushes.Red, x, 0, 8, Height); e.Graphics.FillRectangle(Brushes.Cyan, x+8, 0, 8, Height); }
     }
@@ -86,19 +94,21 @@ static class P {
   [STAThread] static int Main(string[] a) {
     // exe 输出目录 标签 次数 模式(plain,stress,back) 模拟编译毫秒
     SetProcessDPIAware(); timeBeginPeriod(1);
-    string exe = a[0], dir = a[1], tag = a[2]; int runs = int.Parse(a[3]); string mode = a[4]; string fake = a.Length > 5 ? a[5] : "";
-    string kind = a.Length > 6 ? a[6] : "desktop_acrylic";
+    string exe = a[0], dir = a[1], tag = a[2]; int runs = int.Parse(a[3]); string mode = a[4]; string kind = "desktop_acrylic";
     Directory.CreateDirectory(dir);
     var ready = new ManualResetEvent(false);
     var ui = new Thread(delegate() {
       var f = new Stripes { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = Screen.PrimaryScreen.Bounds, Text = "stripes", ShowInTaskbar = false };
-      f.Shown += delegate { bgHwnd = f.Handle; ready.Set(); }; Application.Run(f); });
+      var o = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Text = "other", ShowInTaskbar = false, BackColor = Color.Gray };
+      f.Shown += delegate { o.Show(); o.Bounds = new Rectangle(Screen.PrimaryScreen.Bounds.Width - 100, 680, 90, 40); bgHwnd = o.Handle; ready.Set(); }; Application.Run(f); });
     ui.SetApartmentState(ApartmentState.STA); ui.IsBackground = true; ui.Start(); ready.WaitOne(); Thread.Sleep(300);
-    var stop = false; var load = new List<Thread>(); IntPtr oldAff = IntPtr.Zero; Process dwm = null;
+    var stop = false;
     if (mode.Contains("stress")) {
-      dwm = Process.GetProcessesByName("dwm")[0];
-      try { foreach (var d in Process.GetProcessesByName("dwm")) if (d.SessionId == Process.GetCurrentProcess().SessionId) dwm = d; oldAff = dwm.ProcessorAffinity; } catch (Exception e) { Console.WriteLine("dwm: " + e.Message); }
-      for (int i = 0; i < Environment.ProcessorCount * 3; i++) { var t = new Thread(delegate() { double x = 1; while (!stop) x = Math.Sqrt(x + 1); }); t.IsBackground = true; t.Priority = ThreadPriority.AboveNormal; t.Start(); load.Add(t); }
+      Thread.CurrentThread.Priority = ThreadPriority.Highest;
+      foreach (var d in Process.GetProcessesByName("dwm")) {
+        try { Process.EnterDebugMode(); d.PriorityClass = ProcessPriorityClass.BelowNormal; d.ProcessorAffinity = new IntPtr(1); Console.WriteLine("dwm " + d.Id + " " + d.PriorityClass); } catch (Exception e) { Console.WriteLine("dwm: " + e.Message); }
+      }
+      for (int i = 0; i < 2; i++) { var t = new Thread(delegate() { SetThreadAffinityMask(GetCurrentThread(), new IntPtr(1)); double x = 1; while (!stop) x = Math.Sqrt(x + 1); }); t.IsBackground = true; t.Start(); }
     }
     for (int i = 0; i < runs; i++) {
       string app = Path.Combine(Path.GetTempPath(), "dc-" + tag + "-" + i); Directory.CreateDirectory(Path.Combine(app, "Dction"));
@@ -107,11 +117,11 @@ static class P {
       SetForegroundWindow(bgHwnd); Thread.Sleep(120);
       var si = new ProcessStartInfo(exe) { UseShellExecute = false }; si.EnvironmentVariables["APPDATA"] = app;
       si.EnvironmentVariables["DCTION_TRACE"] = log + ".app";
-      if (fake != "" && fake != "0") si.EnvironmentVariables["DCTION_TEST_COMPILE"] = fake;
+      for (int k = 5; k < a.Length; k++) { var kv = a[k].Split('='); si.EnvironmentVariables["DCTION_TEST_" + kv[0]] = kv[1]; }
       main = glass = IntPtr.Zero; long t0 = Now(); File.AppendAllText(log, t0 + " W start\r\n");
       var p = Process.Start(si); uint pid = (uint)p.Id;
       if (mode.Contains("steal")) { new Thread(delegate() { for (int k = 0; k < 60; k++) { SetForegroundWindow(bgHwnd); Thread.Sleep(25); } }) { IsBackground = true }.Start(); }
-      Watch(pid, 2600, log, t0, "opened");
+      Watch(pid, 1900, log, t0, "opened");
       if (i == 0) Shot(Path.Combine(dir, tag + "-opened.png"));
       if (mode.Contains("back")) {
         File.AppendAllText(log, Now() + " W close\r\n"); PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero); Thread.Sleep(700);
@@ -119,9 +129,9 @@ static class P {
         File.AppendAllText(log, Now() + " W reopen\r\n"); Process.Start(si); Watch(pid, 1800, log, t0, "reopened");
       }
       // 点一下别的地方（右下角露出的条纹窗口）
-      SetCursorPos(Screen.PrimaryScreen.Bounds.Width - 6, 300); mouse_event(2,0,0,0,IntPtr.Zero); mouse_event(4,0,0,0,IntPtr.Zero);
+      SetCursorPos(Screen.PrimaryScreen.Bounds.Width - 50, 700); mouse_event(2,0,0,0,IntPtr.Zero); mouse_event(4,0,0,0,IntPtr.Zero);
       File.AppendAllText(log, Now() + " W click\r\n"); 
-      Watch(pid, 700, log, t0, "clicked");
+      Watch(pid, 1200, log, t0, "clicked");
       if (i == 0) Shot(Path.Combine(dir, tag + "-clicked.png"));
       try { p.Kill(); p.WaitForExit(3000); } catch {}
       Thread.Sleep(150);
@@ -131,6 +141,8 @@ static class P {
       File.WriteAllLines(log, lines.ToArray());
       try { Directory.Delete(app, true); } catch {}
     }
-    stop = true; return 0;
+    stop = true;
+    if (mode.Contains("stress")) foreach (var d in Process.GetProcessesByName("dwm")) try { d.PriorityClass = ProcessPriorityClass.High; d.ProcessorAffinity = new IntPtr((1 << Environment.ProcessorCount) - 1); } catch {}
+    return 0;
   }
 }

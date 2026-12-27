@@ -7,7 +7,7 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -15,6 +15,7 @@ jobs:
         with: { submodules: recursive }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with: { save-if: true, cache-on-failure: true }
       - run: cargo build --release --locked --config profile.release.lto=false --config profile.release.codegen-units=16
       - shell: pwsh
         run: tmp-probe\run.ps1

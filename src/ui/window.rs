@@ -191,6 +191,13 @@ pub fn run(config: AppConfig, state: UiStateFile, launch: LaunchOptions) -> Resu
             SetForegroundWindow(hwnd);
         }
         first_frame::trace(format_args!("foreground"));
+        // 线程第一次被激活时系统要加载输入法，可能占住几百毫秒，不能算在等材质的时间里
+        if let Some(n) = first_frame::test_env("DCTION_TEST_IME") {
+            std::thread::sleep(Duration::from_millis(n));
+        }
+        if first_frame::test_env("DCTION_TEST_FIX") == Some(1) {
+            first_frame::restart_limit(hwnd as usize);
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -438,6 +445,9 @@ impl Win {
     /// 玻璃是另一个窗口，要紧贴在本窗口背后。别的窗口插到两者之间时本窗口收不到任何消息，
     /// 玻璃就被挡住，直到再次激活才恢复。所以一有窗口次序变化就来核对一次。
     fn heal(&mut self) {
+        if first_frame::test_env("DCTION_TEST_NOHEAL") == Some(1) {
+            return;
+        }
         let window = self.hwnd as usize;
         let glass = native_host(window);
         let shown = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
