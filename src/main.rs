@@ -212,7 +212,6 @@ fn validate_page(name: String) -> Result<String, String> {
 }
 
 fn main() {
-    ui::first_frame::trace(format_args!("main"));
     if std::env::args().skip(1).eq(["--mcp"]) {
         return mcp::serve();
     }

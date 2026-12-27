@@ -19,9 +19,8 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, GWLP_HWNDPARENT, GW_HWNDNEXT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, WM_NCDESTROY, WM_SHOWWINDOW,
+        IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW, GWLP_HWNDPARENT,
+        WM_NCDESTROY, WM_SHOWWINDOW,
     };
 
     use crate::ui::material::{native_host, native_ready};
@@ -33,10 +32,6 @@ mod imp {
     const LIMIT: Duration = Duration::from_millis(800);
     /// 取消隐去后最多等几帧。
     const MAX_FLUSHES: u32 = 6;
-    const SETTLE_TIMER_ID: usize = 0x4443_5447; // "DCTG"
-    const SETTLE_MS: u32 = 50;
-    /// 出现之后再核对玻璃这么多次（约 1 秒）。
-    const SETTLE_CHECKS: u32 = 20;
 
     /// 玻璃不见了，但窗口还在。
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,24 +40,6 @@ mod imp {
         Shell,
         /// 自己隐去后没能取消。
         Own,
-    }
-
-    /// 临时诊断：记到 DCTION_TRACE 指的文件里，时刻是 FILETIME。
-    pub fn trace(text: std::fmt::Arguments) {
-        use std::io::Write;
-        use std::sync::OnceLock;
-        use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-        static FILE: OnceLock<Option<std::fs::File>> = OnceLock::new();
-        let f = FILE.get_or_init(|| {
-            let p = std::env::var_os("DCTION_TRACE")?;
-            std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
-        });
-        if let Some(mut f) = f.as_ref() {
-            let mut t = unsafe { std::mem::zeroed() };
-            unsafe { GetSystemTimePreciseAsFileTime(&mut t) };
-            let t = (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
-            let _ = f.write_all(format!("{t} T {text}\n").as_bytes());
-        }
     }
 
     struct Entry {
@@ -75,29 +52,10 @@ mod imp {
         /// 材质挂载之后宿主画过的帧数。
         frames: u32,
         until: Option<Instant>,
-        /// 出现之后还要核对玻璃几次。
-        settle: u32,
     }
 
     thread_local! {
         static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// 临时诊断：环境变量里的数字。
-    pub fn test_env(name: &str) -> Option<u64> {
-        std::env::var(name).ok()?.parse().ok()
-    }
-
-    /// 临时诊断：假装特效要编译这么多毫秒。
-    fn fake_wait() -> Duration {
-        let v = std::env::var("DCTION_TEST_COMPILE").ok();
-        Duration::from_millis(v.and_then(|v| v.parse().ok()).unwrap_or(0))
-    }
-
-    pub fn fake_ready() -> bool {
-        use std::sync::OnceLock;
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed() >= fake_wait()
     }
 
     fn with<R>(window: usize, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
@@ -126,7 +84,6 @@ mod imp {
                 attached: false,
                 frames: 0,
                 until: None,
-                settle: 0,
             })
         });
     }
@@ -136,7 +93,6 @@ mod imp {
         if !matches!(with(window, |e| e.waiting), Some(false)) || !cloak(window, true) {
             return;
         }
-        trace(format_args!("hide"));
         let glass = with(window, |e| {
             e.waiting = true;
             e.frames = 0;
@@ -188,11 +144,6 @@ mod imp {
         check(window);
     }
 
-    /// 等待上限重新算起：刚才主线程被别的事占住，没机会查看材质好了没有。
-    pub fn restart_limit(window: usize) {
-        with(window, |e| e.until = None);
-    }
-
     pub fn is_waiting(window: usize) -> bool {
         with(window, |e| e.waiting).unwrap_or(false)
     }
@@ -240,11 +191,7 @@ mod imp {
             let now = Instant::now();
             let late = now >= *e.until.get_or_insert(now + LIMIT);
             // 第 2 帧开始时，挂上材质后的第 1 帧已经提交
-            let go = late || (e.attached && e.frames >= 2 && native_ready(window));
-            if go {
-                trace(format_args!("go late={late} frames={} ready={}", e.frames, native_ready(window)));
-            }
-            Some(go)
+            Some(late || (e.attached && e.frames >= 2 && native_ready(window)))
         });
         match state.flatten() {
             Some(false) => {}
@@ -279,67 +226,14 @@ mod imp {
             cloak(window, false);
             if glass != 0 {
                 // 等 DWM 真正取消隐去再解除从属，否则玻璃会一直隐着
-                for i in 0..test_env("DCTION_TEST_FLUSHES").map_or(MAX_FLUSHES, |n| n as u32) {
+                for _ in 0..MAX_FLUSHES {
                     DwmFlush();
-                    trace(format_args!("flush {i} glass={} main={}", cloak_state(glass), cloak_state(window)));
                     if !is_cloaked(glass) {
                         break;
                     }
                 }
-                trace(format_args!("sever cloak={}", cloak_state(glass)));
                 SetWindowLongPtrW(glass as HWND, GWLP_HWNDPARENT, null_mut::<u8>() as isize);
-                settle_later(window, glass);
             }
-        }
-    }
-
-    /// 解除从属时如果窗口的隐去还没真正取消，玻璃会留在隐去状态，直到窗口下一次被激活才出现；
-    /// 从属期间次序也可能排乱。DWM 忙时要过一会儿才看得出来，所以出现后约 1 秒内反复核对。
-    fn settle_later(window: usize, glass: usize) {
-        if test_env("DCTION_TEST_FIX") != Some(1) {
-            return;
-        }
-        settle(window, glass);
-        with(window, |e| e.settle = SETTLE_CHECKS);
-        unsafe { SetTimer(window as HWND, SETTLE_TIMER_ID, SETTLE_MS, Some(settle_tick)) };
-    }
-
-    unsafe extern "system" fn settle_tick(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
-        let window = hwnd as usize;
-        // 又隐去等待时不能动玻璃，再次出现后会重新开始核对
-        let glass = with(window, |e| {
-            e.settle = e.settle.saturating_sub(1);
-            (e.settle > 0 && !e.waiting && e.attached).then_some(e.glass)
-        })
-        .flatten()
-        .filter(|&g| g != 0 && IsWindow(g as HWND) != 0);
-        match glass {
-            Some(glass) => settle(window, glass),
-            None => {
-                KillTimer(hwnd, SETTLE_TIMER_ID);
-            }
-        }
-    }
-
-    /// 玻璃还隐着就再取消一次，不在窗口正后面就排回去。系统自己的隐去（例如在别的虚拟桌面）不管。
-    fn settle(window: usize, glass: usize) {
-        let state = cloak_state(glass);
-        if state != 0 && state & DWM_CLOAKED_SHELL == 0 {
-            cloak(glass, false);
-            trace(format_args!("settle uncloak {state}->{}", cloak_state(glass)));
-        }
-        let (w, g) = (window as HWND, glass as HWND);
-        unsafe {
-            if IsWindowVisible(w) != 0
-                && IsIconic(w) == 0
-                && IsWindowVisible(g) != 0
-                && GetWindow(w, GW_HWNDNEXT) != g
-            {
-                const HOW: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                SetWindowPos(g, w, 0, 0, 0, 0, HOW);
-                trace(format_args!("settle restack"));
-            }
-            trace(format_args!("revealed cloak={}", cloak_state(glass)));
         }
     }
 
@@ -359,9 +253,7 @@ mod imp {
 
     /// 让意外隐去的玻璃重新出现。
     pub fn show_glass(glass: usize) {
-        let was = cloak_state(glass);
         cloak(glass, false);
-        trace(format_args!("show_glass {was}->{}", cloak_state(glass)));
     }
 
     fn is_cloaked(window: usize) -> bool {
