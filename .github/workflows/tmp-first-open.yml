@@ -12,21 +12,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with: { save-if: true, cache-on-failure: true }
-      - shell: pwsh
-        run: |
-          git fetch --depth 1 origin beta fix/first-open-glass
-          foreach ($v in @(@('old','origin/beta'), @('new','origin/fix/first-open-glass'))) {
-            git fetch -q --depth 1 origin "+refs/heads/$($v[1].Substring(7)):refs/remotes/$($v[1])"
-            git checkout -q $v[1] -- src native
-            python tmp-probe\hooks.py; if ($LASTEXITCODE) { exit 1 }
-            cargo build --release --locked --config profile.release.lto=false --config profile.release.codegen-units=16
-            if ($LASTEXITCODE) { exit 1 }
-            Copy-Item target\release\dction.exe "$($v[0]).exe"
-          }
+        with: { submodules: false }
       - shell: pwsh
         run: tmp-probe\run.ps1
       - name: Save results

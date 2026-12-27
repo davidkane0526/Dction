@@ -2,13 +2,14 @@ $ErrorActionPreference='Continue'
 Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize EnableTransparency 1 -Type DWord
 & C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /out:probe.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll tmp-probe\probe.cs
 if ($LASTEXITCODE) { exit 1 }
-New-Item -ItemType Directory -Force out | Out-Null
-"start" | Set-Content out\info.txt
-function T($exe, $n, $rest) { $p = Start-Process .\probe.exe -ArgumentList (@((Resolve-Path $exe).Path,'out',$n) + $rest) -PassThru -NoNewWindow -RedirectStandardOutput "out\$n.log"; if (-not $p.WaitForExit(80000)) { "$n timed out" | Add-Content out\info.txt; $p.Kill(); Get-Process dction -EA 0 | Stop-Process -Force } }
-foreach ($e in 'old','new') {
-  T "$e.exe" "$e-plain" @('6','plain-back')
-  T "$e.exe" "$e-ime" @('5','plain','IME=900')
-  T "$e.exe" "$e-ime700" @('5','plain','IME=700')
-  T "$e.exe" "$e-stuck" @('5','plain','STUCK=1')
-  T "$e.exe" "$e-stuck-noheal" @('5','plain','STUCK=1','NOHEAL=1')
-}
+New-Item -ItemType Directory -Force out, rel | Out-Null
+$tag = (Get-Content tmp-probe\tag.txt).Trim()
+gh release download $tag -R $env:GITHUB_REPOSITORY -D rel
+foreach ($f in 'dction.exe','Dction-Setup.exe') { "$f $((Get-FileHash rel\$f).Hash.ToLower()) $((Get-Item rel\$f).VersionInfo.ProductVersion) / $((Get-Item rel\$f).VersionInfo.FileVersion)" | Add-Content out\info.txt; Get-Content rel\$f.sha256 | Add-Content out\info.txt }
+# 真的装一遍，再打开装好的程序
+$p = Start-Process rel\Dction-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru; $p.WaitForExit(60000) | Out-Null
+Start-Sleep 2; Get-Process dction -EA 0 | Stop-Process -Force
+$exe = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -EA 0 | Where-Object DisplayName -like '*Dction*'
+"installed: $($exe.DisplayName) $($exe.DisplayVersion) $($exe.InstallLocation)" | Add-Content out\info.txt
+$inst = Join-Path $exe.InstallLocation 'dction.exe'
+$p = Start-Process .\probe.exe -ArgumentList $inst,'out','rel','6','plain-back' -PassThru -NoNewWindow; $p.WaitForExit(90000) | Out-Null
