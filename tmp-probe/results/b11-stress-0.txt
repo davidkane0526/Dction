@@ -1,0 +1,13 @@
+     0.0 W start
+ 69940.0 W none
+ 69960.2 P amp=255 rgb=127,127,127
+ 69961.4 E opened none amp=255 rgb=127,127,127
+112700.3 W close
+113502.0 W reopen
+162566.8 W main v0c0 glass -
+162584.1 P amp=255 rgb=127,127,127
+164369.9 E reopened main v0c0 glass - amp=255 rgb=127,127,127
+164400.5 W click
+164401.0 W main v0c0 glass -
+164417.0 P amp=255 rgb=127,127,127
+293205.6 E clicked main v0c0 glass - amp=255 rgb=127,127,127

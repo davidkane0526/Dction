@@ -1,0 +1,66 @@
+     0.0 W start
+     2.4 W none
+    15.4 T main
+    19.9 P amp=255 rgb=127,127,127
+    24.7 T created
+    36.1 T apply
+    38.0 W main v0c0 glass -
+    53.9 W main v0c0 glass v0c0AWAY
+    60.3 T applied hr=0
+    69.7 T state active=true ready=false waiting=false
+    97.0 T first frame drawn
+    97.1 T hide
+    97.1 T state active=true ready=false waiting=true
+   100.9 W main v0c1 glass v0c1AWAY
+   113.6 T activate 1
+   117.9 W main v1c1fg glass v1c1behind
+   133.7 T shown
+   133.7 T foreground
+   192.4 T go late=false frames=6 ready=true
+   212.8 W main v1c1fg glass v1c1ownedbehind
+   245.9 W main v1c0fg glass v1c0ownedbehind
+   339.8 T sever cloak=0
+   339.9 P amp=3 rgb=48,52,58
+   340.0 T revealed cloak=0
+   340.0 T state active=true ready=true waiting=false
+   342.0 W main v1c0fg glass v1c0behind
+   350.1 T apply
+   350.8 T applied hr=0
+   351.3 T hide
+   393.7 T go late=false frames=3 ready=true
+   483.9 T sever cloak=0
+   484.0 T revealed cloak=0
+  2623.9 E opened main v1c0fg glass v1c0behind amp=3 rgb=48,52,58
+  2624.3 W close
+  2628.4 T activate 0
+  3424.8 W reopen
+  3427.3 W main v0c0 glass -
+  3439.3 T main
+  3439.6 T hide
+  3439.7 T apply
+  3441.2 T applied hr=0
+  3444.8 P amp=255 rgb=127,127,127
+  3447.0 W main v0c1 glass v0c0AWAY
+  3450.6 T state active=true ready=false waiting=true
+  3477.8 W main v1c1 glass v1c1behind
+  3494.7 T activate 1
+  3495.6 T go late=false frames=2 ready=true
+  3509.8 W main v1c1fg glass v1c1ownedbehind
+  3542.3 W main v1c0fg glass v1c0ownedbehind
+  3600.4 T sever cloak=0
+  3600.5 P amp=3 rgb=48,52,58
+  3600.5 T revealed cloak=0
+  3600.5 T state active=true ready=true waiting=false
+  3609.2 W main v1c0fg glass v1c0behind
+  3638.7 T apply
+  3639.4 T applied hr=0
+  3639.8 T hide
+  3707.3 T go late=false frames=3 ready=true
+  3795.8 T sever cloak=0
+  3795.9 T revealed cloak=0
+  5245.5 E reopened main v1c0fg glass v1c0behind amp=3 rgb=48,52,58
+  5272.4 T activate 0
+  5272.8 W click
+  5273.2 W main v1c0 glass v1c0behind
+  5301.4 P amp=255 rgb=127,127,127
+  5976.7 E clicked main v1c0 glass v1c0behind amp=255 rgb=127,127,127
