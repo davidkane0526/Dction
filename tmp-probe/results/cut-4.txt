@@ -1,0 +1,34 @@
+     0.0 W start
+     2.4 W none
+    14.1 T main
+    19.1 P amp=255 rgb=127,127,127
+    22.5 T created
+    33.5 T apply
+    36.9 W main v0c0 glass v0c0AWAY
+    57.7 T applied hr=0
+    67.0 T state active=true ready=false waiting=false
+    93.2 T first frame drawn
+    93.3 T hide
+    93.4 T state active=true ready=false waiting=true
+   101.0 W main v0c1 glass v0c1AWAY
+   109.5 T activate 1
+   128.6 T shown
+   128.6 T foreground
+   132.8 W main v1c1fg glass v1c1behind
+   182.9 T go late=false frames=6 ready=true
+   196.9 W main v1c1fg glass v1c1ownedbehind
+   211.1 T sever cloak=0
+   211.2 T state active=true ready=true waiting=false
+   212.8 W main v1c0fg glass v1c0behind
+   220.8 T apply
+   221.6 T applied hr=0
+   222.1 T hide
+   246.0 T go late=false frames=3 ready=true
+   291.4 P amp=3 rgb=48,52,58
+   345.0 T sever cloak=0
+  1902.7 E opened main v1c0fg glass v1c0behind amp=3 rgb=48,52,58
+  1929.5 T activate 0
+  1929.8 W click
+  1930.4 W main v1c0 glass v1c0behind
+  2006.7 P amp=3 rgb=48,52,58
+  3135.5 E clicked main v1c0 glass v1c0behind amp=3 rgb=48,52,58

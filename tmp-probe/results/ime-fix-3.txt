@@ -1,0 +1,76 @@
+     0.0 W start
+     2.4 W none
+    13.9 T main
+    19.6 P amp=255 rgb=127,127,127
+    22.4 T created
+    33.3 T apply
+    36.9 W main v0c0 glass v0c0AWAY
+    57.4 T applied hr=0
+    66.4 T state active=true ready=false waiting=false
+    93.1 T first frame drawn
+    93.2 T hide
+    93.3 T state active=true ready=false waiting=true
+   109.0 T activate 1
+   117.5 W main v1c1fg glass v1c1behind
+   130.1 T shown
+   130.1 T foreground
+  1074.1 T go late=false frames=5 ready=true
+  1096.9 W main v1c1fg glass v1c1ownedbehind
+  1112.9 W main v1c0fg glass v1c0ownedbehind
+  1190.9 T flush 0 glass=0 main=0
+  1191.0 P amp=3 rgb=48,52,58
+  1191.0 T sever cloak=0
+  1191.1 T revealed cloak=0
+  1191.1 T state active=true ready=true waiting=false
+  1193.1 W main v1c0fg glass v1c0behind
+  1200.8 T apply
+  1201.7 T applied hr=0
+  1202.2 T hide
+  1246.9 T revealed cloak=0
+  1263.6 T go late=false frames=3 ready=true
+  1382.4 T flush 0 glass=0 main=0
+  1382.4 T sever cloak=0
+  1382.5 T revealed cloak=0
+  1392.1 T revealed cloak=0
+  1433.7 T revealed cloak=0
+  1433.8 T revealed cloak=0
+  1500.9 T revealed cloak=0
+  1501.0 T revealed cloak=0
+  1564.9 T revealed cloak=0
+  1565.0 T revealed cloak=0
+  1620.6 T revealed cloak=0
+  1620.7 T revealed cloak=0
+  1685.2 T revealed cloak=0
+  1685.3 T revealed cloak=0
+  1748.6 T revealed cloak=0
+  1748.7 T revealed cloak=0
+  1808.6 T revealed cloak=0
+  1808.7 T revealed cloak=0
+  1874.4 T revealed cloak=0
+  1874.5 T revealed cloak=0
+  1903.4 E opened main v1c0fg glass v1c0behind amp=3 rgb=48,52,58
+  1930.1 T activate 0
+  1930.2 W click
+  1930.7 W main v1c0 glass v1c0behind
+  1946.9 T revealed cloak=0
+  1946.9 T revealed cloak=0
+  1996.5 T revealed cloak=0
+  1996.6 T revealed cloak=0
+  2007.2 P amp=3 rgb=48,52,58
+  2061.0 T revealed cloak=0
+  2061.1 T revealed cloak=0
+  2125.0 T revealed cloak=0
+  2125.1 T revealed cloak=0
+  2189.0 T revealed cloak=0
+  2189.1 T revealed cloak=0
+  2253.0 T revealed cloak=0
+  2253.0 T revealed cloak=0
+  2311.3 T revealed cloak=0
+  2311.4 T revealed cloak=0
+  2372.5 T revealed cloak=0
+  2372.5 T revealed cloak=0
+  2433.6 T revealed cloak=0
+  2433.6 T revealed cloak=0
+  2498.6 T revealed cloak=0
+  2558.5 T revealed cloak=0
+  3151.6 E clicked main v1c0 glass v1c0behind amp=3 rgb=48,52,58
