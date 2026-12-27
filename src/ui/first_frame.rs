@@ -42,6 +42,24 @@ mod imp {
         Own,
     }
 
+    /// 临时诊断：记到 DCTION_TRACE 指的文件里，时刻是 FILETIME。
+    pub fn trace(text: std::fmt::Arguments) {
+        use std::io::Write;
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+        static FILE: OnceLock<Option<std::fs::File>> = OnceLock::new();
+        let f = FILE.get_or_init(|| {
+            let p = std::env::var_os("DCTION_TRACE")?;
+            std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+        });
+        if let Some(mut f) = f.as_ref() {
+            let mut t = unsafe { std::mem::zeroed() };
+            unsafe { GetSystemTimePreciseAsFileTime(&mut t) };
+            let t = (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+            let _ = f.write_all(format!("{t} T {text}\n").as_bytes());
+        }
+    }
+
     struct Entry {
         window: usize,
         /// 显示前需要先隐去等待材质。
@@ -56,6 +74,18 @@ mod imp {
 
     thread_local! {
         static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// 临时诊断：假装特效要编译这么多毫秒。
+    fn fake_wait() -> Duration {
+        let v = std::env::var("DCTION_TEST_COMPILE").ok();
+        Duration::from_millis(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    pub fn fake_ready() -> bool {
+        use std::sync::OnceLock;
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed() >= fake_wait()
     }
 
     fn with<R>(window: usize, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
@@ -93,6 +123,7 @@ mod imp {
         if !matches!(with(window, |e| e.waiting), Some(false)) || !cloak(window, true) {
             return;
         }
+        trace(format_args!("hide"));
         let glass = with(window, |e| {
             e.waiting = true;
             e.frames = 0;
@@ -191,7 +222,11 @@ mod imp {
             let now = Instant::now();
             let late = now >= *e.until.get_or_insert(now + LIMIT);
             // 第 2 帧开始时，挂上材质后的第 1 帧已经提交
-            Some(late || (e.attached && e.frames >= 2 && native_ready(window)))
+            let go = late || (e.attached && e.frames >= 2 && native_ready(window));
+            if go {
+                trace(format_args!("go late={late} frames={} ready={}", e.frames, native_ready(window)));
+            }
+            Some(go)
         });
         match state.flatten() {
             Some(false) => {}
@@ -232,8 +267,10 @@ mod imp {
                         break;
                     }
                 }
+                trace(format_args!("sever cloak={}", cloak_state(glass)));
                 SetWindowLongPtrW(glass as HWND, GWLP_HWNDPARENT, null_mut::<u8>() as isize);
             }
+            trace(format_args!("revealed cloak={}", cloak_state(glass)));
         }
     }
 
@@ -253,7 +290,9 @@ mod imp {
 
     /// 让意外隐去的玻璃重新出现。
     pub fn show_glass(glass: usize) {
+        let was = cloak_state(glass);
         cloak(glass, false);
+        trace(format_args!("show_glass {was}->{}", cloak_state(glass)));
     }
 
     fn is_cloaked(window: usize) -> bool {

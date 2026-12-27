@@ -1,0 +1,29 @@
+name: Tmp first open probe
+on:
+  push:
+    branches: [tmp/first-open-probe]
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --config profile.release.lto=false --config profile.release.codegen-units=16
+      - shell: pwsh
+        run: tmp-probe\run.ps1
+      - name: Save results
+        if: always()
+        shell: pwsh
+        run: |
+          git config user.name ci; git config user.email ci@localhost
+          New-Item -ItemType Directory -Force tmp-probe\results | Out-Null
+          Remove-Item tmp-probe\results\* -Force -Recurse
+          Copy-Item out\* tmp-probe\results\ -Force
+          git add -f tmp-probe/results; git commit -m "probe results [skip ci]"; git push origin HEAD:tmp/first-open-probe

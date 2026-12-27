@@ -181,12 +181,16 @@ pub fn run(config: AppConfig, state: UiStateFile, launch: LaunchOptions) -> Resu
         })
     });
     // 显示之前先挂好材质并画完一帧
+    first_frame::trace(format_args!("created"));
     frame();
+    first_frame::trace(format_args!("first frame drawn"));
     unsafe {
         ShowWindow(hwnd, if preview { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        first_frame::trace(format_args!("shown"));
         if !preview {
             SetForegroundWindow(hwnd);
         }
+        first_frame::trace(format_args!("foreground"));
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -406,6 +410,13 @@ impl Win {
         let ready = self.session.is_ready();
         let waiting = first_frame::is_waiting(key);
         let translucent = want && active && (ready || waiting);
+        {
+            use std::cell::Cell;
+            thread_local!(static LAST: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) });
+            if LAST.replace((active, ready, waiting)) != (active, ready, waiting) {
+                first_frame::trace(format_args!("state active={active} ready={ready} waiting={waiting}"));
+            }
+        }
         let look = prefs.material.look(dark);
         self.pal = if kind.supports_glass_style_and_tone() {
             // 底色已在玻璃里；玻璃样式没挂上时才由界面铺
@@ -443,6 +454,7 @@ impl Win {
         }
         if !behind() {
             self.session.sync();
+            first_frame::trace(format_args!("heal sync, behind={}", behind()));
         }
         self.panes.heal();
         match first_frame::lost(window, glass) {
@@ -460,6 +472,7 @@ impl Win {
             return;
         }
         self.reattached = Some(now);
+        first_frame::trace(format_args!("reattach"));
         self.session.detach();
         self.panes.clear();
         invalidate(self.hwnd);
@@ -1286,6 +1299,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with(Win::reattach);
         }
         WM_ACTIVATE => {
+            first_frame::trace(format_args!("activate {}", wp & 0xFFFF));
             if (wp & 0xFFFF) as u32 == WA_INACTIVE {
                 with(|w| {
                     w.app.cancel_capture();

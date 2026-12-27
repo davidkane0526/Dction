@@ -714,7 +714,7 @@ impl Default for MaterialSession {
 /// 窗口上的玻璃特效是否已编译好；没有会话或非静态链接构建视为就绪。
 pub fn native_ready(_hwnd: usize) -> bool {
     #[cfg(all(windows, has_dkmaterial_static))]
-    return unsafe { native_static::dction_material_ready(_hwnd) != 0 };
+    return super::first_frame::fake_ready() && unsafe { native_static::dction_material_ready(_hwnd) != 0 };
     #[cfg(not(all(windows, has_dkmaterial_static)))]
     true
 }
@@ -779,7 +779,7 @@ impl MaterialSession {
     pub fn is_ready(&self) -> bool {
         #[cfg(all(windows, has_dkmaterial_static))]
         if self.provider == ActiveProvider::DkStatic && self.attached_hwnd != 0 {
-            return unsafe { native_static::dction_material_ready(self.attached_hwnd) != 0 };
+            return super::first_frame::fake_ready() && unsafe { native_static::dction_material_ready(self.attached_hwnd) != 0 };
         }
         true
     }
@@ -836,6 +836,7 @@ impl MaterialSession {
         #[cfg(all(windows, has_dkmaterial_static))]
         {
             let params = p.build_params(dark, radius);
+            super::first_frame::trace(format_args!("apply"));
             let hr = unsafe {
                 if self.provider == ActiveProvider::DkStatic
                     && self.attached_hwnd == hwnd_raw
@@ -846,6 +847,7 @@ impl MaterialSession {
                     native_static::dkm_attach_v1(hwnd_raw, self.role as u32, p.kind as u32, &params)
                 }
             };
+            super::first_frame::trace(format_args!("applied hr={hr:x}"));
             if hr == 0 {
                 self.provider = ActiveProvider::DkStatic;
                 self.attached_hwnd = hwnd_raw;
